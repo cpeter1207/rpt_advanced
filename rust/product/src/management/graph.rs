@@ -249,10 +249,32 @@ impl<'a> Graph<'a> {
         &mut self,
         scope: Scope,
         profile: super::factory_defaults::PortProfile,
+        has_callsign: bool,
     ) -> Result<(), Fault> {
-        for (kind, fields) in profile.sections() {
+        use super::factory_defaults as defaults;
+        let catalog = defaults::Catalog::load().ok_or(Fault::Unavailable)?;
+        for (kind, fields) in profile.sections(&catalog) {
             let binding = self.ensure_section(scope, kind)?;
             self.replace(binding, fields)?;
+        }
+        let site = Scope::Site(self.site);
+        let morse_key = "factory-station-callsign-morse";
+        if has_callsign
+            && self.members(site, Kind::Identifier).is_empty()
+            && !self.members.iter().any(|(id, key)| {
+                let b = self.rows[id].binding;
+                b.kind == Kind::Message && b.scope == site && key.as_str() == morse_key
+            })
+            && let Some([morse, mut station]) = catalog.station_identifier()
+        {
+            defaults::new_member(&catalog, Kind::Identifier, &mut station);
+            for (kind, key, fields) in [
+                (Kind::Message, morse_key, morse),
+                (Kind::Identifier, "station-id", station),
+            ] {
+                let binding = self.create(scope, kind, Some(PortKey::new(key)))?;
+                self.replace(binding, fields)?;
+            }
         }
         Ok(())
     }
@@ -583,6 +605,8 @@ mod factory_profile_tests {
             (PortProfile::Simplex, DuplexMode::Half, 0, 0),
             (PortProfile::Repeater, DuplexMode::Full, 5_000, 0),
             (PortProfile::Sa818Simplex, DuplexMode::Half, 0, 750),
+            (PortProfile::UsbSimplex, DuplexMode::Half, 0, 0),
+            (PortProfile::UsbRepeater, DuplexMode::Full, 5_000, 0),
         ] {
             let mut graph = Graph {
                 site,
@@ -606,6 +630,13 @@ mod factory_profile_tests {
                         .clone(),
                 )
                 .unwrap();
+            let catalog = super::super::factory_defaults::Catalog::load().unwrap();
+            for (kind, fields) in catalog.site_sections() {
+                let binding = graph.ensure_section(owner, kind).unwrap();
+                graph
+                    .replace(binding, fields.as_object().unwrap().clone())
+                    .unwrap();
+            }
             let port = graph
                 .create(owner, Kind::Metadata, Some(PortKey::new("radio")))
                 .unwrap();
@@ -618,7 +649,8 @@ mod factory_profile_tests {
                         .clone(),
                 )
                 .unwrap();
-            graph.seed_port(port.scope, profile).unwrap();
+            graph.seed_port(port.scope, profile, false).unwrap();
+            assert!(graph.members(port.scope, Kind::Identifier).is_empty());
             let manifest = graph.manifest(fresh().unwrap()).unwrap();
 
             assert_eq!(
@@ -641,10 +673,190 @@ mod factory_profile_tests {
             assert_eq!(effective.signals.tx.hang_ms, hang_ms);
             assert_eq!(effective.signals.tx.settle_ms, settle_ms);
             assert_eq!(effective.signals.tx.ptt.source, SignalSource::NoActuator);
+            let usb = matches!(profile, PortProfile::UsbSimplex | PortProfile::UsbRepeater);
+            assert_eq!(
+                effective.signals.rx.squelch.binding.source,
+                if usb {
+                    SignalSource::SoundChipGpio
+                } else {
+                    SignalSource::Dsp
+                }
+            );
+            assert_eq!(effective.signals.rx.squelch.binding.inverted, usb);
+            assert!(effective.signals.rx.squelch.binding.pins.is_empty());
+            assert!(effective.signals.rx.squelch.enabled);
+            if usb {
+                assert!(!effective.signals.rx.vad_enabled);
+            }
+            assert!(!effective.signals.rx.ctcss.enabled);
+            assert!(!effective.signals.tx.ctcss.enabled);
+            assert!(!effective.signals.rx.dcs.enabled);
+            assert!(!effective.signals.tx.dcs.enabled);
+            assert!(effective.signals.rx.ctcss.binding.pins.is_empty());
+            assert_eq!(effective.signals.rx.ctcss.binding.inverted, usb);
+            assert_eq!(effective.rx_audio.deemphasis.enabled, !usb);
+            assert_eq!(effective.tx_audio.preemphasis.enabled, !usb);
+            let audio = &effective.interface.audio;
+            assert!(audio.device_identifier.is_empty() && audio.usb_serial.is_empty());
+            assert_eq!(
+                (
+                    audio.input_gain_db,
+                    audio.output_a_gain_db,
+                    audio.output_b_gain_db
+                ),
+                (None, None, None)
+            );
+
+            let roles = &effective.processing;
+            let rx = roles.local.as_ref().unwrap().public_fields();
+            let tx = roles.voice_telemetry.as_ref().unwrap().public_fields();
+            let peer = roles.link.as_ref().unwrap().public_fields();
+            assert_eq!(
+                rx["bandpass"],
+                json!({"enabled":true,"highpass_hz":50.0,"lowpass_hz":6000.0})
+            );
+            assert_eq!(
+                tx["bandpass"],
+                json!({"enabled":true,"highpass_hz":300.0,"lowpass_hz":3000.0})
+            );
+            assert_eq!(rx["ctcss_filter"]["mode"], "notch");
+            for role in [&rx, &tx, &peer] {
+                assert_eq!(role["input_gain_db"].as_f64(), Some(0.0));
+                assert_eq!(role["output_gain_db"].as_f64(), Some(0.0));
+                assert_eq!(role["agc"]["target_lufs"].as_f64(), Some(-23.0));
+                assert_eq!(role["peak_limiter"]["enabled"], true);
+                assert_eq!(role["peak_limiter"]["ceiling_dbfs"].as_f64(), Some(-10.5));
+                assert_eq!(role["compressor"]["enabled"], false);
+                assert_eq!(role["multiband_limiter"]["enabled"], false);
+                for band in ["low", "mid", "high"] {
+                    assert_eq!(role["equalizer"][band]["gain_db"].as_f64(), Some(0.0));
+                    assert_eq!(
+                        role["compressor"][band]["threshold_dbfs"].as_f64(),
+                        Some(-24.0)
+                    );
+                    assert_eq!(
+                        role["compressor"][band]["makeup_gain_db"].as_f64(),
+                        Some(5.0)
+                    );
+                    assert_eq!(
+                        role["multiband_limiter"][band]["threshold_dbfs"].as_f64(),
+                        Some(-10.5)
+                    );
+                }
+            }
             assert!(effective.metadata.callsign.is_empty());
             assert!(graph.slot(port.scope, Kind::Allstarlink).is_none());
             assert!(graph.slot(port.scope, Kind::Echolink).is_none());
             assert!(graph.slot(port.scope, Kind::PhonePatch).is_none());
         }
+    }
+
+    #[test]
+    fn factory_identifier_does_not_replace_inherited_identifiers_or_message_keys() {
+        use super::super::factory_defaults::PortProfile;
+        for (custom_kind, other_port, suppresses) in [
+            (None, false, false),
+            (Some(Kind::Identifier), false, true),
+            (Some(Kind::Message), false, true),
+            (Some(Kind::Courtesy), false, false),
+            (Some(Kind::Message), true, false),
+        ] {
+            let site = fresh().unwrap();
+            let scope = Scope::Site(site);
+            let mut graph = Graph {
+                site,
+                ports: Vec::new(),
+                members: Vec::new(),
+                rows: BTreeMap::new(),
+            };
+            let custom_scope = if other_port {
+                graph
+                    .create(scope, Kind::Metadata, Some(PortKey::new("other-port")))
+                    .unwrap()
+                    .scope
+            } else {
+                scope
+            };
+            let custom = custom_kind.map(|kind| {
+                let key = if kind == Kind::Identifier {
+                    "custom"
+                } else {
+                    "factory-station-callsign-morse"
+                };
+                let extra = graph
+                    .create(custom_scope, kind, Some(PortKey::new(key)))
+                    .unwrap();
+                graph
+                    .replace(
+                        extra,
+                        json!({"content":"Custom"}).as_object().unwrap().clone(),
+                    )
+                    .unwrap();
+                extra
+            });
+            let port = graph
+                .create(scope, Kind::Metadata, Some(PortKey::new("port")))
+                .unwrap();
+            let authored = custom.map(|b| graph.rows[&b.id].envelope.clone());
+            graph
+                .seed_port(port.scope, PortProfile::Simplex, true)
+                .unwrap();
+            assert_eq!(
+                graph.members(port.scope, Kind::Identifier).len(),
+                usize::from(!suppresses)
+            );
+            assert_eq!(
+                graph.members(port.scope, Kind::Message).len(),
+                usize::from(!suppresses)
+            );
+            if let Some(b) = custom {
+                assert_eq!(Some(graph.rows[&b.id].envelope.clone()), authored);
+            }
+        }
+    }
+    #[test]
+    fn older_catalog_without_station_id_still_seeds_the_port() {
+        use super::super::factory_defaults::{PortProfile, with_test_catalog_path};
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        let site = fresh().unwrap();
+        let scope = Scope::Site(site);
+        let dir = std::env::temp_dir().join(format!("rptadv-legacy-catalog-{site}"));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("factory-defaults-v1.json");
+        let mut catalog: Value =
+            serde_json::from_str(include_str!("factory_defaults.fixture.json")).unwrap();
+        assert!(
+            catalog
+                .as_object_mut()
+                .unwrap()
+                .remove("station_identifier")
+                .is_some()
+        );
+        fs::write(&path, catalog.to_string()).unwrap();
+
+        let mut graph = Graph {
+            site,
+            ports: Vec::new(),
+            members: Vec::new(),
+            rows: BTreeMap::new(),
+        };
+        let port = graph
+            .create(scope, Kind::Metadata, Some(PortKey::new("port")))
+            .unwrap();
+        with_test_catalog_path(&path, || {
+            graph.seed_port(port.scope, PortProfile::UsbSimplex, true)
+        })
+        .unwrap();
+        assert!(graph.slot(port.scope, Kind::Radio).is_some());
+        assert!(graph.members(port.scope, Kind::Identifier).is_empty());
+        assert!(graph.members(port.scope, Kind::Message).is_empty());
     }
 }

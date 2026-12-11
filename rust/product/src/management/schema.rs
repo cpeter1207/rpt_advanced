@@ -408,12 +408,19 @@ fn sdp_offer() -> Value {
         "description":"Session description in SDP. The decoded size may not exceed 64 KiB."})
 }
 
+pub(super) fn has_site_defaults(route: &Route) -> bool {
+    route.path.starts_with("/configuration/site/")
+        && matches!(route.target, Target::Section(kind) if super::factory_defaults::SITE_SECTIONS.contains(&kind))
+}
+
 pub(super) fn name(route: &Route, create: bool) -> String {
-    if create {
-        format!("{}-create", route.profile)
+    let prefix = if has_site_defaults(route) {
+        "site-"
     } else {
-        route.profile.clone()
-    }
+        ""
+    };
+    let suffix = if create { "-create" } else { "" };
+    format!("{prefix}{}{suffix}", route.profile)
 }
 
 pub(super) fn response_name(route: &Route) -> String {
@@ -982,7 +989,7 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
 }
 
 fn resource(kind: Kind, route: &Route, create: bool) -> Value {
-    use super::factory_defaults::{self, PortProfile};
+    use super::factory_defaults::{Catalog, PortProfile};
     let port = route.path.contains("{port}");
     let mut cfg = field_schema(kind, kind == Kind::Metadata && (create || port));
     if create {
@@ -995,15 +1002,22 @@ fn resource(kind: Kind, route: &Route, create: bool) -> Value {
                 });
             }
             Kind::Identifier => {
-                cfg["properties"]["timing"]["properties"]["interval_ms"]["default"] =
-                    factory_defaults::identifier_interval().clone();
+                if let Some(catalog) = Catalog::load() {
+                    cfg["properties"]["timing"]["properties"]["interval_ms"]["default"] =
+                        catalog.identifier_interval().clone();
+                }
             }
             Kind::Courtesy => {
-                cfg["x-factory-courtesy-tones"] = factory_defaults::courtesy().clone()
+                if let Some(catalog) = Catalog::load() {
+                    cfg["x-factory-courtesy-tones"] = catalog.courtesy().clone();
+                }
             }
             _ => {}
         }
-    } else if !port && let Some(defaults) = factory_defaults::site(kind) {
+    } else if !port
+        && let Some(catalog) = Catalog::load()
+        && let Some(defaults) = catalog.site(kind)
+    {
         cfg["x-factory-defaults"] = defaults.clone();
     }
     let mut s = if kind == Kind::Event {

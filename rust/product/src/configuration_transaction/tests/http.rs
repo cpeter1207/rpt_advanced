@@ -1780,6 +1780,29 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             create_schema.body["properties"]["configuration"]["properties"]["inherit_from"]
                 .is_object()
         );
+        let site_radio = client.get("/api/v1/configuration/site/radio/");
+        let radio_profile = client.get(
+            site_radio.body["_links"]["profile"]["href"]
+                .as_str()
+                .unwrap(),
+        );
+        let reset_schema = client.get(
+            radio_profile.body["_links"]["describedby"]["href"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(reset_schema.code, 200);
+        assert_eq!(
+            reset_schema.body["properties"]["configuration"]["x-factory-defaults"]["duplex_mode"],
+            "half"
+        );
+        let port_schema = client.get("/api/v1/schemas/radio/");
+        assert_eq!(port_schema.code, 200);
+        assert!(
+            port_schema.body["properties"]["configuration"]
+                .get("x-factory-defaults")
+                .is_none()
+        );
         let event = client.get("/api/v1/schemas/event/");
         assert!(event.body["properties"]["start"].is_object());
         assert!(event.body["properties"].get("configuration").is_none());
@@ -1895,7 +1918,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         assert_eq!(inventory.code, 200);
         assert_eq!(inventory.body["configuration"]["members"], json!([]));
         assert!(inventory.body["_links"]["item"].is_array());
-        let add = json!({"key":"../Radio Owner","configuration":{"name":"Port One","inherit_from":"site","enabled":false}});
+        let add = json!({"key":"../Radio Owner","configuration":{"name":"Port One","inherit_from":"site","callsign":"N0TEST","enabled":false}});
         assert_eq!(client.send("POST", ports, None, Some(&add)).code, 428);
         assert_eq!(
             client
@@ -1933,6 +1956,29 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         assert!(pending.body["status"]["active_revision"].is_null());
         assert_eq!(client.edit("POST", ports, Some(&add)).code, 409);
         runtime.confirm_pending();
+        client.ready();
+        let identifiers = client.get(&format!("{port}telemetry/identifiers/"));
+        assert_eq!(identifiers.code, 200);
+        let id_link = identifiers.body["_links"]["item"][0]["href"]
+            .as_str()
+            .expect("one shipped station identifier");
+        let identifier = client.get(id_link);
+        assert_eq!(identifier.body["key"], "station-id");
+        assert_eq!(
+            identifier.body["configuration"]["content"],
+            "{ factory-station-callsign-morse }{ $node-callsign }"
+        );
+        // The default is an ordinary editable pair, not an implicit built-in action.
+        // Remove it before the existing two-member inheritance/pagination fixture.
+        let messages = client.get(&format!("{port}telemetry/messages/"));
+        let helper = messages.body["_links"]["item"][0]["href"].as_str().unwrap();
+        assert_eq!(
+            client.get(helper).body["key"],
+            "factory-station-callsign-morse"
+        );
+        assert_eq!(client.edit("DELETE", id_link, None).code, 202);
+        client.ready();
+        assert_eq!(client.edit("DELETE", helper, None).code, 202);
         client.ready();
         let port_id = port.trim_end_matches('/').rsplit('/').next().unwrap();
         for (scope, site_expected) in [
