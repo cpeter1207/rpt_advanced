@@ -47,6 +47,8 @@ For isolated timing trials, `make platform-verify INTEGRATION_JOBS=2` and
 `make coverage INTEGRATION_JOBS=2` overlap the serial Asterisk fixture group
 with the standalone reviewer. The default is one job; test selection and
 coverage requirements do not change.
+Coverage fixtures reuse the instrumented workspace test executables instead of
+compiling another package-only feature selection.
 
 `make check` runs the Rust workspace tests. `make rust-check` runs Rustfmt,
 Clippy with warnings denied, Rustdoc with warnings denied, and the workspace

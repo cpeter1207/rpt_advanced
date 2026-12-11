@@ -58,12 +58,16 @@ SOURCES = Path(__file__).resolve().parent
 
 
 def cargo_reviewer(cargo: str, release: bool) -> Path:
+    if release and os.environ.get("RPTADV_REUSE_WORKSPACE_TESTS") == "1":
+        # Match the coverage pass's unified feature set rather than recompiling
+        # this package and its dependencies with a narrower selection.
+        selection = ["--workspace", "--all-targets"]
+    else:
+        selection = ["-p", "rptadv-product", "--lib"]
     command = shlex.split(cargo) + [
         "test",
         "--locked",
-        "-p",
-        "rptadv-product",
-        "--lib",
+        *selection,
         "--no-run",
         "--message-format=json",
     ]

@@ -164,8 +164,7 @@ check: rust-build sherpa-check loader-check jitter-ring-check radio-interlock-ch
 rust-check: rust-quality check
 
 # Missing branch instrumentation is a failure, never an implicit coverage pass.
-# Select TURN's workspace test executables before package-specific builds change
-# Cargo's test build inputs.
+# Reuse the exact workspace test configuration for the coverage reviewers.
 COVERAGE_TOOLCHAIN ?= nightly-2025-06-24
 rust-coverage: | build
 	mkdir -p build/coverage
@@ -184,9 +183,10 @@ rust-coverage: | build
 			python3 rust/peer-support/tests/fixtures/run-webrtc-turn.py \
 				--coverage "$(CARGO)" "$$RPTADV_TURN_COVERAGE_RUNNER" || integration_status=$$?; \
 		fi; \
-		$(CARGO) test --locked --release -p rptadv-peer-support --lib \
+		$(CARGO) test --locked --release --workspace --all-targets \
 			webrtc::opus::tests::released_opus_negotiates_and_exports_frames_and_provenance \
 			-- --ignored --exact || integration_status=$$?; \
+		export RPTADV_REUSE_WORKSPACE_TESTS=1; \
 		$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration || integration_status=$$?; \
 		if [ -n "$${RPTADV_ECHO_COVERAGE_RUNNER:-}" ]; then \
 			sh "$$RPTADV_ECHO_COVERAGE_RUNNER" "$(CARGO)" || integration_status=$$?; \

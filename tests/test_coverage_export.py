@@ -1,12 +1,15 @@
 """Coverage exports preserve every object and the complete measured keyset."""
 
 import json
+import os
 import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 from export_rust_coverage import object_commands, reconcile
+from managed_station_fixture.run_reviews import cargo_reviewer
 from test_rust_product_surface import coverage, get_test_only_ranges
 
 
@@ -57,6 +60,33 @@ def decision_report(*copies):
         )
         unit["files"][0]["branches"].extend(deepcopy(branches))
     return {"type": "llvm.coverage.json.export", "version": "2.0.1", "data": [unit]}
+
+
+class CoverageReviewerTests(unittest.TestCase):
+    def test_reviewer_selects_the_existing_workspace_instrumented_harness(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "reviewer"
+            path.touch()
+            artifact = {
+                "reason": "compiler-artifact",
+                "target": {"name": "rptadv_product"},
+                "profile": {"test": True},
+                "executable": str(path),
+            }
+            with (
+                patch.dict(os.environ, {"RPTADV_REUSE_WORKSPACE_TESTS": "1"}),
+                patch("managed_station_fixture.run_reviews.subprocess.run") as run,
+            ):
+                run.return_value.stdout = json.dumps(artifact)
+                self.assertEqual(cargo_reviewer("cargo", release=True), path.resolve())
+                command = run.call_args.args[0]
+                self.assertIn("--workspace", command)
+                self.assertIn("--all-targets", command)
+                self.assertIn("--release", command)
+                self.assertNotIn("-p", command)
+                self.assertNotIn("--lib", command)
+                self.assertEqual(cargo_reviewer("cargo", release=False), path.resolve())
+                self.assertIn("-p", run.call_args.args[0])
 
 
 class CoverageDecisionTests(unittest.TestCase):
