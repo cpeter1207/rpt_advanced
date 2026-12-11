@@ -57,13 +57,21 @@ PROVIDERS = (
 SOURCES = Path(__file__).resolve().parent
 
 
-def cargo_reviewer(cargo: str, release: bool) -> Path:
+def cargo_reviewer(cargo: str, release: bool, *, workspace: bool = False) -> Path:
+    """Find the product reviewer, reusing the pinned coverage binary if given."""
+    if workspace:
+        selection = ["--workspace", "--all-targets"]
+    elif release and (pinned := os.environ.get("RPTADV_COVERAGE_REVIEWER")):
+        executable = Path(pinned).resolve(strict=True)
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError(f"not an executable coverage reviewer: {executable}")
+        return executable
+    else:
+        selection = ["-p", "rptadv-product", "--lib"]
     command = shlex.split(cargo) + [
         "test",
         "--locked",
-        "-p",
-        "rptadv-product",
-        "--lib",
+        *selection,
         "--no-run",
         "--message-format=json",
     ]
