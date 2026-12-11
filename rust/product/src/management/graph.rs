@@ -754,7 +754,13 @@ mod factory_profile_tests {
     #[test]
     fn factory_identifier_does_not_replace_inherited_identifiers_or_message_keys() {
         use super::super::factory_defaults::PortProfile;
-        for collision in [None, Some(Kind::Identifier), Some(Kind::Message)] {
+        for (custom_kind, other_port, suppresses) in [
+            (None, false, false),
+            (Some(Kind::Identifier), false, true),
+            (Some(Kind::Message), false, true),
+            (Some(Kind::Courtesy), false, false),
+            (Some(Kind::Message), true, false),
+        ] {
             let site = fresh().unwrap();
             let scope = Scope::Site(site);
             let mut graph = Graph {
@@ -763,13 +769,23 @@ mod factory_profile_tests {
                 members: Vec::new(),
                 rows: BTreeMap::new(),
             };
-            let custom = collision.map(|kind| {
+            let custom_scope = if other_port {
+                graph
+                    .create(scope, Kind::Metadata, Some(PortKey::new("other-port")))
+                    .unwrap()
+                    .scope
+            } else {
+                scope
+            };
+            let custom = custom_kind.map(|kind| {
                 let key = if kind == Kind::Identifier {
                     "custom"
                 } else {
                     "factory-station-callsign-morse"
                 };
-                let extra = graph.create(scope, kind, Some(PortKey::new(key))).unwrap();
+                let extra = graph
+                    .create(custom_scope, kind, Some(PortKey::new(key)))
+                    .unwrap();
                 graph
                     .replace(
                         extra,
@@ -787,15 +803,60 @@ mod factory_profile_tests {
                 .unwrap();
             assert_eq!(
                 graph.members(port.scope, Kind::Identifier).len(),
-                usize::from(collision.is_none())
+                usize::from(!suppresses)
             );
             assert_eq!(
                 graph.members(port.scope, Kind::Message).len(),
-                usize::from(collision.is_none())
+                usize::from(!suppresses)
             );
             if let Some(b) = custom {
                 assert_eq!(Some(graph.rows[&b.id].envelope.clone()), authored);
             }
         }
+    }
+    #[test]
+    fn older_catalog_without_station_id_still_seeds_the_port() {
+        use super::super::factory_defaults::{PortProfile, with_test_catalog_path};
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        let site = fresh().unwrap();
+        let scope = Scope::Site(site);
+        let dir = std::env::temp_dir().join(format!("rptadv-legacy-catalog-{site}"));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("factory-defaults-v1.json");
+        let mut catalog: Value =
+            serde_json::from_str(include_str!("factory_defaults.fixture.json")).unwrap();
+        assert!(
+            catalog
+                .as_object_mut()
+                .unwrap()
+                .remove("station_identifier")
+                .is_some()
+        );
+        fs::write(&path, catalog.to_string()).unwrap();
+
+        let mut graph = Graph {
+            site,
+            ports: Vec::new(),
+            members: Vec::new(),
+            rows: BTreeMap::new(),
+        };
+        let port = graph
+            .create(scope, Kind::Metadata, Some(PortKey::new("port")))
+            .unwrap();
+        with_test_catalog_path(&path, || {
+            graph.seed_port(port.scope, PortProfile::UsbSimplex, true)
+        })
+        .unwrap();
+        assert!(graph.slot(port.scope, Kind::Radio).is_some());
+        assert!(graph.members(port.scope, Kind::Identifier).is_empty());
+        assert!(graph.members(port.scope, Kind::Message).is_empty());
     }
 }

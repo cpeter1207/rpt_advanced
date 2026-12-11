@@ -664,6 +664,16 @@ mod factory_seed_tests {
 
     #[test]
     fn interrupted_seed_replays_selected_bytes_after_catalog_changes() {
+        check_interrupted_first_publication(false);
+    }
+
+    #[test]
+    fn interrupted_first_publication_rejects_an_operator_port_graph() {
+        check_interrupted_first_publication(true);
+    }
+
+    fn check_interrupted_first_publication(with_port: bool) {
+        use rpt_advanced_core::config::resources::{PortKey, manifest::ObjectReference};
         use std::{fs, os::unix::fs::DirBuilderExt};
 
         let next_id = || {
@@ -701,7 +711,43 @@ mod factory_seed_tests {
             }
             (binding, fields)
         });
-        let seed = seed_manifest(site, &next_id().to_string(), sections).unwrap();
+        let revision = next_id().to_string();
+        let mut seed = seed_manifest(site, &revision, sections).unwrap();
+        if with_port {
+            let id = next_id();
+            let binding = ResourceBinding {
+                id,
+                scope: ResourceScope::Port(id),
+                kind: ResourceKind::Metadata,
+            };
+            let bytes = json!({
+                "id": id.to_string(), "kind": "metadata", "key": "operator",
+                "configuration":{"name":"Operator port","inherit_from":"site","enabled":false},
+            })
+            .to_string()
+            .into_bytes();
+            let rows = seed
+                .manifest
+                .registry()
+                .bindings()
+                .map(|binding| (binding, seed.manifest.reference(binding.id).cloned()));
+            let port = (
+                binding,
+                Some(ObjectReference::new(
+                    revision.parse().unwrap(),
+                    hash(&bytes),
+                )),
+            );
+            seed.manifest = PublicManifest::new(
+                revision.parse().unwrap(),
+                revision.parse().unwrap(),
+                site,
+                &[(id, PortKey::new("operator"))],
+                rows.chain([port]),
+            )
+            .unwrap();
+            seed.objects.push((id, bytes));
+        }
         let objects = seed
             .objects
             .iter()
@@ -717,6 +763,13 @@ mod factory_seed_tests {
         .unwrap();
 
         let interrupted = tx.inspect().unwrap();
+        if with_port {
+            assert_eq!(
+                initial_publication(&interrupted),
+                Err(MaintenanceError::Conflict)
+            );
+            return;
+        }
         assert_eq!(
             initial_publication(&interrupted),
             Ok(&interrupted.state.desired)

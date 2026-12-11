@@ -30,6 +30,10 @@ impl Catalog {
             env!("CARGO_MANIFEST_DIR"),
             "/src/management/factory_defaults.fixture.json"
         );
+        #[cfg(test)]
+        if let Some(path) = TEST_CATALOG_PATH.with(|slot| slot.borrow().clone()) {
+            return Self::load_at(&path);
+        }
         Self::load_at(Path::new(PATH))
     }
 
@@ -85,6 +89,25 @@ impl Catalog {
     pub(super) fn courtesy(&self) -> &Value {
         &self.0["courtesy_tones"]
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CATALOG_PATH: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Give this thread a private catalog path without changing the installed archive.
+#[cfg(test)]
+pub(super) fn with_test_catalog_path<T>(path: &Path, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::path::PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_CATALOG_PATH.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(TEST_CATALOG_PATH.with(|slot| slot.replace(Some(path.into()))));
+    run()
 }
 
 /// Radio behavior selected during creation. A selector never becomes port metadata.
@@ -242,6 +265,63 @@ mod tests {
             Catalog::load_at(&file).unwrap().identifier_interval(),
             &json!(240_000)
         );
+    }
+
+    #[test]
+    fn schemas_retain_builtin_fields_without_advertising_packaged_defaults() {
+        let routes = inventory();
+        let check = |kind, create, parts: &[&str], fallback| {
+            let route = routes
+                .values()
+                .find(|route| {
+                    route.target
+                        == if create {
+                            Target::Collection(kind)
+                        } else {
+                            Target::Section(kind)
+                        }
+                        && route.path.starts_with("/configuration/site/")
+                })
+                .unwrap();
+            let advertised = || {
+                let document = super::super::schema::document(route, create);
+                let mut value = &document["properties"]["configuration"];
+                for part in parts {
+                    value = &value[*part];
+                }
+                value.clone()
+            };
+            if kind == Kind::Identifier {
+                assert_eq!(advertised(), json!(300_000));
+            } else {
+                assert!(!advertised().is_null(), "{kind:?}");
+            }
+            let absent = std::env::temp_dir().join(
+                rptadv_peer_support::working_files::transaction::new_identity()
+                    .unwrap()
+                    .to_string(),
+            );
+            with_test_catalog_path(&absent, || assert_eq!(advertised(), fallback, "{kind:?}"));
+        };
+        check(
+            Kind::Identifier,
+            true,
+            &[
+                "properties",
+                "timing",
+                "properties",
+                "interval_ms",
+                "default",
+            ],
+            json!(600_000),
+        );
+        check(
+            Kind::Courtesy,
+            true,
+            &["x-factory-courtesy-tones"],
+            Value::Null,
+        );
+        check(Kind::TxAudio, false, &["x-factory-defaults"], Value::Null);
     }
 
     #[test]
