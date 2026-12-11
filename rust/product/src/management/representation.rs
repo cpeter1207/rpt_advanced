@@ -35,18 +35,6 @@ pub(super) fn binding_id(s: &Snapshot, r: &Route, p: Parameters<'_>) -> Option<I
 
 #[cfg(test)]
 impl Api {
-    pub(super) fn with_commissioning(mut self, available: bool) -> Self {
-        if available {
-            self.routes.extend(
-                routes::commissioning_routes()
-                    .into_iter()
-                    .map(|route| (route.path.clone(), route)),
-            );
-            self.openapi = super::openapi::document(&self.mount, &self.routes);
-        }
-        self
-    }
-
     pub fn new(mount: &str) -> Result<Self, Fault> {
         Self::with_webrtc(mount, false)
     }
@@ -90,6 +78,18 @@ impl Api {
             routes,
             openapi,
         })
+    }
+
+    pub(super) fn with_commissioning(mut self, available: bool) -> Self {
+        if available {
+            self.routes.extend(
+                routes::commissioning_routes()
+                    .into_iter()
+                    .map(|route| (route.path.clone(), route)),
+            );
+            self.openapi = super::openapi::document(&self.mount, &self.routes);
+        }
+        self
     }
 
     pub fn lookup<'a, 'b>(&'a self, path: &'b str) -> Result<(&'a Route, Parameters<'b>), Fault> {
