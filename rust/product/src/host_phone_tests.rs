@@ -2147,6 +2147,16 @@ fn phone_dial_reports_operator_failure_and_retires_the_unregistered_caller_befor
 
     let pending = receipt(true);
     host.detach(LOCAL, remote, clock().now_ms);
+    // A dial can settle before the replaced audio generation has detached.
+    pump_until(&mut host, |host| {
+        host.runtime
+            .status(clock().now_ms)
+            .iter()
+            .any(|(node, status)| {
+                node == LOCAL && status.active.is_some() && status.retiring.is_none()
+            })
+    });
+    assert!(generation.is_current());
     host.fixture_reload(stations(&[], &[]), clock()).unwrap();
     assert!(!generation.is_current());
     host.settle_link_dial(pending, LOCAL, unanswered, false);
