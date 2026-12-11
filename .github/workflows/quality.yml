@@ -1,14 +1,87 @@
-name: Required quality
+# Branch-local replacement for .github/workflows/quality.yml only.
+# Do not merge this file, and never dispatch until explicitly authorized.
+name: Disposable ARM64 defaults replay
 on:
-  push:
-  pull_request:
   workflow_dispatch:
+    inputs:
+      candidate_artifact:
+        description: Exact completed candidate artifact ID from run 48815467587.
+        required: true
+        type: string
+      review_tools_ref:
+        description: Exact companion commit containing only the verified RX harness fix.
+        required: true
+        type: string
 permissions:
+  actions: read
   contents: read
 jobs:
-  push-preflight:
-    if: github.event_name == 'push'
-    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/preflight.yml@main
-  quality:
-    if: github.event_name != 'push'
-    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/quality.yml@main
+  replay:
+    if: github.ref_name == 'codex/defaults-qa-qemu-replay'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+      - name: Verify and download the existing candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ inputs.candidate_artifact }}
+          TOOLS_REF: ${{ inputs.review_tools_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT" =~ ^[1-9][0-9]+$ && "$TOOLS_REF" =~ ^[0-9a-f]{40}$ ]]
+          base=repos/cpeter1207/rpt_advanced/actions
+          gh api "$base/artifacts/$ARTIFACT" > candidate-metadata.json
+          digest=$(jq -er '
+            select(.id == ($id | tonumber) and .name == "defaults-arm64-candidate"
+              and .expired == false and .workflow_run.id == 48815467587
+              and .workflow_run.head_sha == "64761311a4b8f99ac57c366451e360cad243cd8e"
+              and .workflow_run.head_branch == "codex/defaults-qa-arm64-expanded") |
+            .digest | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")
+          ' --arg id "$ARTIFACT" candidate-metadata.json)
+          gh api "$base/artifacts/$ARTIFACT/zip" > candidate.zip
+          printf '%s  %s\n' "$digest" candidate.zip | sha256sum --check --strict
+          unzip -Z1 candidate.zip > paths
+          [[ $(wc -l < paths) == 11 && $(LC_ALL=C sort -u paths | wc -l) == 11 ]]
+          if grep -Eqv '^(source-commit[.]txt|SHA256SUMS|[A-Za-z0-9.+_~-]+[.]deb)$' paths; then
+            echo 'Unexpected path in candidate archive.' >&2
+            exit 1
+          fi
+          unzip -q candidate.zip -d candidate
+          printf 'Replay of candidate artifact %s from run 48815467587 (ZIP SHA256 %s)\n' \
+            "$ARTIFACT" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@v7
+        with:
+          repository: cpeter1207/rpt_advanced-workflows
+          ref: ${{ inputs.review_tools_ref }}
+          path: review-tools
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: cpeter1207/rpt-advanced-sd-image
+          ref: image-4-1
+          path: sd-source
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: cpeter1207/rpt-advanced-defaults
+          ref: 37abb32422c8e2d8d01c831d20606574c0a1cd5e
+          path: defaults-source
+          persist-credentials: false
+      - name: Install native ARM64 QEMU tools
+        run: |
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends cloud-guest-utils \
+            e2fsprogs qemu-system-arm openssh-client curl xz-utils gnupg dpkg-dev
+      - name: Verify existing archive in a disposable VM
+        run: |
+          bash review-tools/tools/defaults-acceptance/run-image-review.sh \
+            sd-source candidate defaults-source 64761311a4b8f99ac57c366451e360cad243cd8e \
+            defaults-appliance-review
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: defaults-arm64-appliance-replay
+          path: defaults-appliance-review/
+          if-no-files-found: ignore
+          retention-days: 7
