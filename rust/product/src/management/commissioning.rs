@@ -32,6 +32,9 @@ struct Lease {
     open: bool,
     save: Save,
     set_site_mode: bool,
+    sa818_devices: Vec<String>,
+    sa818_channel: Option<crate::commissioning_sa818::Channel>,
+    sa818_program_uncertain: bool,
 }
 
 impl Lease {
@@ -338,6 +341,9 @@ impl<R: Runtime> Backend<R> {
         };
         json!({"interface":lease.hardware.selected,"settings":lease.reading.settings,
             "observations":lease.reading.observations,"result":lease.reading.result,
+            "reference_heartbeat_seconds":radio::REFERENCE_HEARTBEAT_SECONDS,
+            "sa818_devices":lease.sa818_devices,"sa818_channel":lease.sa818_channel,
+            "sa818_program_uncertain":lease.sa818_program_uncertain,
             "lease_seconds":remaining,"save_state":lease.status(),"saved":saved,
             "_links":self.commissioning_links(id)})
     }
@@ -487,6 +493,46 @@ impl<R: Runtime> Backend<R> {
         {
             return Err(Fault::Conflict);
         }
+        if lease.sa818_program_uncertain
+            && matches!(command, Command::Test { .. } | Command::Save {})
+        {
+            return Err(Fault::Conflict);
+        }
+        if let Command::ProgramSa818 { channel } = command {
+            if !lease.open || !lease.sa818_devices.contains(&channel.device) || !channel.valid() {
+                return Err(Fault::Invalid);
+            }
+            let guard = self.store.files.try_edit().map_err(lock_error)?;
+            if Transaction::new(&guard, self.store.limits)
+                .inspect()?
+                .state
+                .desired
+                .revision
+                .as_str()
+                != lease.revision
+            {
+                return Err(Fault::Conflict);
+            }
+            match self.runtime.commissioning_program_sa818(id, &channel) {
+                Ok(reading) => {
+                    lease.reading = reading;
+                    lease.sa818_channel = Some(channel);
+                    lease.sa818_program_uncertain = false;
+                    lease.version = lease.version.wrapping_add(1);
+                    lease.until = Instant::now() + LIFETIME;
+                    return Ok((
+                        self.commissioning_resource(id, lease, path, route, StatusCode::OK),
+                        None,
+                    ));
+                }
+                Err(Fault::Unavailable) => {
+                    lease.sa818_channel = None;
+                    lease.sa818_program_uncertain = true;
+                    return Err(Fault::Unavailable);
+                }
+                Err(fault) => return Err(fault),
+            }
+        }
         if matches!(command, Command::Save {}) {
             drop(book);
             return self.save_commissioning(id, route);
@@ -512,18 +558,30 @@ impl<R: Runtime> Backend<R> {
         if lease.open {
             let (input, candidate) = match command {
                 Command::Settings { settings } => {
-                    let next = lease.reading.settings.update(settings)?;
-                    if !lease.set_site_mode && next.multiport != lease.reading.settings.multiport {
+                    let current = &lease.reading.settings;
+                    let next = current.update(settings)?;
+                    if !lease.set_site_mode && next.multiport != current.multiport {
                         return Err(Fault::Forbidden);
                     }
-                    let profile =
-                        self.compile_commissioning(id, &lease.revision, &next, &lease.hardware)?;
-                    (Input::Settings(next), Some(profile))
+                    let profile = if current.same_except_output_gains(&next) {
+                        None
+                    } else {
+                        Some(self.compile_commissioning(
+                            id,
+                            &lease.revision,
+                            &next,
+                            &lease.hardware,
+                        )?)
+                    };
+                    (Input::Settings(next), profile)
                 }
                 Command::Measure { kind } => (Input::Measure(kind), None),
                 Command::Test { signal } => (Input::Test(signal), None),
                 Command::Stop {} => (Input::Stop, None),
                 Command::Keepalive {} => (Input::Keepalive, None),
+                Command::ProgramSa818 { .. } => {
+                    unreachable!("hardware programming handled before settings")
+                }
                 Command::Save {} => unreachable!("durable operation handled separately"),
             };
             lease.reading = self
@@ -611,6 +669,9 @@ impl<R: Runtime> Backend<R> {
             open: true,
             save: Save::Idle,
             set_site_mode,
+            sa818_devices: self.runtime.commissioning_sa818_devices(),
+            sa818_channel: None,
+            sa818_program_uncertain: false,
         };
         let path = format!("{}/commissioning/{id}/", self.api.mount);
         let reply = self.commissioning_resource(id, &lease, &path, route, StatusCode::CREATED);

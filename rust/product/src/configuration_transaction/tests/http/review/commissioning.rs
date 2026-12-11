@@ -87,6 +87,9 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             Some(json!({"interface_id":selector})),
         );
         assert_eq!(opened.code, 201, "{}", opened.body);
+        assert_eq!(opened.body["reference_heartbeat_seconds"], 6);
+        assert_eq!(opened.body["sa818_devices"], json!([FIXTURE_SA818_DEVICE]));
+        assert!(opened.body["sa818_channel"].is_null());
         let session = &opened.headers["location"];
         let first_etag = &opened.headers["etag"];
         assert_eq!(opened.body["_links"]["self"]["href"], *session);
@@ -134,18 +137,110 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(staged.code, 200, "{}", staged.body);
         assert_ne!(staged.headers["etag"], *first_etag);
         assert_eq!(staged.body["settings"]["name"], "Fixture Commissioned");
+        let mut program = json!({"action":"program_sa818","channel":{
+            "device":FIXTURE_SA818_DEVICE,"rx_hz":446_100_000,"offset_hz":0,
+            "bandwidth":"wide","squelch":4,"rx_tone":"0000","tx_tone":"0000"
+        }});
+        let staged_etag = &staged.headers["etag"];
+        for (field, value) in [
+            ("device", json!("/dev/ttyUSB42")),
+            ("rx_hz", json!(200_000_000)),
+        ] {
+            let mut invalid = program.clone();
+            invalid["channel"][field] = value;
+            let rejected = send("POST", session, Some(staged_etag), Some(invalid));
+            assert_eq!(rejected.code, 422, "{}", rejected.body);
+        }
+        let programmed = send("POST", session, Some(staged_etag), Some(program.clone()));
+        assert_eq!(programmed.code, 200, "{}", programmed.body);
+        assert_eq!(programmed.body["sa818_channel"], program["channel"]);
+        assert_eq!(programmed.body["sa818_program_uncertain"], false);
+        assert_ne!(programmed.headers["etag"], *staged_etag);
         let keyed = send(
             "POST",
             session,
-            Some(&staged.headers["etag"]),
+            Some(&programmed.headers["etag"]),
             Some(json!({"action":"test","signal":"reference"})),
         );
         assert_eq!(keyed.code, 200, "{}", keyed.body);
         assert_eq!(keyed.body["observations"]["ptt_requested"], true);
-        let stopped = send(
+        let while_keyed = send(
             "POST",
             session,
             Some(&keyed.headers["etag"]),
+            Some(program.clone()),
+        );
+        assert_eq!(while_keyed.code, 409, "{}", while_keyed.body);
+        let gain = send(
+            "POST",
+            session,
+            Some(&keyed.headers["etag"]),
+            Some(json!({"action":"settings","settings":{"tx_a_gain":320,"tx_b_gain":470}})),
+        );
+        assert_eq!(gain.code, 200, "{}", gain.body);
+        assert_eq!(gain.body["observations"]["ptt_requested"], true);
+        assert_eq!(gain.body["settings"]["tx_a_gain"], 320);
+        assert_eq!(gain.body["settings"]["tx_b_gain"], 470);
+        let renewed = send(
+            "POST",
+            session,
+            Some(&gain.headers["etag"]),
+            Some(json!({"action":"keepalive"})),
+        );
+        assert_eq!(renewed.code, 200, "{}", renewed.body);
+        assert_eq!(renewed.headers["etag"], gain.headers["etag"]);
+        assert_eq!(renewed.body["observations"]["ptt_requested"], true);
+        let stopped = send(
+            "POST",
+            session,
+            Some(&renewed.headers["etag"]),
+            Some(json!({"action":"stop"})),
+        );
+        assert_eq!(stopped.code, 200, "{}", stopped.body);
+        assert_eq!(stopped.body["observations"]["ptt_requested"], false);
+
+        program["channel"]["offset_hz"] = json!(-5_000_000);
+        runtime
+            .commissioning_sa818_unavailable
+            .store(true, Ordering::Release);
+        let lost = send(
+            "POST",
+            session,
+            Some(&stopped.headers["etag"]),
+            Some(program.clone()),
+        );
+        assert_eq!(lost.code, 503, "{}", lost.body);
+        let uncertain = send("GET", session, None, None);
+        assert_eq!(uncertain.code, 200, "{}", uncertain.body);
+        assert_eq!(uncertain.body["sa818_program_uncertain"], true);
+        assert!(uncertain.body["sa818_channel"].is_null());
+        let uncertain_etag = &uncertain.headers["etag"];
+        for command in [
+            json!({"action":"test","signal":"reference"}),
+            json!({"action":"save"}),
+        ] {
+            let blocked = send("POST", session, Some(uncertain_etag), Some(command));
+            assert_eq!(blocked.code, 409, "{}", blocked.body);
+        }
+        runtime
+            .commissioning_sa818_unavailable
+            .store(false, Ordering::Release);
+        let retried = send("POST", session, Some(uncertain_etag), Some(program.clone()));
+        assert_eq!(retried.code, 200, "{}", retried.body);
+        assert_eq!(retried.body["sa818_channel"], program["channel"]);
+        assert_eq!(retried.body["sa818_program_uncertain"], false);
+        let rekeyed = send(
+            "POST",
+            session,
+            Some(&retried.headers["etag"]),
+            Some(json!({"action":"test","signal":"reference"})),
+        );
+        assert_eq!(rekeyed.code, 200, "{}", rekeyed.body);
+        assert_eq!(rekeyed.body["observations"]["ptt_requested"], true);
+        let stopped = send(
+            "POST",
+            session,
+            Some(&rekeyed.headers["etag"]),
             Some(json!({"action":"stop"})),
         );
         assert_eq!(stopped.code, 200, "{}", stopped.body);

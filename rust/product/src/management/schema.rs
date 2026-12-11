@@ -881,6 +881,15 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
              "required":["action","kind"],"additionalProperties":false},
             {"type":"object","properties":{"action":{"const":"test"},"signal":{"enum":["carrier","reference","signaling","verify"]}},
              "required":["action","signal"],"additionalProperties":false},
+            {"type":"object","properties":{"action":{"const":"program_sa818"},"channel":{
+                "type":"object","properties":{"device":{"type":"string","minLength":1,"maxLength":512},
+                    "rx_hz":{"type":"integer","minimum":134000000,"maximum":480000000,"multipleOf":100},
+                    "offset_hz":{"type":"integer","multipleOf":100},"bandwidth":{"enum":["wide","narrow"]},
+                    "squelch":{"type":"integer","minimum":0,"maximum":8},
+                    "rx_tone":{"type":"string","pattern":"^[0-9]{4}$|^[0-7]{3}[NI]$"},
+                    "tx_tone":{"type":"string","pattern":"^[0-9]{4}$|^[0-7]{3}[NI]$"}},
+                 "required":["device","rx_hz","offset_hz","bandwidth","squelch","rx_tone","tx_tone"],"additionalProperties":false}},
+             "required":["action","channel"],"additionalProperties":false},
             {"type":"object","properties":{"action":{"enum":["stop","keepalive","save"]}},
              "required":["action"],"additionalProperties":false}
         ]}),

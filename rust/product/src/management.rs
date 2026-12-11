@@ -319,6 +319,18 @@ pub trait Runtime: Send + Sync + 'static {
     fn commissioning_snapshot(&self, _id: Id) -> Result<crate::commissioning::Reading, Fault> {
         Err(Fault::Unavailable)
     }
+    /// List local serial ports that are unassigned and available to setup.
+    fn commissioning_sa818_devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Program a complete SA818 channel while the current setup interface is idle.
+    fn commissioning_program_sa818(
+        &self,
+        _id: Id,
+        _channel: &crate::commissioning_sa818::Channel,
+    ) -> Result<crate::commissioning::Reading, Fault> {
+        Err(Fault::Unavailable)
+    }
     /// Execute one operation under the existing native test owner.
     fn commissioning_input(
         &self,

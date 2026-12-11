@@ -8,8 +8,11 @@ use serde_json::{Map, Value};
 /// Time since the last explicit renewal before the controller closes a draft.
 pub const LEASE_SECONDS: u64 = 60;
 
-/// Bound for one explicitly requested transmit test.
+/// Maximum duration of a carrier, signaling, or final verification test.
 pub const TEST_SECONDS: u64 = 12;
+
+/// Maximum gap between authorized renewals of the transmit reference.
+pub const REFERENCE_HEARTBEAT_SECONDS: u64 = 6;
 
 /// Capabilities the host can verify for the selected test interface.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -315,6 +318,13 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn same_except_output_gains(&self, next: &Self) -> bool {
+        let mut expected = self.clone();
+        expected.tx_a_gain = next.tx_a_gain;
+        expected.tx_b_gain = next.tx_b_gain;
+        expected == *next
+    }
+
     pub(crate) fn update(&self, changes: Map<String, Value>) -> Result<Self, Fault> {
         let mut prior = serde_json::to_value(self).map_err(|_| Fault::Invalid)?;
         prior.as_object_mut().ok_or(Fault::Invalid)?.extend(changes);
@@ -361,20 +371,29 @@ pub enum Input {
     Settings(Settings),
     /// Start a bounded receive measurement.
     Measure(Measurement),
-    /// Explicitly request one bounded native TX test.
+    /// Start one native TX test under the commissioning interlocks.
     Test(TestSignal),
     /// Deassert test PTT and clear test signals first.
     Stop,
-    /// Extend the idle lease without extending test PTT.
+    /// Extend the draft lease and an already active transmit reference.
     Keepalive,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
-    Settings { settings: Map<String, Value> },
-    Measure { kind: Measurement },
-    Test { signal: TestSignal },
+    Settings {
+        settings: Map<String, Value>,
+    },
+    Measure {
+        kind: Measurement,
+    },
+    Test {
+        signal: TestSignal,
+    },
+    ProgramSa818 {
+        channel: crate::commissioning_sa818::Channel,
+    },
     Stop {},
     Keepalive {},
     Save {},

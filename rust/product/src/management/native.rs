@@ -257,6 +257,23 @@ impl Runtime for NativeRuntime {
         self.engine.commissioning_snapshot_native(id).map_err(fault)
     }
 
+    fn commissioning_sa818_devices(&self) -> Vec<String> {
+        self.engine.commissioning_sa818_devices_native()
+    }
+
+    fn commissioning_program_sa818(
+        &self,
+        id: ResourceId,
+        channel: &crate::commissioning_sa818::Channel,
+    ) -> Result<Reading, Fault> {
+        let idle = self
+            .engine
+            .commissioning_prepare_sa818_native(id, channel.device.clone())
+            .map_err(fault)?;
+        crate::commissioning_sa818::program(channel).map_err(fault)?;
+        Ok(idle)
+    }
+
     fn commissioning_input(
         &self,
         id: ResourceId,

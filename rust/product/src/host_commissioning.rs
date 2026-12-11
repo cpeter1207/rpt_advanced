@@ -8,7 +8,7 @@ use crate::{
         TestSignal, ToneFamily,
     },
     commissioning_calibration::{ctcss_gain_delta, fit_dtmf, voice_gain_delta},
-    commissioning_hardware, commissioning_presets,
+    commissioning_hardware, commissioning_presets, commissioning_sa818,
     lifecycle::Engine,
     radio_feedback::{FRESH_MS, PhysicalTransmit},
     services::{Radio, StationBinding, StationFinish, StationStage},
@@ -16,11 +16,11 @@ use crate::{
 };
 use rpt_advanced_core::{
     audio::DtmfDetector,
-    config::FanMode,
     config::resources::{
         candidate::{ResourceId, ResourceScope},
         profiles::radio::{AudioBackend, OutputRoute, RadioPortProfile, SignalSource, TurnoffMode},
     },
+    config::{FanMode, SiteBackend},
     runtime::RuntimeError,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -39,6 +39,7 @@ use std::{
 const SITE_PERMIT_MS: u64 = 250;
 const LEASE_MS: u64 = setup::LEASE_SECONDS * 1_000;
 const TEST_MS: u64 = setup::TEST_SECONDS * 1_000;
+const REFERENCE_HEARTBEAT_MS: u64 = setup::REFERENCE_HEARTBEAT_SECONDS * 1_000;
 const SQUELCH_SAMPLE_MS: u64 = 750;
 const SQUELCH_STABLE_MS: u64 = 180;
 const GUIDED_RECEIVE_MS: u64 = 24_000;
@@ -71,20 +72,30 @@ impl Drive {
     }
 
     fn refresh_site(&self, now: u64, permit: bool) {
-        self.site_until.store(
-            if permit {
-                now.saturating_add(SITE_PERMIT_MS)
-            } else {
-                0
-            },
-            Ordering::Release,
-        );
         if !permit {
+            self.site_until.store(0, Ordering::Release);
+            self.stop();
+            return;
+        }
+        if now >= self.site_until.load(Ordering::Acquire) {
             self.stop();
         }
+        self.site_until
+            .store(now.saturating_add(SITE_PERMIT_MS), Ordering::Release);
     }
 
     fn keepalive(&self, now: u64) {
+        let test = self.test.load(Ordering::Acquire);
+        if self.active(now) == Some(TestDrive::Reference) {
+            let next = Self::test_until(
+                now.saturating_add(REFERENCE_HEARTBEAT_MS),
+                TestDrive::Reference,
+            );
+            // The callback may clear the drive at any time. A renewal never restores it.
+            let _ = self
+                .test
+                .compare_exchange(test, next, Ordering::AcqRel, Ordering::Acquire);
+        }
         self.lease_until
             .store(now.saturating_add(LEASE_MS), Ordering::Release);
     }
@@ -103,13 +114,21 @@ impl Drive {
         if !self.permitted(now) || self.active(now).is_some() {
             return Err(RuntimeError::Busy);
         }
+        let duration = if signal == TestDrive::Reference {
+            REFERENCE_HEARTBEAT_MS
+        } else {
+            timeout.min(TEST_MS)
+        };
         let until = now
-            .saturating_add(timeout.min(TEST_MS))
-            .min(self.lease_until.load(Ordering::Acquire))
-            .min(u64::MAX >> 2);
+            .saturating_add(duration)
+            .min(self.lease_until.load(Ordering::Acquire));
         self.test
-            .store((until << 2) | signal as u64, Ordering::Release);
+            .store(Self::test_until(until, signal), Ordering::Release);
         Ok(())
+    }
+
+    fn test_until(until: u64, signal: TestDrive) -> u64 {
+        (until.min(u64::MAX >> 2) << 2) | signal as u64
     }
 
     fn active(&self, now: u64) -> Option<TestDrive> {
@@ -1118,25 +1137,51 @@ impl ProvisionalRadio {
             settings.tx_a_gain,
             settings.tx_b_gain,
         ];
-        for (index, (target, level)) in MIXERS.into_iter().zip(desired).enumerate() {
-            let Some(level) = level.or_else(|| {
-                self.changed_mixers[index]
-                    .then_some(self.original_mixers[index])
-                    .flatten()
-            }) else {
-                continue;
-            };
-            let origin = self.original_mixers[index].ok_or(RuntimeError::Unavailable)?;
-            if desired[index].is_some() && !(16..=999).contains(&level) {
-                return Err(RuntimeError::Rejected);
-            }
-            if self.mixer(target)? != level {
-                self.changed_mixers[index] = true;
-                self.set_mixer(target, level)?;
-            }
-            self.changed_mixers[index] = level != origin;
+        for (index, level) in desired.into_iter().enumerate() {
+            self.apply_mixer(index, level)?;
         }
         Ok(())
+    }
+
+    fn apply_mixer(&mut self, index: usize, desired: Option<u16>) -> Result<(), RuntimeError> {
+        let Some(level) = desired.or_else(|| {
+            self.changed_mixers[index]
+                .then_some(self.original_mixers[index])
+                .flatten()
+        }) else {
+            return Ok(());
+        };
+        let original = self.original_mixers[index].ok_or(RuntimeError::Unavailable)?;
+        if desired.is_some() && !(16..=999).contains(&level) {
+            return Err(RuntimeError::Rejected);
+        }
+        let target = MIXERS[index];
+        if self.mixer(target)? != level {
+            self.changed_mixers[index] = true;
+            self.set_mixer(target, level)?;
+        }
+        self.changed_mixers[index] = level != original;
+        Ok(())
+    }
+
+    fn apply_output_gains(&mut self, settings: Settings) -> Result<(), RuntimeError> {
+        let update = (|| {
+            if self.settings.tx_a_gain != settings.tx_a_gain {
+                self.apply_mixer(1, settings.tx_a_gain)?;
+            }
+            if self.settings.tx_b_gain != settings.tx_b_gain {
+                self.apply_mixer(2, settings.tx_b_gain)?;
+            }
+            Ok(())
+        })();
+        if update.is_err() {
+            self.stop();
+            self.closing = true;
+        } else {
+            self.settings = settings;
+            self.callbacks.drive.keepalive(self.callbacks.now());
+        }
+        update
     }
 
     fn persist_mixers(&mut self) {
@@ -1349,6 +1394,61 @@ impl Host {
             }
         }
         Ok(devices)
+    }
+
+    fn unassigned_sa818_devices(&self) -> Result<Vec<String>, RuntimeError> {
+        let live = self
+            .runtime
+            .modular_configuration()
+            .ok_or(RuntimeError::Unavailable)?;
+        let mut reserved = std::collections::BTreeSet::new();
+        for (_, id) in live.registry.port_keys() {
+            let Some(profile) = live.radio.port(id).filter(|port| port.metadata.enabled) else {
+                continue;
+            };
+            if let Some(path) = &profile.interface.serial.device {
+                reserved.extend(commissioning_sa818::serial_identity(path));
+            }
+            for key in ["rig_pathname", "ptt_pathname", "dcd_pathname"] {
+                if let Some(path) = profile.remote.hamlib_options.get(key) {
+                    reserved.extend(commissioning_sa818::serial_identity(path));
+                }
+            }
+        }
+        for settings in live.acquisition.values() {
+            let endpoints = settings
+                .sensors
+                .iter()
+                .filter(|item| item.enabled)
+                .filter_map(|item| item.endpoint.as_ref())
+                .chain(
+                    settings
+                        .inputs
+                        .iter()
+                        .filter(|item| item.enabled)
+                        .filter_map(|item| item.endpoint.as_ref()),
+                )
+                .chain(
+                    settings
+                        .outputs
+                        .iter()
+                        .filter(|item| item.enabled)
+                        .filter_map(|item| item.endpoint.as_ref()),
+                );
+            reserved.extend(
+                endpoints
+                    .filter(|endpoint| endpoint.backend == SiteBackend::Serial)
+                    .filter_map(|endpoint| commissioning_sa818::serial_identity(&endpoint.device)),
+            );
+        }
+        let ports = commissioning_sa818::devices();
+        Ok(ports
+            .into_iter()
+            .filter(|device| {
+                commissioning_sa818::serial_identity(device)
+                    .is_some_and(|identity| !reserved.contains(&identity))
+            })
+            .collect())
     }
 
     fn bind_commissioning(&self, selection: &Selection) -> Result<PortHardware, RuntimeError> {
@@ -1752,6 +1852,10 @@ impl Host {
                     .store(token, Ordering::Release);
             }
             Input::Settings(settings) => {
+                if owner.settings.same_except_output_gains(&settings) {
+                    owner.apply_output_gains(settings)?;
+                    return Ok(owner.reading());
+                }
                 let profile = profile.ok_or(RuntimeError::Rejected)?;
                 if profile.id != id || profile.interface.audio != owner.profile.interface.audio {
                     owner.stop();
@@ -1760,10 +1864,8 @@ impl Host {
                 let mut expected = owner.settings.clone();
                 expected.tx_a_gain = settings.tx_a_gain;
                 expected.tx_b_gain = settings.tx_b_gain;
-                let dac_only = expected == settings;
                 expected.tx_signaling_level_dbfs = settings.tx_signaling_level_dbfs;
                 let tone_only = expected == settings
-                    && !dac_only
                     && owner.callbacks.drive.active(now) == Some(TestDrive::Signaling);
                 let recheck_cos = owner
                     .measurement
@@ -1771,25 +1873,23 @@ impl Host {
                     .filter(|check| check.kind == Measurement::Cos)
                     .filter(|_| owner.settings.cos_inverted != settings.cos_inverted)
                     .map(|check| check.token);
-                if !dac_only && !tone_only {
+                if !tone_only {
                     owner.stop();
                 }
                 owner.measurement = None;
                 owner.callbacks.probe_request.store(0, Ordering::Release);
-                if !dac_only {
-                    let mut active_profile = profile.clone();
-                    if tone_only {
-                        tune_transmit(&mut active_profile, TestSignal::Signaling);
-                    }
-                    if recheck_cos.is_some() {
-                        tune_receive(&mut active_profile, Measurement::Cos, settings.cos_inverted);
-                    }
-                    if let Err(error) =
-                        self.apply_commissioning_profile(&active_profile, active_profile != profile)
-                    {
-                        self.commissioning.as_ref().expect("retained owner").stop();
-                        return Err(error);
-                    }
+                let mut active_profile = profile.clone();
+                if tone_only {
+                    tune_transmit(&mut active_profile, TestSignal::Signaling);
+                }
+                if recheck_cos.is_some() {
+                    tune_receive(&mut active_profile, Measurement::Cos, settings.cos_inverted);
+                }
+                if let Err(error) =
+                    self.apply_commissioning_profile(&active_profile, active_profile != profile)
+                {
+                    self.commissioning.as_ref().expect("retained owner").stop();
+                    return Err(error);
                 }
                 let owner = self.commissioning.as_mut().expect("retained owner");
                 if let Err(error) = owner.apply_mixers(&settings) {
@@ -1890,6 +1990,29 @@ impl Engine {
         self: &Arc<Self>,
     ) -> Result<Vec<Interface>, RuntimeError> {
         self.run(|host| host.inventory_commissioning())
+    }
+    pub(crate) fn commissioning_sa818_devices_native(self: &Arc<Self>) -> Vec<String> {
+        self.run(|host| host.unassigned_sa818_devices())
+            .unwrap_or_default()
+    }
+    pub(crate) fn commissioning_prepare_sa818_native(
+        self: &Arc<Self>,
+        id: ResourceId,
+        device: String,
+    ) -> Result<Reading, RuntimeError> {
+        self.run(move |host| {
+            let owner = host.commissioning_owner(id)?;
+            let now = owner.callbacks.now();
+            let idle = owner.callbacks.ptt_idle_ms.load(Ordering::Acquire);
+            if owner.callbacks.drive.active(now).is_some()
+                || idle == 0
+                || now.saturating_sub(idle - 1) > FRESH_MS
+                || !host.unassigned_sa818_devices()?.contains(&device)
+            {
+                return Err(RuntimeError::Busy);
+            }
+            host.input_commissioning(id, Input::Stop, None)
+        })
     }
     pub(crate) fn commissioning_bind_native(
         self: &Arc<Self>,
@@ -2058,5 +2181,43 @@ mod tests {
         assert_eq!(drive.arm(310, TestDrive::Carrier, 200), Ok(()));
         drive.refresh_site(311, false);
         assert_eq!(drive.active(311), None);
+    }
+
+    #[test]
+    fn commissioning_reference_holds_while_renewed_and_cannot_rekey_after_expiry() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let drive = Drive::new(Arc::clone(&gate));
+        drive.refresh_site(0, true);
+        assert_eq!(drive.arm(0, TestDrive::Reference, 250), Ok(()));
+        let after_old_limit = TEST_MS + 1_000;
+        for now in (100..=after_old_limit).step_by(100) {
+            drive.refresh_site(now, true);
+            if now % 2_000 == 0 {
+                drive.keepalive(now);
+            }
+            assert_eq!(drive.active(now), Some(TestDrive::Reference));
+        }
+        for now in (after_old_limit + 100..18_000).step_by(100) {
+            drive.refresh_site(now, true);
+            assert_eq!(drive.active(now), Some(TestDrive::Reference));
+        }
+        drive.refresh_site(18_000, true);
+        drive.keepalive(18_000);
+        assert_eq!(drive.active(18_000), None);
+
+        assert_eq!(drive.arm(18_000, TestDrive::Reference, TEST_MS), Ok(()));
+        drive.stop();
+        drive.keepalive(18_010);
+        assert_eq!(drive.active(18_010), None);
+        assert_eq!(drive.arm(18_020, TestDrive::Reference, TEST_MS), Ok(()));
+        // The control loop missed the site heartbeat while no audio callback ran.
+        drive.refresh_site(18_251, true);
+        drive.keepalive(18_251);
+        assert_eq!(drive.active(18_251), None);
+        assert_eq!(drive.arm(18_251, TestDrive::Reference, TEST_MS), Ok(()));
+        gate.store(true, Ordering::Release);
+        drive.keepalive(18_252);
+        gate.store(false, Ordering::Release);
+        assert_eq!(drive.active(18_253), None);
     }
 }

@@ -21,6 +21,7 @@ def test_standalone_service_runs_as_dedicated_unprivileged_user() -> None:
     service = (ROOT / "debian/rpt-advanced.service").read_text(encoding="utf-8")
     assert "User=rpt-advanced" in service
     assert "Group=rpt-advanced" in service
+    assert "SupplementaryGroups=audio dialout" in service
     assert (
         "ExecStart=/usr/bin/rpt-advanced --foreground /etc/rpt_advanced/rpt_advanced.service.json"
         in service

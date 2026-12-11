@@ -16,6 +16,9 @@ pub mod commissioning_hardware;
 #[cfg(target_os = "linux")]
 mod commissioning_presets;
 #[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod commissioning_sa818;
+#[cfg(target_os = "linux")]
 pub mod configuration_capture;
 #[cfg(target_os = "linux")]
 pub mod configuration_manifest;

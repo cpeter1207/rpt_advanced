@@ -28,6 +28,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const FIXTURE_SA818_DEVICE: &str = "/dev/ttyUSB9";
+
 #[derive(PartialEq, Eq)]
 enum WorkingEditPoint {
     AfterPrepare,
@@ -43,6 +45,7 @@ enum OperationTransition {
 #[derive(Default)]
 pub(crate) struct RuntimeFixture {
     commissioning_enabled: AtomicBool,
+    commissioning_sa818_unavailable: AtomicBool,
     commissioning: Mutex<
         Option<(
             ResourceId,
@@ -123,6 +126,8 @@ impl RuntimeFixture {
                 capabilities: Capabilities {
                     dsp_squelch: true,
                     ptt: true,
+                    tx_a_gain: true,
+                    tx_b_gain: true,
                     ..Default::default()
                 },
                 control_pins: Vec::new(),
@@ -275,11 +280,33 @@ impl Runtime for RuntimeFixture {
             .ok_or(Fault::Gone)
     }
 
+    fn commissioning_sa818_devices(&self) -> Vec<String> {
+        vec![FIXTURE_SA818_DEVICE.into()]
+    }
+
+    fn commissioning_program_sa818(
+        &self,
+        id: ResourceId,
+        channel: &crate::commissioning_sa818::Channel,
+    ) -> Result<commissioning_fixture::Reading, Fault> {
+        let reading = self.commissioning_snapshot(id)?;
+        if reading.observations.ptt_requested == Some(true) {
+            return Err(Fault::Conflict);
+        }
+        if channel.device != FIXTURE_SA818_DEVICE {
+            return Err(Fault::Missing);
+        }
+        if self.commissioning_sa818_unavailable.load(Ordering::Acquire) {
+            return Err(Fault::Unavailable);
+        }
+        Ok(reading)
+    }
+
     fn commissioning_input(
         &self,
         id: ResourceId,
         input: commissioning_fixture::Input,
-        _profile: Option<&rpt_advanced_core::config::resources::profiles::radio::RadioPortProfile>,
+        profile: Option<&rpt_advanced_core::config::resources::profiles::radio::RadioPortProfile>,
     ) -> Result<commissioning_fixture::Reading, Fault> {
         use commissioning_fixture::{Input, MeasurementState, ResultStatus};
         let mut owner = self.commissioning.lock().unwrap();
@@ -288,7 +315,13 @@ impl Runtime for RuntimeFixture {
             .filter(|(owner, _, _)| *owner == id)
             .ok_or(Fault::Gone)?;
         match input {
-            Input::Settings(settings) => reading.settings = settings,
+            Input::Settings(settings) => {
+                let mut without_profile_edit = reading.settings.clone();
+                without_profile_edit.tx_a_gain = settings.tx_a_gain;
+                without_profile_edit.tx_b_gain = settings.tx_b_gain;
+                assert_eq!(profile.is_none(), without_profile_edit == settings);
+                reading.settings = settings;
+            }
             Input::Test(_) => reading.observations.ptt_requested = Some(true),
             Input::Stop => reading.observations.ptt_requested = Some(false),
             Input::Measure(kind) => {

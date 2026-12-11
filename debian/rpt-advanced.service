@@ -8,7 +8,7 @@ ConditionPathExists=/etc/rpt_advanced/rpt_advanced.service.json
 Type=simple
 User=rpt-advanced
 Group=rpt-advanced
-SupplementaryGroups=audio
+SupplementaryGroups=audio dialout
 ExecStart=/usr/bin/rpt-advanced --foreground /etc/rpt_advanced/rpt_advanced.service.json
 Environment=RPT_ADVANCED_API_URL=https://localhost:8443/api/v1/
 ExecReload=/usr/bin/rpt-advanced-cli --url ${RPT_ADVANCED_API_URL} --ca %d/rpt-advanced.cli.server-ca --cert %d/rpt-advanced.cli.client-cert --key %d/rpt-advanced.cli.client-key reload
