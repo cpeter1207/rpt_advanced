@@ -1176,6 +1176,11 @@ impl Radio {
         &mut self,
         now_ms: u64,
     ) -> Option<crate::radio_feedback::PhysicalStatus> {
+        crate::radio_feedback::PhysicalStatus::from_status(&self.physical_status_raw()?, now_ms)
+    }
+
+    /// Read the complete installed SDK snapshot for an isolated test owner.
+    pub(crate) fn physical_status_raw(&mut self) -> Option<abi::UrpNativePhysicalStatus> {
         let control = self.services.0.radio_control?;
         // SAFETY: the flat wrapper holds only initialized scalar/control fields.
         let mut result: abi::rptadv_radio_physical_status_v1 = unsafe { std::mem::zeroed() };
@@ -1204,7 +1209,7 @@ impl Radio {
         {
             return None;
         }
-        crate::radio_feedback::PhysicalStatus::from_status(&result.status, now_ms)
+        (result.status.running == 1).then_some(result.status)
     }
 
     /// Attach both stable endpoints and start the channel.

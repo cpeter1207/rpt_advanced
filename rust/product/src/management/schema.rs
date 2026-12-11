@@ -864,6 +864,24 @@ pub(super) fn response_document(route: &Route) -> Value {
 /// Rooted schema with only transitively used reusable definitions.
 pub(super) fn document(route: &Route, create: bool) -> Value {
     let mut schema = match route.target {
+        Target::Commissioning => json!({"oneOf":[
+            {"type":"object","properties":{"interface_id":{"type":"string","minLength":1,"maxLength":128}},
+             "required":["interface_id"],"additionalProperties":false},
+            {"type":"object","properties":{"manual":{"type":"object","properties":{
+                "backend":{"enum":["alsa","usb"]},"device_identifier":{"type":"string","minLength":1,"maxLength":128}},
+             "required":["backend","device_identifier"],"additionalProperties":false}},
+             "required":["manual"],"additionalProperties":false}
+        ]}),
+        Target::CommissioningSession => json!({"oneOf":[
+            {"type":"object","properties":{"action":{"const":"settings"},"settings":{"type":"object"}},
+             "required":["action","settings"],"additionalProperties":false},
+            {"type":"object","properties":{"action":{"const":"measure"},"kind":{"enum":["noise","cos","squelch","voice","dtmf","dtmf_full","ctcss","receive"]}},
+             "required":["action","kind"],"additionalProperties":false},
+            {"type":"object","properties":{"action":{"const":"test"},"signal":{"enum":["carrier","reference","signaling","verify"]}},
+             "required":["action","signal"],"additionalProperties":false},
+            {"type":"object","properties":{"action":{"enum":["stop","keepalive","save"]}},
+             "required":["action"],"additionalProperties":false}
+        ]}),
         Target::WebRtcSessions => json!({
             "type":"object",
             "properties":{"direction":{"enum":["receive_only","transceive"]},"offer":sdp_offer()},

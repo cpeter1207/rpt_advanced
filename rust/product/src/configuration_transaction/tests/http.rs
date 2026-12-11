@@ -1,5 +1,6 @@
 //! Exercise the actual mTLS admission, HAL coordinator, durable edit guard and owner handoff.
 use super::*;
+use crate::commissioning as commissioning_fixture;
 #[path = "../../../../peer-support/tests/support/https_frontend.rs"]
 mod frontend;
 mod review;
@@ -41,6 +42,14 @@ enum OperationTransition {
 
 #[derive(Default)]
 pub(crate) struct RuntimeFixture {
+    commissioning_enabled: AtomicBool,
+    commissioning: Mutex<
+        Option<(
+            ResourceId,
+            commissioning_fixture::PortHardware,
+            commissioning_fixture::Reading,
+        )>,
+    >,
     validate_message_uploads: AtomicBool,
     speech_uploads_unavailable: AtomicBool,
     speech_verification_pause: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
@@ -100,6 +109,34 @@ pub(crate) struct RuntimeFixture {
 }
 
 impl RuntimeFixture {
+    fn commissioning_hardware() -> commissioning_fixture::PortHardware {
+        use commissioning_fixture::{Capabilities, Interface, PortHardware};
+        PortHardware {
+            selected: Interface {
+                id: "fixture-radio".into(),
+                label: "Fixture radio".into(),
+                available: true,
+                device_identifier: "hw:3,0".into(),
+                serial: Some("fixture-serial".into()),
+                location: None,
+                audio: None,
+                capabilities: Capabilities {
+                    dsp_squelch: true,
+                    ptt: true,
+                    ..Default::default()
+                },
+                control_pins: Vec::new(),
+            },
+            interface: serde_json::Map::from_iter([(
+                "audio".into(),
+                json!({
+                    "backend":"alsa", "device_selection":"exact", "device_identifier":"hw:3,0",
+                    "input_device_channels":1, "output_device_channels":1
+                }),
+            )]),
+        }
+    }
+
     pub(crate) fn transport_events(&self) -> Vec<rptadv_peer_support::https::TransportEvent> {
         self.transport_events.lock().unwrap().clone()
     }
@@ -178,6 +215,106 @@ impl RuntimeFixture {
 }
 
 impl Runtime for RuntimeFixture {
+    fn supports_commissioning(&self) -> bool {
+        self.commissioning_enabled.load(Ordering::Acquire)
+    }
+
+    fn commissioning_inventory(&self) -> Result<Vec<commissioning_fixture::Interface>, Fault> {
+        Ok(vec![Self::commissioning_hardware().selected])
+    }
+
+    fn commissioning_bind(
+        &self,
+        selection: &commissioning_fixture::Selection,
+    ) -> Result<commissioning_fixture::PortHardware, Fault> {
+        let hardware = Self::commissioning_hardware();
+        match selection {
+            commissioning_fixture::Selection::Discovered { interface_id }
+                if *interface_id == hardware.selected.id =>
+            {
+                Ok(hardware)
+            }
+            _ => Err(Fault::Missing),
+        }
+    }
+
+    fn commissioning_open(
+        &self,
+        id: ResourceId,
+        hardware: &commissioning_fixture::PortHardware,
+        settings: &commissioning_fixture::Settings,
+        _revision: &str,
+        _profile: &rpt_advanced_core::config::resources::profiles::radio::RadioPortProfile,
+    ) -> Result<commissioning_fixture::Reading, Fault> {
+        let mut owner = self.commissioning.lock().unwrap();
+        if owner.is_some() {
+            return Err(Fault::Conflict);
+        }
+        let reading = commissioning_fixture::Reading {
+            settings: settings.clone(),
+            ..Default::default()
+        };
+        *owner = Some((id, hardware.clone(), reading.clone()));
+        Ok(reading)
+    }
+
+    fn commissioning_snapshot(
+        &self,
+        id: ResourceId,
+    ) -> Result<commissioning_fixture::Reading, Fault> {
+        self.commissioning
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(owner, _, _)| *owner == id)
+            .map(|(_, _, reading)| reading.clone())
+            .ok_or(Fault::Gone)
+    }
+
+    fn commissioning_input(
+        &self,
+        id: ResourceId,
+        input: commissioning_fixture::Input,
+        _profile: Option<&rpt_advanced_core::config::resources::profiles::radio::RadioPortProfile>,
+    ) -> Result<commissioning_fixture::Reading, Fault> {
+        use commissioning_fixture::{Input, MeasurementState, ResultStatus};
+        let mut owner = self.commissioning.lock().unwrap();
+        let (_, _, reading) = owner
+            .as_mut()
+            .filter(|(owner, _, _)| *owner == id)
+            .ok_or(Fault::Gone)?;
+        match input {
+            Input::Settings(settings) => reading.settings = settings,
+            Input::Test(_) => reading.observations.ptt_requested = Some(true),
+            Input::Stop => reading.observations.ptt_requested = Some(false),
+            Input::Measure(kind) => {
+                reading.result = Some(ResultStatus {
+                    kind,
+                    state: MeasurementState::Passed,
+                    received: Vec::new(),
+                })
+            }
+            Input::Keepalive => {}
+        }
+        Ok(reading.clone())
+    }
+
+    fn commissioning_finish(
+        &self,
+        id: ResourceId,
+    ) -> Result<commissioning_fixture::PortHardware, Fault> {
+        self.commissioning
+            .lock()
+            .unwrap()
+            .take_if(|(owner, _, _)| *owner == id)
+            .map(|(_, hardware, _)| hardware)
+            .ok_or(Fault::Gone)
+    }
+
+    fn commissioning_close(&self, id: ResourceId) -> Result<(), Fault> {
+        self.commissioning_finish(id).map(drop)
+    }
+
     fn before_status_projection(&self, stopping: &AtomicBool) {
         let arrival = self.status_projection_arrival.lock().unwrap().take();
         if let Some(arrival) = arrival {

@@ -202,19 +202,7 @@ impl<'a> Graph<'a> {
         }
         if kind == Kind::Metadata {
             let key = key.ok_or(Fault::Invalid)?;
-            if self.ports.iter().any(|(_, existing)| *existing == key) {
-                return Err(Fault::Conflict);
-            }
-            let id = fresh()?;
-            let scope = Scope::Port(id);
-            let binding = self.insert(Binding { id, scope, kind })?;
-            self.ports.push((id, key));
-            for ordinary in
-                Kind::catalog().filter(|k| *k != Kind::Metadata && !k.has_optional_presence())
-            {
-                self.ensure_section(scope, ordinary)?;
-            }
-            return Ok(binding);
+            return self.create_port(key, None);
         }
         if kind.is_named() {
             let key = key.ok_or(Fault::Invalid)?;
@@ -240,6 +228,31 @@ impl<'a> Graph<'a> {
         if kind == Kind::Echolink {
             let proxy = self.ensure_section(scope, Kind::EcholinkProxy)?;
             self.replace(proxy, Map::new())?;
+        }
+        Ok(binding)
+    }
+
+    /// Reserve the same port identity in each draft and in final adoption.
+    pub(super) fn create_port(
+        &mut self,
+        key: PortKey,
+        reserved: Option<Id>,
+    ) -> Result<Binding, Fault> {
+        if self.ports.iter().any(|(_, existing)| *existing == key) {
+            return Err(Fault::Conflict);
+        }
+        let id = reserved.map_or_else(fresh, Ok)?;
+        let scope = Scope::Port(id);
+        let binding = self.insert(Binding {
+            id,
+            scope,
+            kind: Kind::Metadata,
+        })?;
+        self.ports.push((id, key));
+        for ordinary in
+            Kind::catalog().filter(|kind| *kind != Kind::Metadata && !kind.has_optional_presence())
+        {
+            self.ensure_section(scope, ordinary)?;
         }
         Ok(binding)
     }
@@ -572,6 +585,91 @@ mod radio_interface_migration {
 mod factory_profile_tests {
     use super::super::factory_defaults::PortProfile;
     use super::*;
+
+    #[test]
+    fn commissioning_profiles_use_the_reserved_id_and_resolve_both_audio_paths() {
+        use crate::commissioning::{
+            Capabilities, Interface, Mode, PortHardware, Settings, ToneFamily, ToneOutput,
+        };
+        use rpt_advanced_core::config::resources::profiles::radio::{
+            DuplexMode, OutputRoute, SignalSource,
+        };
+        let site = fresh().unwrap();
+        let mut graph = Graph {
+            site,
+            ports: Vec::new(),
+            members: Vec::new(),
+            rows: BTreeMap::new(),
+        };
+        let metadata = graph
+            .insert(Binding {
+                id: site,
+                scope: Scope::Site(site),
+                kind: Kind::Metadata,
+            })
+            .unwrap();
+        graph
+            .replace(
+                metadata,
+                json!({"name":"Repeater","inherit_from":null})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        let id = fresh().unwrap();
+        let hardware = PortHardware {
+            selected: Interface {
+                id: "usb:1-1".into(), label: "Fixture".into(), available: true,
+                device_identifier: "1-1".into(), serial: None, location: None, audio: None,
+                capabilities: Capabilities { ptt: true, ..Capabilities::default() }, control_pins: Vec::new(),
+            },
+            interface: json!({"audio":{"backend":"radio_interface","device_selection":"exact","device_identifier":"1-1",
+                "input_device_channels":1,"output_device_channels":2}}).as_object().unwrap().clone(),
+        };
+        let settings = Settings {
+            name: "Hilltop repeater".into(),
+            callsign: "n0call".into(),
+            mode: Mode::Repeater,
+            tone_family: ToneFamily::Ctcss,
+            rx_tone_enabled: true,
+            tx_tone_enabled: true,
+            tone_output: ToneOutput::B,
+            deemphasis: false,
+            rx_gain_db: -2.0,
+            dtmf_gain_db: 3.0,
+            ctcss_gain_db: 4.0,
+            ptt_pin: Some("3".into()),
+            ..Settings::default()
+        };
+        crate::management::commissioning::stage_sections(&mut graph, id, &settings, &hardware)
+            .unwrap();
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let candidate = graph.assemble(&manifest).unwrap();
+        let profiles = candidate.resolve_radio_profiles().unwrap();
+        let profile = profiles.port(id).unwrap();
+        assert_eq!(profile.metadata.callsign, "N0CALL");
+        assert_eq!(profile.interface.audio.device_identifier, "1-1");
+        assert_eq!(profile.general.duplex_mode, DuplexMode::Full);
+        assert_eq!(profile.signals.tx.ptt.source, SignalSource::SoundChipGpio);
+        assert_eq!(
+            profile.tx_audio.routes,
+            [OutputRoute::Voice, OutputRoute::Tone]
+        );
+        assert!(!profile.rx_audio.deemphasis.enabled);
+        assert_eq!(profile.rx_audio.input_gain_db, -2.0);
+        assert_eq!(profile.signals.rx.dtmf_gain_db, 3.0);
+        assert_eq!(profile.signals.rx.ctcss.gain_db, 4.0);
+        assert!(profile.signals.tx.ctcss.enabled);
+        assert!(!profile.signals.tx.dcs.enabled);
+        assert!(profile.processing.voice_telemetry.is_some());
+        assert!(
+            candidate
+                .registry()
+                .port_keys()
+                .any(|(key, port)| port == id && key.as_str().starts_with("hilltop-repeater-"))
+        );
+    }
 
     #[test]
     fn first_port_profiles_resolve_without_a_copied_identity_or_output() {

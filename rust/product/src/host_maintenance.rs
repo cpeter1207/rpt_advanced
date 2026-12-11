@@ -9,7 +9,7 @@ use crate::{
 };
 use rpt_advanced_core::command_language::{MaintenanceAction as M, MixerTarget};
 
-fn request(operation: u32) -> abi::rptadv_radio_control_v1 {
+pub(super) fn request(operation: u32) -> abi::rptadv_radio_control_v1 {
     abi::rptadv_radio_control_v1 {
         struct_size: std::mem::size_of::<abi::rptadv_radio_control_v1>() as u32,
         abi_version: 1,

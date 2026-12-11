@@ -4,6 +4,7 @@ use super::{
     ProfileInputs, Runtime,
 };
 use crate::{
+    commissioning::{Input, Interface, PortHardware, Reading, Selection, Settings},
     configuration_private::{Credentials, RetainedCredential},
     host::RadioTicket,
     lifecycle::Engine,
@@ -13,7 +14,7 @@ use rpt_advanced_core::{
     config::resources::{
         candidate::{ResourceBinding, ResourceId, ResourceKind},
         generation::RuntimeConfiguration,
-        profiles::credentials::CredentialSlot,
+        profiles::{credentials::CredentialSlot, radio::RadioPortProfile},
     },
     runtime::RuntimeError,
 };
@@ -145,6 +146,21 @@ impl NativeRuntime {
         }
     }
 
+    fn await_commissioning_retirement<T>(
+        &self,
+        attempt: impl Fn() -> Result<T, RuntimeError>,
+    ) -> Result<T, Fault> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match attempt() {
+                Err(RuntimeError::Busy) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => return result.map_err(fault),
+            }
+        }
+    }
+
     fn poll_preview(
         &self,
         ticket: &crate::host::preview::PreviewTicket,
@@ -202,6 +218,62 @@ impl Runtime for NativeRuntime {
 
     fn user_activity(&self) -> Option<crate::media::ActivityGuard> {
         Some(self.engine.media_activity.begin())
+    }
+
+    fn supports_commissioning(&self) -> bool {
+        self.engine.commissioning_supports_native()
+    }
+
+    fn commissioning_inventory(&self) -> Result<Vec<Interface>, Fault> {
+        self.engine.commissioning_inventory_native().map_err(fault)
+    }
+
+    fn commissioning_bind(&self, selection: &Selection) -> Result<PortHardware, Fault> {
+        self.engine
+            .commissioning_bind_native(selection.clone())
+            .map_err(fault)
+    }
+
+    fn commissioning_open(
+        &self,
+        id: ResourceId,
+        hardware: &PortHardware,
+        settings: &Settings,
+        revision: &str,
+        profile: &RadioPortProfile,
+    ) -> Result<Reading, Fault> {
+        self.engine
+            .commissioning_open_native(
+                id,
+                hardware.clone(),
+                settings.clone(),
+                profile.clone(),
+                revision.to_owned(),
+            )
+            .map_err(fault)
+    }
+
+    fn commissioning_snapshot(&self, id: ResourceId) -> Result<Reading, Fault> {
+        self.engine.commissioning_snapshot_native(id).map_err(fault)
+    }
+
+    fn commissioning_input(
+        &self,
+        id: ResourceId,
+        input: Input,
+        profile: Option<&RadioPortProfile>,
+    ) -> Result<Reading, Fault> {
+        self.engine
+            .commissioning_input_native(id, input, profile.cloned())
+            .map_err(fault)
+    }
+
+    fn commissioning_finish(&self, id: ResourceId) -> Result<PortHardware, Fault> {
+        self.await_commissioning_retirement(|| self.engine.commissioning_finish_native(id))
+    }
+
+    fn commissioning_close(&self, id: ResourceId) -> Result<(), Fault> {
+        self.await_commissioning_retirement(|| self.engine.commissioning_close_native(id))
     }
     #[cfg(test)]
     fn before_final_inspection(&self) {

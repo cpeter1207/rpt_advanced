@@ -1,0 +1,1761 @@
+//! One provisional physical radio. Callbacks withhold programme and hold no management locks.
+use super::{Host, MAXIMUM_FRAMES, maintenance, native::RadioTicket};
+use crate::{
+    abi,
+    commissioning::{
+        self as setup, Capabilities, CosSource, Input, Interface, Measurement, MeasurementState,
+        Observations, PortHardware, Reading, ResultStatus, Selection, Settings, TestSignal,
+        ToneFamily,
+    },
+    commissioning_calibration::{ctcss_gain_delta, fit_dtmf, voice_gain_delta},
+    commissioning_hardware,
+    lifecycle::Engine,
+    radio_feedback::{FRESH_MS, PhysicalTransmit},
+    services::{Radio, StationBinding, StationFinish, StationStage},
+    status_meter::{SpeechCapture, SpeechLevels},
+};
+use rpt_advanced_core::{
+    audio::DtmfDetector,
+    config::resources::{
+        candidate::{ResourceId, ResourceScope},
+        profiles::radio::{
+            OutputRoute, RadioPortProfile, SignalSource, TurnoffMode, WiringProfile,
+        },
+    },
+    config::FanMode,
+    runtime::RuntimeError,
+};
+use rtrb::{Consumer, Producer, RingBuffer};
+use serde_json::{Map, Value, json};
+use std::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const SITE_PERMIT_MS: u64 = 250;
+const LEASE_MS: u64 = setup::LEASE_SECONDS * 1_000;
+const TEST_MS: u64 = setup::TEST_SECONDS * 1_000;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TestDrive {
+    Carrier,
+    Signaling,
+    Reference,
+    Verify,
+}
+
+/// Native callback authority. A stale control loop can neither hold nor rekey PTT.
+struct Drive {
+    configuration_inhibit: Arc<AtomicBool>,
+    site_until: AtomicU64,
+    lease_until: AtomicU64,
+    test: AtomicU64,
+}
+
+impl Drive {
+    fn new(inhibit: Arc<AtomicBool>) -> Self {
+        Self {
+            configuration_inhibit: inhibit,
+            site_until: AtomicU64::new(0),
+            lease_until: AtomicU64::new(LEASE_MS),
+            test: AtomicU64::new(0),
+        }
+    }
+
+    fn refresh_site(&self, now: u64, permit: bool) {
+        self.site_until.store(
+            if permit {
+                now.saturating_add(SITE_PERMIT_MS)
+            } else {
+                0
+            },
+            Ordering::Release,
+        );
+        if !permit {
+            self.stop();
+        }
+    }
+
+    fn keepalive(&self, now: u64) {
+        self.lease_until
+            .store(now.saturating_add(LEASE_MS), Ordering::Release);
+    }
+
+    fn lease_current(&self, now: u64) -> bool {
+        now < self.lease_until.load(Ordering::Acquire)
+    }
+
+    fn permitted(&self, now: u64) -> bool {
+        self.lease_current(now)
+            && now < self.site_until.load(Ordering::Acquire)
+            && !self.configuration_inhibit.load(Ordering::Acquire)
+    }
+
+    fn arm(&self, now: u64, signal: TestDrive, timeout: u64) -> Result<(), RuntimeError> {
+        if !self.permitted(now) || self.active(now).is_some() {
+            return Err(RuntimeError::Busy);
+        }
+        let until = now
+            .saturating_add(timeout.min(TEST_MS))
+            .min(self.lease_until.load(Ordering::Acquire))
+            .min(u64::MAX >> 2);
+        self.test
+            .store((until << 2) | signal as u64, Ordering::Release);
+        Ok(())
+    }
+
+    fn active(&self, now: u64) -> Option<TestDrive> {
+        let test = self.test.load(Ordering::Acquire);
+        if now < (test >> 2) && self.permitted(now) {
+            Some(match test & 3 {
+                0 => TestDrive::Carrier,
+                1 => TestDrive::Signaling,
+                2 => TestDrive::Reference,
+                _ => TestDrive::Verify,
+            })
+        } else {
+            if test != 0 {
+                let _ = self
+                    .test
+                    .compare_exchange(test, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+            None
+        }
+    }
+
+    fn stop(&self) {
+        self.test.store(0, Ordering::Release);
+    }
+}
+
+const VOICE_CAPTURE: u64 = 1;
+const DTMF_CAPTURE: u64 = 2;
+const NOISE_CAPTURE: u64 = 3;
+const CAPTURE_SAMPLES: usize = 12 * 48_000;
+const NOISE_SAMPLES: usize = 2 * 48_000;
+const NOISE_RETRIES: u8 = 4;
+const REFERENCE_PEAK: f32 = 0.298_538_27;
+const MIXERS: [u32; 3] = [
+    abi::URP_AST_MIXER_RECEIVE,
+    abi::URP_AST_MIXER_TRANSMIT_A,
+    abi::URP_AST_MIXER_TRANSMIT_B,
+];
+
+const PROBE_PACKET: usize = 480;
+struct ProbePcm {
+    token: u64,
+    samples: [f32; PROBE_PACKET],
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ProbeEvent {
+    Speech(SpeechLevels),
+    Digit(char),
+    DtmfComplete,
+    Noise(f32),
+}
+
+struct ReceiveProbe {
+    epochs: u64,
+    voiced: bool,
+    sent_speech: bool,
+    speech: SpeechCapture,
+    detector: Option<DtmfDetector>,
+    adjusted: Box<[f32]>,
+    events: Producer<(u64, ProbeEvent)>,
+    pcm: Producer<ProbePcm>,
+    count: usize,
+    peak: f32,
+}
+
+impl ReceiveProbe {
+    fn observe(&mut self, request: u64, keyed: bool, samples: &[f32], dtmf_gain: f32) {
+        if self.epochs != request {
+            self.epochs = request;
+            self.voiced = false;
+            self.sent_speech = false;
+            self.speech.clear();
+            self.count = 0;
+            self.peak = 0.0;
+            if let Some(detector) = &mut self.detector {
+                detector.process(false, &mut [], |_| {});
+            }
+        }
+        match request & 3 {
+            VOICE_CAPTURE if !self.sent_speech => {
+                if keyed {
+                    self.voiced = true;
+                    self.speech.observe(samples);
+                }
+                if self.voiced && (!keyed || self.speech.is_full()) {
+                    self.sent_speech = true;
+                    if let Some(levels) = self.speech.levels() {
+                        let _ = self.events.push((request, ProbeEvent::Speech(levels)));
+                    }
+                }
+            }
+            DTMF_CAPTURE => {
+                if let Some(detector) = &mut self.detector {
+                    let pcm = &mut self.adjusted[..samples.len()];
+                    for (target, sample) in pcm.iter_mut().zip(samples) {
+                        *target = *sample * dtmf_gain;
+                    }
+                    detector.process(keyed, pcm, |digit| {
+                        let _ = self.events.push((request, ProbeEvent::Digit(digit)));
+                    });
+                }
+                if keyed && !self.sent_speech {
+                    self.voiced = true;
+                    let limit = samples.len().min(CAPTURE_SAMPLES - self.count);
+                    for input in samples[..limit].chunks(PROBE_PACKET) {
+                        let mut samples = [0.0; PROBE_PACKET];
+                        samples[..input.len()].copy_from_slice(input);
+                        if self
+                            .pcm
+                            .push(ProbePcm {
+                                token: request,
+                                samples,
+                                len: input.len(),
+                            })
+                            .is_err()
+                        {
+                            self.sent_speech = true;
+                            break;
+                        }
+                        self.count += input.len();
+                    }
+                }
+                if self.voiced && !self.sent_speech && (!keyed || self.count == CAPTURE_SAMPLES) {
+                    self.sent_speech = true;
+                    let _ = self.events.push((request, ProbeEvent::DtmfComplete));
+                }
+            }
+            NOISE_CAPTURE if !self.sent_speech && keyed => {
+                let take = samples.len().min(NOISE_SAMPLES - self.count);
+                for sample in &samples[..take] {
+                    self.peak = self.peak.max(sample.abs());
+                }
+                self.count += take;
+                if self.count == NOISE_SAMPLES {
+                    self.sent_speech = true;
+                    let _ = self.events.push((request, ProbeEvent::Noise(self.peak)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Callbacks {
+    epoch: Instant,
+    drive: Drive,
+    receive_ms: AtomicU64,
+    feedback: AtomicU64,
+    probe: UnsafeCell<ReceiveProbe>,
+    probe_request: AtomicU64,
+    probe_after: AtomicU64,
+    probe_until: AtomicU64,
+    dtmf_gain: AtomicU32,
+    reference_phase: AtomicU32,
+    reference: [f32; 48],
+}
+
+// SAFETY: only the serial native receive callback accesses the mutable probe.
+// Control, TX, and feedback use only the separately synchronized scalar fields.
+unsafe impl Sync for Callbacks {}
+
+impl Callbacks {
+    fn now(&self) -> u64 {
+        self.epoch
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+}
+
+unsafe extern "C" fn receive(
+    context: *mut c_void,
+    info: *const abi::UrpNativeReceiveMetadata,
+    samples: *mut f32,
+    frames: u32,
+) -> i32 {
+    // SAFETY: the native owner retains this callback context through confirmed retirement.
+    let (Some(callback), Some(metadata)) =
+        (unsafe { (context.cast::<Callbacks>().as_ref(), info.as_ref()) })
+    else {
+        return -1;
+    };
+    if metadata.abi_version != 1
+        || metadata.struct_size as usize != size_of_val(metadata)
+        || metadata.status != 0
+        || metadata.frame_count != frames
+        || metadata.raw_receiver_keyed > 1
+        || samples.is_null()
+        || frames as usize > MAXIMUM_FRAMES
+    {
+        callback.receive_ms.store(0, Ordering::Release);
+        return -1;
+    }
+    let now = callback.now();
+    callback
+        .receive_ms
+        .store(now.saturating_add(1), Ordering::Release);
+    let request = callback.probe_request.load(Ordering::Acquire);
+    let active = if now >= callback.probe_after.load(Ordering::Acquire)
+        && now < callback.probe_until.load(Ordering::Acquire)
+    {
+        request
+    } else {
+        0
+    };
+    // SAFETY: this endpoint alone owns the preallocated probe. The native
+    // callback lends the complete PCM span for this turn.
+    unsafe {
+        (*callback.probe.get()).observe(
+            active,
+            metadata.raw_receiver_keyed == 1,
+            std::slice::from_raw_parts(samples, frames as usize),
+            f32::from_bits(callback.dtmf_gain.load(Ordering::Acquire)),
+        );
+    }
+    0
+}
+
+unsafe extern "C" fn transmit(
+    context: *mut c_void,
+    samples: *mut f32,
+    frames: u32,
+    keyed: *mut u32,
+    ctcss: *mut u32,
+) -> i32 {
+    // SAFETY: the native owner retains this callback context and writable results.
+    let (Some(callback), Some(keyed), Some(ctcss)) = (unsafe {
+        (
+            context.cast::<Callbacks>().as_ref(),
+            keyed.as_mut(),
+            ctcss.as_mut(),
+        )
+    }) else {
+        return -1;
+    };
+    *keyed = 0;
+    *ctcss = 0;
+    if samples.is_null() || frames as usize > MAXIMUM_FRAMES {
+        return -1;
+    }
+    // SAFETY: The validated native callback borrows an exact writable PCM block.
+    unsafe { ptr::write_bytes(samples, 0, frames as usize) };
+    let active = callback.drive.active(callback.now());
+    *keyed = u32::from(active.is_some());
+    *ctcss = u32::from(matches!(
+        active,
+        Some(TestDrive::Signaling | TestDrive::Verify)
+    ));
+    if matches!(active, Some(TestDrive::Reference | TestDrive::Verify)) {
+        let phase = callback.reference_phase.load(Ordering::Relaxed) as usize;
+        // SAFETY: the native callback lent this validated writable span to the renderer.
+        let output = unsafe { std::slice::from_raw_parts_mut(samples, frames as usize) };
+        for (index, pcm) in output.iter_mut().enumerate() {
+            *pcm = callback.reference[(phase + index) % 48];
+        }
+        callback
+            .reference_phase
+            .store(((phase + frames as usize) % 48) as u32, Ordering::Relaxed);
+    }
+    0
+}
+
+unsafe extern "C" fn feedback(context: *mut c_void, input: *const abi::UrpRadioFeedback) {
+    // SAFETY: the callback lease retains the state and scalar SDK feedback prefix.
+    let Some(state) = (unsafe { context.cast::<Callbacks>().as_ref() }) else {
+        return;
+    };
+    let reading = unsafe { PhysicalTransmit::read(input, state.now()) };
+    state
+        .feedback
+        .store(reading.map_or(0, PhysicalTransmit::word), Ordering::Release);
+}
+
+/// The radio field is retired before callback storage is destroyed.
+pub(super) struct ProvisionalRadio {
+    radio: Radio,
+    callbacks: Box<Callbacks>,
+    id: ResourceId,
+    revision: String,
+    hardware: PortHardware,
+    settings: Settings,
+    profile: RadioPortProfile,
+    measurement: Option<Check>,
+    events: Consumer<(u64, ProbeEvent)>,
+    pcm: Consumer<ProbePcm>,
+    next_probe: u64,
+    closing: bool,
+    finishing: bool,
+    original_mixers: [Option<u16>; 3],
+    changed_mixers: [bool; 3],
+    temporary: bool,
+    close_started: Option<Instant>,
+    restoration_failed: bool,
+    hardware_cos_inversion: Option<bool>,
+}
+
+struct Check {
+    kind: Measurement,
+    started: u64,
+    expires: u64,
+    transitions: u8,
+    token: u64,
+    speech: Option<SpeechLevels>,
+    digits: Vec<char>,
+    pcm: Vec<f32>,
+    dtmf_complete: bool,
+    noise_peak: Option<f32>,
+    noise_retries: u8,
+    raw_peak: f32,
+    original_clips: Option<u64>,
+    clipped: bool,
+    adjusted: bool,
+    idle_cos: Option<bool>,
+    ctcss_lock_at: Option<u64>,
+    ctcss_peak: Option<f64>,
+    passed: bool,
+}
+
+fn detector_multiplier(gain_db: f64) -> u32 {
+    (10_f64.powf(gain_db / 20.0) as f32).to_bits()
+}
+
+fn level_dbfs(level: f32) -> Option<f64> {
+    (level.is_finite() && level > 0.0).then(|| 20.0 * f64::from(level).log10())
+}
+
+fn tune_receive(profile: &mut RadioPortProfile, kind: Measurement) {
+    let p = &mut profile.settings;
+    let rx = &mut p.signals.rx;
+    match kind {
+        Measurement::Noise => {
+            p.rx_audio.enabled = true;
+            p.rx_audio.deemphasis.enabled = true;
+            p.rx_audio.input_gain_db = 0.0;
+            p.rx_audio.output_gain_db = 0.0;
+            p.processing.local = None;
+            rx.squelch.enabled = false;
+            rx.squelch_delay_ms = 0;
+            rx.vad_enabled = false;
+            rx.on_delay_blocks = 0;
+            rx.ctcss.enabled = false;
+            rx.dcs.enabled = false;
+        }
+        Measurement::Cos => {
+            rx.squelch.enabled = true;
+            if rx.squelch.binding.source == SignalSource::Dsp {
+                rx.squelch.binding.source = SignalSource::SoundChipGpio;
+                rx.squelch.binding.inverted = false;
+            }
+            rx.ctcss.enabled = false;
+            rx.dcs.enabled = false;
+            rx.vad_enabled = false;
+        }
+        Measurement::Squelch | Measurement::Voice | Measurement::Dtmf | Measurement::DtmfFull => {
+            if kind == Measurement::Squelch {
+                rx.squelch.enabled = true;
+                rx.squelch.binding.source = SignalSource::Dsp;
+                rx.squelch.binding.inverted = false;
+                rx.squelch.binding.pins.clear();
+            }
+            rx.ctcss.enabled = false;
+            rx.dcs.enabled = false;
+            rx.vad_enabled = false;
+        }
+        Measurement::Ctcss | Measurement::Receive => {}
+    }
+}
+
+fn tune_transmit(profile: &mut RadioPortProfile, signal: TestSignal) {
+    let p = &mut profile.settings;
+    let tx = &mut p.signals.tx;
+    tx.ctcss.turnoff = TurnoffMode::None;
+    tx.dcs.turnoff_enabled = false;
+    tx.off_delay_blocks = 0;
+    if matches!(signal, TestSignal::Carrier | TestSignal::Reference) {
+        tx.ctcss.enabled = false;
+        tx.dcs.enabled = false;
+    }
+    if signal == TestSignal::Reference {
+        p.tx_audio.enabled = true;
+        p.tx_audio.preemphasis.enabled = false;
+        p.processing.voice_telemetry = None;
+        for lane in &mut p.tx_audio.routes {
+            *lane = match *lane {
+                OutputRoute::Voice | OutputRoute::Composite => OutputRoute::Voice,
+                _ => OutputRoute::Disabled,
+            };
+        }
+        if p.interface.audio.output_device_channels == 1 {
+            // The released adapter averages the canonical A/B samples for mono playback.
+            p.tx_audio.routes = [OutputRoute::Voice; 2];
+        }
+    }
+}
+
+fn without_startup_mixer_writes(profile: &RadioPortProfile) -> RadioPortProfile {
+    let mut profile = profile.clone();
+    let audio = &mut profile.settings.interface.audio;
+    audio.input_gain_db = None;
+    audio.output_a_gain_db = None;
+    audio.output_b_gain_db = None;
+    audio.eeprom_enabled = false;
+    profile
+}
+
+impl ProvisionalRadio {
+    fn stop(&self) {
+        self.callbacks.drive.stop();
+    }
+
+    fn poll_close(&mut self) -> Result<bool, RuntimeError> {
+        self.stop();
+        self.closing = true;
+        self.callbacks.probe_request.store(0, Ordering::Release);
+        // The SDK commands require a running station, so restore before quiescing.
+        let started = *self.close_started.get_or_insert_with(Instant::now);
+        if !self.restoration_failed {
+            for (index, target) in MIXERS.into_iter().enumerate() {
+                if self.changed_mixers[index]
+                    && self
+                        .set_mixer(target, self.original_mixers[index].expect("captured mixer"))
+                        .is_ok()
+                {
+                    self.changed_mixers[index] = false;
+                }
+            }
+            if self.changed_mixers.into_iter().any(|changed| changed) {
+                if started.elapsed() < Duration::from_millis(250) {
+                    return Ok(false);
+                }
+                // Keep output retirement available even after losing the mixer.
+                self.restoration_failed = true;
+            }
+        }
+        self.radio
+            .poll_quiesce()
+            .map_err(|_| RuntimeError::Unavailable)
+    }
+
+    fn stage(&mut self, binding: &StationBinding) -> Result<(), RuntimeError> {
+        let until = Instant::now() + Duration::from_millis(250);
+        let staged = (|| {
+            loop {
+                match self.radio.stage_station_binding(binding) {
+                    Ok(StationStage::Staged) => break,
+                    Ok(StationStage::Pending) if Instant::now() < until => {
+                        std::thread::park_timeout(Duration::from_millis(5));
+                    }
+                    _ => return Err(RuntimeError::Preparation),
+                }
+            }
+            loop {
+                match self.radio.finish_station_binding(true) {
+                    Ok(StationFinish::Complete) => return Ok(()),
+                    Ok(StationFinish::Pending) if Instant::now() < until => {
+                        std::thread::park_timeout(Duration::from_millis(5));
+                    }
+                    _ => return Err(RuntimeError::Preparation),
+                }
+            }
+        })();
+        if staged.is_err() {
+            self.stop();
+            let _ = self.radio.finish_station_binding(false);
+            self.closing = true;
+        }
+        staged
+    }
+
+    fn reading(&mut self) -> Reading {
+        let now = self.callbacks.now();
+        while let Ok((token, observation)) = self.events.pop() {
+            if let Some(check) = self
+                .measurement
+                .as_mut()
+                .filter(|check| check.token == token)
+            {
+                match observation {
+                    ProbeEvent::Speech(levels) => check.speech = Some(levels),
+                    ProbeEvent::Noise(peak) => check.noise_peak = Some(peak),
+                    ProbeEvent::DtmfComplete => check.dtmf_complete = true,
+                    ProbeEvent::Digit(digit) => {
+                        let keep = check.digits.len() < 16
+                            && (check.kind != Measurement::DtmfFull
+                                || !check.digits.contains(&digit));
+                        if keep {
+                            check.digits.push(digit);
+                        }
+                    }
+                }
+            }
+        }
+        while let Ok(packet) = self.pcm.pop() {
+            if let Some(check) = self
+                .measurement
+                .as_mut()
+                .filter(|check| check.token == packet.token)
+                && check.pcm.len() + packet.len <= CAPTURE_SAMPLES
+            {
+                check.pcm.extend_from_slice(&packet.samples[..packet.len]);
+            }
+        }
+        let last_rx = self.callbacks.receive_ms.load(Ordering::Acquire);
+        let physical = (last_rx != 0 && now.saturating_sub(last_rx - 1) <= FRESH_MS)
+            .then(|| self.radio.physical_status_raw())
+            .flatten();
+        let independent =
+            PhysicalTransmit::from_word(self.callbacks.feedback.load(Ordering::Acquire), now);
+        let mut observations = Observations {
+            ptt_requested: Some(self.callbacks.drive.active(now).is_some()),
+            physical_ptt: independent.and_then(|value| value.observed),
+            ..Observations::default()
+        };
+        if let Some(physical) = physical {
+            let carrier = match physical.carrier_active {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            };
+            let test_source = self
+                .measurement
+                .as_ref()
+                .filter(|_| self.temporary)
+                .map(|check| check.kind);
+            if test_source == Some(Measurement::Cos) {
+                observations.cos = carrier;
+            } else if test_source == Some(Measurement::Squelch)
+                || self.settings.cos_source == CosSource::Dsp
+            {
+                observations.squelch_open = carrier;
+            } else {
+                observations.cos = carrier;
+            }
+            observations.raw_peak_dbfs = level_dbfs(physical.receive_input_peak);
+            if self.profile.interface.audio.output_device_channels == 2
+                || self.callbacks.drive.active(now) == Some(TestDrive::Reference)
+            {
+                observations.tx_peak_dbfs = level_dbfs(physical.transmit_output_peak);
+            }
+            observations.adc_clipped = Some(physical.receive_input_rail_samples != 0);
+            if let Some(check) = self
+                .measurement
+                .as_mut()
+                .filter(|check| now >= check.started && !check.passed)
+            {
+                check.raw_peak = check.raw_peak.max(physical.receive_input_peak);
+                let start = check
+                    .original_clips
+                    .get_or_insert(physical.input_clip_sample_count);
+                check.clipped |= physical.receive_input_rail_samples != 0
+                    || *start != physical.input_clip_sample_count;
+            }
+            if self.settings.tone_family == ToneFamily::Ctcss {
+                if self.settings.rx_ctcss_source == setup::CtcssSource::Dsp {
+                    observations.ctcss_detected = Some(physical.ctcss_decode_index >= 0);
+                    let peak = f64::from(physical.receive_ctcss_decoder_peak) * 32_768.0;
+                    observations.ctcss_decoder_peak_codes =
+                        (peak >= 0.0 && peak.is_finite()).then_some(peak);
+                } else {
+                    observations.ctcss_detected = match physical.subaudible_active {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    };
+                }
+            }
+        }
+        let result = self.measurement.as_mut().map(|check| {
+            if check.kind == Measurement::Noise && check.noise_peak.is_some() {
+                observations.raw_peak_dbfs = level_dbfs(check.raw_peak);
+                observations.deemphasized_peak_dbfs = check.noise_peak.and_then(level_dbfs);
+                observations.adc_clipped = check.original_clips.map(|_| check.clipped);
+            }
+            check.passed |= now < check.expires
+                && now.saturating_sub(check.started) >= FRESH_MS
+                && match check.kind {
+                    Measurement::Noise => {
+                        check
+                            .noise_peak
+                            .is_some_and(|peak| peak > 0.0 && peak < 1.0)
+                            && check.raw_peak > 0.0
+                            && check.raw_peak < 1.0
+                            && check.original_clips.is_some()
+                            && !check.clipped
+                    }
+                    Measurement::Cos | Measurement::Squelch => {
+                        let level = if check.kind == Measurement::Cos {
+                            observations
+                                .cos
+                                .map(|level| level != *check.idle_cos.get_or_insert(level))
+                        } else {
+                            observations.squelch_open
+                        };
+                        if check.transitions < 3 && level == Some(check.transitions == 1) {
+                            check.transitions += 1;
+                        }
+                        check.transitions == 3
+                    }
+                    Measurement::Ctcss => {
+                        let external =
+                            self.settings.rx_ctcss_source == setup::CtcssSource::External;
+                        match observations.ctcss_detected {
+                            Some(false) if check.transitions == 0 => check.transitions = 1,
+                            Some(true) if check.transitions == 1 => {
+                                if let Some(peak) = observations
+                                    .ctcss_decoder_peak_codes
+                                    .filter(|peak| *peak > 0.0)
+                                {
+                                    check.ctcss_peak = Some(peak);
+                                }
+                                if external
+                                    || check
+                                        .ctcss_peak
+                                        .is_some_and(|peak| (2_300.0..=2_500.0).contains(&peak))
+                                {
+                                    let start = check.ctcss_lock_at.get_or_insert(now);
+                                    if now.saturating_sub(*start) >= 300 {
+                                        check.transitions = 2;
+                                    }
+                                } else {
+                                    check.ctcss_lock_at = None;
+                                }
+                            }
+                            Some(false) if check.transitions == 2 => check.transitions = 3,
+                            Some(false) => check.ctcss_lock_at = None,
+                            _ => {}
+                        }
+                        check.transitions == 3 && !check.clipped
+                    }
+                    Measurement::Receive => {
+                        let qualified = physical.and_then(|status| match status.receiver_keyed {
+                            0 => Some(false),
+                            1 => Some(true),
+                            _ => None,
+                        });
+                        if check.transitions < 3
+                            && qualified == Some(check.transitions == 1)
+                            && (check.transitions != 1
+                                || physical.is_some_and(|status| status.receive_output_peak > 0.0))
+                        {
+                            check.transitions += 1;
+                        }
+                        check.transitions == 3 && check.original_clips.is_some() && !check.clipped
+                    }
+                    Measurement::Voice => {
+                        if let Some(levels) = check.speech {
+                            observations.voice_peak_dbfs = levels.peak_dbfs;
+                            observations.voice_rms_dbfs = levels.rms_dbfs;
+                            observations.voice_lufs = levels.lufs;
+                            !check.clipped
+                                && voice_gain_delta(levels).is_some_and(|delta| {
+                                    levels.peak_dbfs.is_some_and(|peak| peak <= -10.5)
+                                        && delta.abs() <= 0.1
+                                })
+                        } else {
+                            false
+                        }
+                    }
+                    Measurement::Dtmf => {
+                        !check.clipped
+                            && check.dtmf_complete
+                            && check.digits.as_slice() == ['1', 'A', 'D', '*']
+                    }
+                    Measurement::DtmfFull => {
+                        !check.clipped
+                            && "123A456B789C*0#D"
+                                .chars()
+                                .all(|digit| check.digits.contains(&digit))
+                    }
+                };
+            if check.kind == Measurement::Ctcss && check.ctcss_peak.is_some() {
+                observations.ctcss_decoder_peak_codes = check.ctcss_peak;
+            }
+            let state = if check.passed {
+                MeasurementState::Passed
+            } else if now >= check.expires
+                || check.speech.is_some()
+                || check.noise_peak.is_some()
+                || check.dtmf_complete
+            {
+                MeasurementState::NeedsVerification
+            } else {
+                MeasurementState::Running
+            };
+            ResultStatus {
+                kind: check.kind,
+                state,
+                received: check.digits.iter().map(char::to_string).collect(),
+            }
+        });
+        Reading {
+            settings: self.settings.clone(),
+            observations,
+            result,
+        }
+    }
+
+    fn mixer(&mut self, target: u32) -> Result<u16, RuntimeError> {
+        let mut request = maintenance::request(2);
+        request.command.command = abi::URP_AST_COMMAND_GET_MIXER;
+        request.command.target = target;
+        self.radio
+            .maintenance(&mut request)
+            .map_err(|_| RuntimeError::Unavailable)?;
+        u16::try_from(request.command.value)
+            .ok()
+            .filter(|level| *level <= 999)
+            .ok_or(RuntimeError::Unavailable)
+    }
+
+    fn retry_noise(&mut self, now: u64) -> Result<(), RuntimeError> {
+        let check = self.measurement.as_ref().expect("active probe");
+        if check.kind != Measurement::Noise
+            || check.passed
+            || check.noise_peak.is_none()
+            || check.noise_retries >= NOISE_RETRIES
+            || now.saturating_add(2_150) >= check.expires
+            || !self.hardware.selected.capabilities.capture_gain
+            || !(check.clipped
+                || check.raw_peak >= 1.0
+                || check.noise_peak.is_some_and(|peak| peak >= 1.0))
+        {
+            return Ok(());
+        }
+        let origin = self.original_mixers[0].ok_or(RuntimeError::Unavailable)?;
+        let current = self.mixer(MIXERS[0])?;
+        if current <= 16 {
+            return Ok(());
+        }
+        // Step toward roughly 3 dB of reserve, then verify with fresh PCM.
+        // Normalized mixer codes are not assumed to be a linear acoustic scale.
+        let level = (f64::from(current) * 0.707).floor().max(16.0) as u16;
+        self.changed_mixers[0] = true;
+        self.set_mixer(MIXERS[0], level)?;
+        self.changed_mixers[0] = origin != level;
+        self.settings.capture_gain = Some(level);
+
+        self.callbacks.probe_request.store(0, Ordering::Release);
+        let token = (self.next_probe << 2) | NOISE_CAPTURE;
+        self.next_probe = self
+            .next_probe
+            .checked_add(1)
+            .ok_or(RuntimeError::Preparation)?;
+        let check = self.measurement.as_mut().expect("active probe");
+        check.started = now.saturating_add(100);
+        check.token = token;
+        check.noise_retries += 1;
+        check.noise_peak = None;
+        check.raw_peak = 0.0;
+        check.original_clips = None;
+        check.clipped = false;
+        self.callbacks
+            .probe_after
+            .store(check.started, Ordering::Release);
+        self.callbacks.probe_request.store(token, Ordering::Release);
+        Ok(())
+    }
+
+    fn calibration(&mut self, now: u64) -> Option<(Settings, RadioPortProfile)> {
+        let check = self.measurement.as_mut()?;
+        if check.adjusted
+            || (check.clipped && !matches!(check.kind, Measurement::Cos | Measurement::Squelch))
+        {
+            return None;
+        }
+        let mut settings = self.settings.clone();
+        let mut profile = self.profile.clone();
+        match check.kind {
+            Measurement::Voice => {
+                let delta = voice_gain_delta(check.speech?)?;
+                settings.rx_gain_db = (settings.rx_gain_db + delta).clamp(-30.0, 30.0);
+                profile.settings.rx_audio.input_gain_db = settings.rx_gain_db;
+            }
+            Measurement::Ctcss if settings.rx_ctcss_source == setup::CtcssSource::Dsp => {
+                let peak = check
+                    .ctcss_peak
+                    .filter(|peak| !(2_300.0..=2_500.0).contains(peak))?;
+                let delta = ctcss_gain_delta(peak)?;
+                settings.ctcss_gain_db = (settings.ctcss_gain_db + delta).clamp(-30.0, 30.0);
+                profile.settings.signals.rx.ctcss.gain_db = settings.ctcss_gain_db;
+                check.ctcss_peak = None;
+                check.ctcss_lock_at = None;
+            }
+            Measurement::Dtmf if check.dtmf_complete || now >= check.expires => {
+                check.adjusted = true;
+                settings.dtmf_gain_db =
+                    fit_dtmf(&check.pcm, &['1', 'A', 'D', '*'], settings.dtmf_gain_db)?;
+                profile.settings.signals.rx.dtmf_gain_db = settings.dtmf_gain_db;
+                if settings == self.settings {
+                    check.passed = true;
+                    check.digits = vec!['1', 'A', 'D', '*'];
+                }
+            }
+            Measurement::Cos if check.passed => {
+                let probe_inverted = settings.cos_source != CosSource::Dsp && settings.cos_inverted;
+                let inverted = probe_inverted ^ check.idle_cos?;
+                self.hardware_cos_inversion = Some(inverted);
+                if settings.cos_source != CosSource::Dsp {
+                    settings.cos_inverted = inverted;
+                    profile.settings.signals.rx.squelch.binding.inverted = inverted;
+                }
+            }
+            Measurement::Squelch if check.passed => {
+                settings.cos_source = CosSource::Dsp;
+                settings.cos_inverted = false;
+                settings.deemphasis = true;
+                settings.rx_ctcss_source = setup::CtcssSource::Dsp;
+                let rx = &mut profile.settings.signals.rx;
+                rx.squelch.binding.source = SignalSource::Dsp;
+                rx.squelch.binding.pins.clear();
+                rx.squelch.binding.inverted = false;
+                rx.ctcss.binding.source = SignalSource::Dsp;
+                rx.ctcss.binding.pins.clear();
+                rx.ctcss.binding.inverted = false;
+                profile.settings.rx_audio.deemphasis.enabled = true;
+            }
+            Measurement::Squelch if now >= check.expires => {
+                settings.deemphasis = false;
+                profile.settings.rx_audio.deemphasis.enabled = false;
+                if let Some(inverted) = self.hardware_cos_inversion {
+                    settings.cos_source = CosSource::Hardware;
+                    settings.cos_inverted = inverted;
+                    let squelch = &mut profile.settings.signals.rx.squelch.binding;
+                    squelch.source = SignalSource::SoundChipGpio;
+                    squelch.inverted = inverted;
+                }
+            }
+            _ => return None,
+        }
+        check.adjusted = true;
+        (settings != self.settings).then_some((settings, profile))
+    }
+
+    fn set_mixer(&mut self, target: u32, level: u16) -> Result<(), RuntimeError> {
+        let mut request = maintenance::request(2);
+        request.command.command = abi::URP_AST_COMMAND_SET_MIXER;
+        request.command.target = target;
+        request.command.value = i64::from(level);
+        self.radio
+            .maintenance(&mut request)
+            .map_err(|_| RuntimeError::Preparation)?;
+        (self.mixer(target)? == level)
+            .then_some(())
+            .ok_or(RuntimeError::Preparation)
+    }
+
+    fn capture_mixers(&mut self) -> Result<(), RuntimeError> {
+        let capabilities = &self.hardware.selected.capabilities;
+        let present = [
+            capabilities.capture_gain,
+            capabilities.tx_a_gain,
+            capabilities.tx_b_gain,
+        ];
+        for (index, (target, present)) in MIXERS.into_iter().zip(present).enumerate() {
+            if present {
+                self.original_mixers[index] = Some(self.mixer(target)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_mixers(&mut self, settings: &Settings) -> Result<(), RuntimeError> {
+        let desired = [
+            settings.capture_gain,
+            settings.tx_a_gain,
+            settings.tx_b_gain,
+        ];
+        for (index, (target, level)) in MIXERS.into_iter().zip(desired).enumerate() {
+            let Some(level) = level.or_else(|| {
+                self.changed_mixers[index]
+                    .then_some(self.original_mixers[index])
+                    .flatten()
+            }) else {
+                continue;
+            };
+            let origin = self.original_mixers[index].ok_or(RuntimeError::Unavailable)?;
+            if desired[index].is_some() && !(16..=999).contains(&level) {
+                return Err(RuntimeError::Rejected);
+            }
+            if self.mixer(target)? != level {
+                self.changed_mixers[index] = true;
+                self.set_mixer(target, level)?;
+            }
+            self.changed_mixers[index] = level != origin;
+        }
+        Ok(())
+    }
+
+    fn persist_mixers(&mut self) {
+        if let Some(audio) = self
+            .hardware
+            .interface
+            .get_mut("audio")
+            .and_then(Value::as_object_mut)
+        {
+            for (field, level) in [
+                ("input_gain_db", self.settings.capture_gain),
+                ("output_a_gain_db", self.settings.tx_a_gain),
+                ("output_b_gain_db", self.settings.tx_b_gain),
+            ] {
+                if let Some(level) = level {
+                    audio.insert(
+                        field.into(),
+                        json!(20.0 * (f64::from(level) / 500.0).log10()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn physical_interface(info: commissioning_hardware::AudioInterface) -> Interface {
+    Interface {
+        id: format!("usb:{}", info.device_identifier),
+        label: format!("USB radio {}", info.device_identifier),
+        available: true,
+        location: Some(info.usb_interface_path),
+        serial: info.serial,
+        device_identifier: info.device_identifier,
+        audio: Some(public_pair(info.audio)),
+        capabilities: Capabilities {
+            capture_gain: info.mixers.adc_gain,
+            tx_a_gain: info.mixers.dac_a_gain,
+            tx_b_gain: info.mixers.dac_b_gain,
+            cos: true,
+            ptt: true,
+            dsp_squelch: true,
+            dsp_ctcss: true,
+            dcs: true,
+        },
+        control_pins: (1..=8)
+            .filter(|pin| WiringProfile::DudeUsb.ordinary_pin(*pin))
+            .map(|pin| pin.to_string())
+            .collect(),
+    }
+}
+
+fn public_pair(pair: commissioning_hardware::AudioPair) -> setup::AudioPair {
+    setup::AudioPair {
+        alsa_card: pair.alsa_card_index,
+        capture_index: pair.capture_index as i32,
+        playback_index: pair.playback_index as i32,
+        capture_channels: pair.input_channels,
+        playback_channels: pair.output_channels,
+    }
+}
+
+fn hardware(interface: Interface, usb: bool) -> PortHardware {
+    let backend = if usb { "radio_interface" } else { "alsa" };
+    let pair = interface.audio.as_ref().expect("bound audio pair");
+    let mut audio = json!({
+        "backend":backend,
+        "device_selection":"exact",
+        "device_identifier":interface.device_identifier,
+        "input_device_channels":pair.capture_channels,
+        "output_device_channels":pair.playback_channels
+    });
+    if let Some(serial) = &interface.serial {
+        audio["usb_serial"] = json!(serial);
+    }
+    PortHardware {
+        selected: interface,
+        interface: Map::from_iter([("audio".into(), audio)]),
+    }
+}
+
+impl Host {
+    fn commissioning_permitted(&mut self) -> bool {
+        let Some(domain) = self.runtime.modular_configuration() else {
+            return false;
+        };
+        let Some(port) = self.commissioning.as_ref().map(|owner| &owner.profile.key) else {
+            return false;
+        };
+        if domain.scopes.values().any(|scope| {
+            scope.metadata.enabled
+                && scope.equipment.settings.fans.iter().any(|fan| {
+                    fan.enabled && fan.mode != FanMode::Temperature && fan.ptt_nodes.contains(port)
+                })
+        }) {
+            return false;
+        }
+        let enabled: Vec<_> = domain
+            .scopes
+            .iter()
+            .filter(|(scope, settings)| {
+                matches!(scope, ResourceScope::Site(_)) || settings.metadata.enabled
+            })
+            .map(|(scope, _)| match scope {
+                ResourceScope::Site(id) | ResourceScope::Port(id) => id.to_string(),
+            })
+            .collect();
+        enabled.into_iter().all(|name| {
+            self.runtime
+                .site_controller(&name)
+                .is_some_and(|site| !site.transmit_inhibited())
+        })
+    }
+
+    fn inventory_commissioning(&self) -> Result<Vec<Interface>, RuntimeError> {
+        let live = self.runtime.modular_configuration();
+        let mut devices = commissioning_hardware::inventory()?
+            .into_iter()
+            .map(physical_interface)
+            .collect::<Vec<_>>();
+        if let Some(live) = live {
+            use rpt_advanced_core::config::resources::profiles::radio::{
+                AudioBackend, DeviceSelection,
+            };
+            for port in live
+                .registry
+                .port_keys()
+                .filter_map(|(_, id)| live.radio.port(id))
+                .filter(|profile| profile.metadata.enabled)
+            {
+                let audio = &port.interface.audio;
+                for interface in &mut devices {
+                    if interface.device_identifier == audio.device_identifier
+                        || interface.location.as_ref() == Some(&audio.device_identifier)
+                        || (!audio.usb_serial.is_empty()
+                            && interface.serial.as_ref() == Some(&audio.usb_serial))
+                        || (audio.backend == AudioBackend::SoundChip
+                            && audio.selection == DeviceSelection::Automatic)
+                        || audio
+                            .device_identifier
+                            .strip_prefix("hw:")
+                            .and_then(|route| route.split(',').next()?.parse::<u32>().ok())
+                            .is_some_and(|card| {
+                                interface
+                                    .audio
+                                    .as_ref()
+                                    .is_some_and(|pair| pair.alsa_card == card)
+                            })
+                    {
+                        interface.available = false;
+                    }
+                }
+            }
+        }
+        if let Some(current) = &self.commissioning {
+            if let Some(pair) = &current.hardware.selected.audio {
+                for interface in &mut devices {
+                    if interface
+                        .audio
+                        .as_ref()
+                        .is_some_and(|other| pair.alsa_card == other.alsa_card)
+                    {
+                        interface.available = false;
+                    }
+                }
+            }
+        }
+        Ok(devices)
+    }
+
+    fn bind_commissioning(&self, selection: &Selection) -> Result<PortHardware, RuntimeError> {
+        let selector = match selection {
+            Selection::Discovered { interface_id } => interface_id,
+            Selection::Manual { manual } if manual.backend == setup::Backend::Usb => {
+                &manual.device_identifier
+            }
+            Selection::Manual { manual } => {
+                let id = manual.device_identifier.clone();
+                let pair = commissioning_hardware::resolve_manual(&id, 1, 1)?;
+                let entry = Interface {
+                    id: id.clone(),
+                    label: format!("ALSA {id}"),
+                    available: self.commissioning.is_none(),
+                    device_identifier: id,
+                    serial: None,
+                    location: None,
+                    audio: Some(public_pair(pair)),
+                    capabilities: Capabilities {
+                        dsp_squelch: true,
+                        dsp_ctcss: true,
+                        dcs: true,
+                        ..Capabilities::default()
+                    },
+                    control_pins: Vec::new(),
+                };
+                return Ok(hardware(entry, false));
+            }
+        };
+        let entry = self
+            .inventory_commissioning()?
+            .into_iter()
+            .find(|entry| {
+                &entry.id == selector
+                    || &entry.device_identifier == selector
+                    || entry.location.as_ref() == Some(selector)
+            })
+            .ok_or(RuntimeError::MissingNode)?;
+        if !entry.available {
+            return Err(RuntimeError::Busy);
+        }
+        Ok(hardware(entry, true))
+    }
+
+    fn open_commissioning(
+        &mut self,
+        id: ResourceId,
+        hardware: PortHardware,
+        settings: Settings,
+        profile: RadioPortProfile,
+        revision: String,
+    ) -> Result<Reading, RuntimeError> {
+        if self.commissioning.is_some() || !self.modular_revision_matches(&revision) {
+            return Err(RuntimeError::Busy);
+        }
+        let audio = &profile.interface.audio;
+        if profile.id != id
+            || audio.device_identifier != hardware.selected.device_identifier
+            || audio.usb_serial.as_str() != hardware.selected.serial.as_deref().unwrap_or_default()
+        {
+            return Err(RuntimeError::Rejected);
+        }
+        if self.radio_preparation.api.is_none() {
+            self.radio_preparation.api = Some(
+                crate::configuration_radio::RadioPreparationApi::open()
+                    .map_err(|_| RuntimeError::Preparation)?,
+            );
+        }
+        let api = self
+            .radio_preparation
+            .api
+            .as_ref()
+            .expect("commissioning station API");
+        let station = api
+            .prepare_station(&without_startup_mixer_writes(&profile), "6")
+            .map_err(|_| RuntimeError::Preparation)?;
+        let binding = self
+            .services
+            .prepare_station_binding(&station, RadioTicket::next_serial()?)
+            .map_err(|_| RuntimeError::Preparation)?;
+        let radio = binding
+            .open_radio(MAXIMUM_FRAMES)
+            .map_err(|_| RuntimeError::Device)?;
+        let (events_send, events) = RingBuffer::new(32);
+        let (pcm_send, pcm) = RingBuffer::new(CAPTURE_SAMPLES / PROBE_PACKET + 32);
+        let callbacks = Box::new(Callbacks {
+            epoch: Instant::now(),
+            drive: Drive::new(self.runtime.configuration_gate()),
+            receive_ms: AtomicU64::new(0),
+            feedback: AtomicU64::new(0),
+            probe: UnsafeCell::new(ReceiveProbe {
+                epochs: 0,
+                voiced: false,
+                sent_speech: false,
+                speech: SpeechCapture::new(),
+                detector: DtmfDetector::new(false).ok(),
+                adjusted: vec![0.0; MAXIMUM_FRAMES].into_boxed_slice(),
+                events: events_send,
+                pcm: pcm_send,
+                count: 0,
+                peak: 0.0,
+            }),
+            probe_request: AtomicU64::new(0),
+            probe_after: AtomicU64::new(0),
+            probe_until: AtomicU64::new(0),
+            dtmf_gain: AtomicU32::new(detector_multiplier(settings.dtmf_gain_db)),
+            reference_phase: AtomicU32::new(0),
+            reference: std::array::from_fn(|i| {
+                (std::f32::consts::TAU * i as f32 / 48.0).sin() * REFERENCE_PEAK
+            }),
+        });
+        let mut owner = ProvisionalRadio {
+            radio,
+            callbacks,
+            id,
+            revision,
+            hardware,
+            settings,
+            profile,
+            measurement: None,
+            events,
+            pcm,
+            next_probe: 1,
+            closing: false,
+            finishing: false,
+            original_mixers: [None; 3],
+            changed_mixers: [false; 3],
+            temporary: false,
+            close_started: None,
+            restoration_failed: false,
+            hardware_cos_inversion: None,
+        };
+        let context = ptr::from_ref(owner.callbacks.as_ref())
+            .cast::<c_void>()
+            .cast_mut();
+        // SAFETY: the stable boxed callback state is retained until confirmed radio retirement.
+        let activated = unsafe {
+            owner.radio.bind_feedback(abi::UrpRadioFeedbackPort {
+                struct_size: size_of::<abi::UrpRadioFeedbackPort>() as u32,
+                abi_version: abi::URP_RADIO_FEEDBACK_ABI_VERSION,
+                context,
+                publish: Some(feedback),
+            });
+            owner
+                .radio
+                .activate(Some(receive), context, Some(transmit), context)
+        };
+        let result = if activated.is_err() {
+            Err(RuntimeError::Device)
+        } else {
+            owner
+                .capture_mixers()
+                .and_then(|()| owner.apply_mixers(&owner.settings.clone()))
+                .map(|()| owner.reading())
+        };
+        if result.is_err() {
+            owner.closing = true;
+        }
+        self.commissioning = Some(owner);
+        result
+    }
+
+    pub(super) fn maintain_commissioning(&mut self) {
+        if self.commissioning.is_none() {
+            return;
+        }
+        let permitted = self.commissioning_permitted();
+        let current = self.commissioning.as_ref().is_some_and(|owner| {
+            self.modular_revision_matches(&owner.revision)
+                && owner.callbacks.drive.lease_current(owner.callbacks.now())
+        });
+        let owner = self.commissioning.as_mut().expect("retained owner");
+        if !current || owner.closing {
+            if owner.poll_close() == Ok(true) && (!current || !owner.finishing) {
+                self.commissioning = None;
+            }
+            return;
+        }
+        owner
+            .callbacks
+            .drive
+            .refresh_site(owner.callbacks.now(), permitted);
+        if owner.radio.service().is_err() {
+            owner.stop();
+            owner.closing = true;
+            return;
+        }
+        let Some(kind) = owner.measurement.as_ref().map(|check| check.kind) else {
+            return;
+        };
+        let now = owner.callbacks.now();
+        let _ = owner.reading();
+        if kind == Measurement::Noise {
+            if owner.retry_noise(now).is_err() {
+                owner.stop();
+                owner.closing = true;
+            }
+            return;
+        }
+        if let Some((settings, profile)) = owner.calibration(now) {
+            if kind != Measurement::Dtmf {
+                let mut measurement_profile = profile.clone();
+                if !matches!(kind, Measurement::Squelch | Measurement::Cos) {
+                    tune_receive(&mut measurement_profile, kind);
+                }
+                if self
+                    .apply_commissioning_profile(
+                        &measurement_profile,
+                        measurement_profile != profile,
+                    )
+                    .is_err()
+                {
+                    self.commissioning.as_mut().expect("retained owner").closing = true;
+                    return;
+                }
+            }
+            let owner = self.commissioning.as_mut().expect("retained owner");
+            owner.callbacks.dtmf_gain.store(
+                detector_multiplier(settings.dtmf_gain_db),
+                Ordering::Release,
+            );
+            owner.settings = settings;
+            owner.profile = profile;
+            if kind == Measurement::Dtmf {
+                let check = owner.measurement.as_mut().expect("active probe");
+                check.passed = true;
+                check.digits = vec!['1', 'A', 'D', '*'];
+            }
+        }
+    }
+
+    fn commissioning_owner(
+        &mut self,
+        id: ResourceId,
+    ) -> Result<&mut ProvisionalRadio, RuntimeError> {
+        self.maintain_commissioning();
+        self.commissioning
+            .as_mut()
+            .filter(|owner| owner.id == id && !owner.closing)
+            .ok_or(RuntimeError::MissingNode)
+    }
+
+    fn prepare_commissioning_update(
+        &self,
+        profile: &RadioPortProfile,
+    ) -> Result<StationBinding, RuntimeError> {
+        let api = self
+            .radio_preparation
+            .api
+            .as_ref()
+            .ok_or(RuntimeError::Unavailable)?;
+        let station = api
+            .prepare_station(&without_startup_mixer_writes(profile), "6")
+            .map_err(|_| RuntimeError::Preparation)?;
+        self.services
+            .prepare_station_binding(&station, RadioTicket::next_serial()?)
+            .map_err(|_| RuntimeError::Preparation)
+    }
+
+    fn apply_commissioning_profile(
+        &mut self,
+        profile: &RadioPortProfile,
+        temporary: bool,
+    ) -> Result<(), RuntimeError> {
+        let binding = self.prepare_commissioning_update(profile)?;
+        let owner = self
+            .commissioning
+            .as_mut()
+            .ok_or(RuntimeError::MissingNode)?;
+        owner.stage(&binding)?;
+        owner.temporary = temporary;
+        Ok(())
+    }
+
+    fn restore_commissioning_profile(&mut self) -> Result<(), RuntimeError> {
+        let owner = self
+            .commissioning
+            .as_ref()
+            .ok_or(RuntimeError::MissingNode)?;
+        if owner.temporary {
+            let profile = owner.profile.clone();
+            self.apply_commissioning_profile(&profile, false)?;
+        }
+        Ok(())
+    }
+
+    fn input_commissioning(
+        &mut self,
+        id: ResourceId,
+        input: Input,
+        profile: Option<RadioPortProfile>,
+    ) -> Result<Reading, RuntimeError> {
+        let owner = self.commissioning_owner(id)?;
+        let now = owner.callbacks.now();
+        match input {
+            Input::Keepalive => owner.callbacks.drive.keepalive(now),
+            Input::Stop => {
+                owner.stop();
+                owner.callbacks.probe_request.store(0, Ordering::Release);
+                owner.measurement = None;
+                self.restore_commissioning_profile()?;
+            }
+            Input::Measure(kind) => {
+                owner.stop();
+                owner.callbacks.probe_request.store(0, Ordering::Release);
+                if kind == Measurement::Cos && !owner.hardware.selected.capabilities.cos {
+                    return Err(RuntimeError::Unavailable);
+                }
+                let baseline = owner.profile.clone();
+                let mut profile = baseline.clone();
+                tune_receive(&mut profile, kind);
+                if profile != baseline {
+                    self.apply_commissioning_profile(&profile, true)?;
+                } else {
+                    self.restore_commissioning_profile()?;
+                }
+                let owner = self.commissioning.as_mut().expect("retained owner");
+                let mode = match kind {
+                    Measurement::Noise => NOISE_CAPTURE,
+                    Measurement::Voice => VOICE_CAPTURE,
+                    Measurement::Dtmf | Measurement::DtmfFull => DTMF_CAPTURE,
+                    _ => 0,
+                };
+                let sequence = owner.next_probe;
+                owner.next_probe = sequence.checked_add(1).ok_or(RuntimeError::Preparation)?;
+                let token = (sequence << 2) | mode;
+                let started = owner.callbacks.now();
+                let expires = started.saturating_add(12_000);
+                let original_clips = owner
+                    .radio
+                    .physical_status_raw()
+                    .map(|status| status.input_clip_sample_count);
+                owner.measurement = Some(Check {
+                    kind,
+                    started,
+                    expires,
+                    transitions: 0,
+                    token,
+                    original_clips,
+                    speech: None,
+                    digits: Vec::new(),
+                    pcm: Vec::new(),
+                    dtmf_complete: false,
+                    noise_peak: None,
+                    noise_retries: 0,
+                    raw_peak: 0.0,
+                    clipped: false,
+                    adjusted: false,
+                    idle_cos: None,
+                    ctcss_lock_at: None,
+                    ctcss_peak: None,
+                    passed: false,
+                });
+                owner
+                    .callbacks
+                    .probe_after
+                    .store(started, Ordering::Release);
+                owner
+                    .callbacks
+                    .probe_until
+                    .store(expires, Ordering::Release);
+                owner
+                    .callbacks
+                    .probe_request
+                    .store(token, Ordering::Release);
+            }
+            Input::Settings(settings) => {
+                let profile = profile.ok_or(RuntimeError::Rejected)?;
+                if profile.id != id || profile.interface.audio != owner.profile.interface.audio {
+                    owner.stop();
+                    return Err(RuntimeError::Rejected);
+                }
+                let mut expected = owner.settings.clone();
+                expected.tx_a_gain = settings.tx_a_gain;
+                expected.tx_b_gain = settings.tx_b_gain;
+                let dac_only = expected == settings;
+                expected.tx_signaling_level_dbfs = settings.tx_signaling_level_dbfs;
+                let tone_only = expected == settings
+                    && !dac_only
+                    && owner.callbacks.drive.active(now) == Some(TestDrive::Signaling);
+                if !dac_only && !tone_only {
+                    owner.stop();
+                }
+                owner.measurement = None;
+                owner.callbacks.probe_request.store(0, Ordering::Release);
+                if !dac_only {
+                    let mut active_profile = profile.clone();
+                    if tone_only {
+                        tune_transmit(&mut active_profile, TestSignal::Signaling);
+                    }
+                    if let Err(error) =
+                        self.apply_commissioning_profile(&active_profile, active_profile != profile)
+                    {
+                        self.commissioning.as_ref().expect("retained owner").stop();
+                        return Err(error);
+                    }
+                }
+                let owner = self.commissioning.as_mut().expect("retained owner");
+                if let Err(error) = owner.apply_mixers(&settings) {
+                    owner.stop();
+                    owner.closing = true;
+                    return Err(error);
+                }
+                owner.callbacks.dtmf_gain.store(
+                    detector_multiplier(settings.dtmf_gain_db),
+                    Ordering::Release,
+                );
+                owner.profile = profile;
+                owner.settings = settings;
+            }
+            Input::Test(signal) => {
+                if owner.callbacks.drive.active(now).is_some() {
+                    return Err(RuntimeError::Busy);
+                }
+                owner.measurement = None;
+                owner.callbacks.probe_request.store(0, Ordering::Release);
+                let tx = &owner.profile.settings.signals.tx;
+                if !owner.hardware.selected.capabilities.ptt
+                    || tx.ptt.source == SignalSource::NoActuator
+                {
+                    return Err(RuntimeError::Unavailable);
+                }
+                let drive = match signal {
+                    TestSignal::Carrier => TestDrive::Carrier,
+                    TestSignal::Reference => TestDrive::Reference,
+                    TestSignal::Signaling if tx.ctcss.enabled || tx.dcs.enabled => {
+                        TestDrive::Signaling
+                    }
+                    TestSignal::Verify => TestDrive::Verify,
+                    _ => return Err(RuntimeError::Unavailable),
+                };
+                let timeout = if tx.timeout_ms == 0 {
+                    TEST_MS
+                } else {
+                    u64::from(tx.timeout_ms)
+                };
+                let baseline = owner.profile.clone();
+                let mut profile = baseline.clone();
+                tune_transmit(&mut profile, signal);
+                if profile != baseline {
+                    self.apply_commissioning_profile(&profile, true)?;
+                } else {
+                    self.restore_commissioning_profile()?;
+                }
+                let owner = self.commissioning.as_ref().expect("retained owner");
+                let now = owner.callbacks.now();
+                let feedback = PhysicalTransmit::from_word(
+                    owner.callbacks.feedback.load(Ordering::Acquire),
+                    now,
+                );
+                if !feedback.is_some_and(|state| {
+                    state.serviced == Some(false) && state.observed != Some(true)
+                }) {
+                    return Err(RuntimeError::Unavailable);
+                }
+                owner.callbacks.drive.arm(now, drive, timeout)?;
+            }
+        }
+        Ok(self
+            .commissioning
+            .as_mut()
+            .expect("retained owner")
+            .reading())
+    }
+
+    pub(super) fn close_commissioning(&mut self) -> Result<(), RuntimeError> {
+        if let Some(owner) = &mut self.commissioning {
+            owner.finishing = false;
+            if !owner.poll_close()? {
+                return Err(RuntimeError::Busy);
+            }
+            let restoration_failed = owner.restoration_failed;
+            self.commissioning = None;
+            if restoration_failed {
+                return Err(RuntimeError::Preparation);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Engine {
+    pub(crate) fn commissioning_supports_native(self: &Arc<Self>) -> bool {
+        self.run(|host| Ok(host.services.supports_station_binding()))
+            .unwrap_or(false)
+    }
+    pub(crate) fn commissioning_inventory_native(
+        self: &Arc<Self>,
+    ) -> Result<Vec<Interface>, RuntimeError> {
+        self.run(|host| host.inventory_commissioning())
+    }
+    pub(crate) fn commissioning_bind_native(
+        self: &Arc<Self>,
+        selection: Selection,
+    ) -> Result<PortHardware, RuntimeError> {
+        self.run(move |host| host.bind_commissioning(&selection))
+    }
+    pub(crate) fn commissioning_open_native(
+        self: &Arc<Self>,
+        id: ResourceId,
+        hardware: PortHardware,
+        settings: Settings,
+        profile: RadioPortProfile,
+        revision: String,
+    ) -> Result<Reading, RuntimeError> {
+        self.run(move |host| host.open_commissioning(id, hardware, settings, profile, revision))
+    }
+    pub(crate) fn commissioning_snapshot_native(
+        self: &Arc<Self>,
+        id: ResourceId,
+    ) -> Result<Reading, RuntimeError> {
+        self.run(move |host| Ok(host.commissioning_owner(id)?.reading()))
+    }
+    pub(crate) fn commissioning_input_native(
+        self: &Arc<Self>,
+        id: ResourceId,
+        input: Input,
+        profile: Option<RadioPortProfile>,
+    ) -> Result<Reading, RuntimeError> {
+        self.run(move |host| host.input_commissioning(id, input, profile))
+    }
+    pub(crate) fn commissioning_close_native(
+        self: &Arc<Self>,
+        id: ResourceId,
+    ) -> Result<(), RuntimeError> {
+        self.run(move |host| {
+            if host
+                .commissioning
+                .as_ref()
+                .is_some_and(|owner| owner.id != id)
+            {
+                return Err(RuntimeError::MissingNode);
+            }
+            host.close_commissioning()
+        })
+    }
+    pub(crate) fn commissioning_finish_native(
+        self: &Arc<Self>,
+        id: ResourceId,
+    ) -> Result<PortHardware, RuntimeError> {
+        self.run(move |host| {
+            let owner = host
+                .commissioning
+                .as_mut()
+                .filter(|owner| owner.id == id)
+                .ok_or(RuntimeError::MissingNode)?;
+            owner.finishing = true;
+            let stop = owner.poll_close()?;
+            if !stop {
+                return Err(RuntimeError::Busy);
+            }
+            let mut owner = host.commissioning.take().expect("confirmed owner");
+            if owner.restoration_failed {
+                return Err(RuntimeError::Preparation);
+            }
+            owner.persist_mixers();
+            Ok(owner.hardware)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commissioning_requires_fresh_protection_and_a_bounded_explicit_test() {
+        let inhibited = Arc::new(AtomicBool::new(false));
+        let drive = Drive::new(inhibited.clone());
+        assert_eq!(
+            drive.arm(0, TestDrive::Carrier, 1_000),
+            Err(RuntimeError::Busy)
+        );
+        drive.refresh_site(10, true);
+        assert_eq!(drive.arm(10, TestDrive::Carrier, 1_000), Ok(()));
+        assert_eq!(drive.active(259), Some(TestDrive::Carrier));
+        assert_eq!(drive.active(260), None);
+        drive.refresh_site(261, true);
+        assert_eq!(drive.active(261), None);
+        assert_eq!(drive.arm(261, TestDrive::Signaling, 1_000), Ok(()));
+        inhibited.store(true, Ordering::Release);
+        assert_eq!(drive.active(262), None);
+        inhibited.store(false, Ordering::Release);
+        drive.refresh_site(280, true);
+        assert_eq!(drive.arm(280, TestDrive::Signaling, 30), Ok(()));
+        drive.keepalive(285);
+        assert_eq!(drive.active(309), Some(TestDrive::Signaling));
+        assert_eq!(drive.active(310), None);
+        assert_eq!(drive.arm(310, TestDrive::Carrier, 200), Ok(()));
+        drive.refresh_site(311, false);
+        assert_eq!(drive.active(311), None);
+    }
+}

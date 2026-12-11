@@ -126,6 +126,10 @@ impl Host {
         &mut self,
         configuration: &RuntimeConfiguration,
     ) -> Result<RadioTicket, RuntimeError> {
+        self.maintain_commissioning();
+        if self.commissioning.is_some() {
+            return Err(RuntimeError::Busy);
+        }
         if self.leases.iter().any(|(_, lease)| {
             lease
                 .lock()

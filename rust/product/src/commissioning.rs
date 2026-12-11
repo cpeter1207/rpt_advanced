@@ -1,0 +1,543 @@
+//! Shared wire and native types for an isolated radio setup session.
+
+use crate::management::Fault;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// Time since the last explicit renewal before the controller closes a draft.
+pub const LEASE_SECONDS: u64 = 60;
+
+/// Bound for one explicitly requested transmit test.
+pub const TEST_SECONDS: u64 = 12;
+
+/// Capabilities the host can verify for the selected test interface.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Capabilities {
+    /// Capture mixer can be adjusted automatically.
+    pub capture_gain: bool,
+    /// Output A DAC mixer can be adjusted.
+    pub tx_a_gain: bool,
+    /// Output B DAC mixer can be adjusted.
+    pub tx_b_gain: bool,
+    /// A native COS signal can be sampled.
+    pub cos: bool,
+    /// The test owner can request bounded, interlocked PTT.
+    pub ptt: bool,
+    /// The receive path can evaluate DSP carrier squelch.
+    pub dsp_squelch: bool,
+    /// The receive path can decode CTCSS in software.
+    pub dsp_ctcss: bool,
+    /// The interface can route the DCS encoder and decoder.
+    pub dcs: bool,
+}
+
+/// Verified audio pairing. Indexes describe the current inventory snapshot only.
+#[derive(Clone, Debug, Serialize)]
+pub struct AudioPair {
+    /// ALSA card index, which can change across device enumeration.
+    pub alsa_card: u32,
+    /// Provider capture index.
+    pub capture_index: i32,
+    /// Provider playback index.
+    pub playback_index: i32,
+    /// Available capture channels.
+    pub capture_channels: u32,
+    /// Available playback channels.
+    pub playback_channels: u32,
+}
+
+/// A compatible radio interface advertised by a native provider.
+#[derive(Clone, Debug, Serialize)]
+pub struct Interface {
+    /// Opaque inventory identity accepted by discovery-based selection.
+    pub id: String,
+    /// Operator-facing name.
+    pub label: String,
+    /// The current inventory found no existing claim.
+    pub available: bool,
+    /// Exact persistent ALSA or USB selector used to open this interface.
+    pub device_identifier: String,
+    /// Optional USB serial number.
+    pub serial: Option<String>,
+    /// Optional stable-through-enumeration USB topology path.
+    pub location: Option<String>,
+    /// Capture and playback pairing as observed by the provider.
+    pub audio: Option<AudioPair>,
+    /// Control features of this interface and host.
+    pub capabilities: Capabilities,
+    /// Ordinary radio-interface control pins that can be considered by a wizard.
+    pub control_pins: Vec<String>,
+}
+
+/// Explicit selector when a user cannot identify their device in inventory.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualSelection {
+    /// Native backend family.
+    pub backend: Backend,
+    /// Exact supported selector.
+    pub device_identifier: String,
+}
+
+/// Backends with a stable manual selector.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// Manually identified ALSA PCM pair.
+    Alsa,
+    /// USB audio and GPIO identified together through USB topology.
+    Usb,
+}
+
+/// Request to claim one discovered device or open one explicitly chosen pair.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Selection {
+    /// Use an identity from the controller inventory.
+    Discovered {
+        /// Exact advertised identifier.
+        interface_id: String,
+    },
+    /// Bind an explicit audio selector.
+    Manual {
+        /// Backend and device selector.
+        manual: ManualSelection,
+    },
+}
+
+impl Selection {
+    pub(crate) fn valid(&self) -> bool {
+        let selector = match self {
+            Self::Discovered { interface_id } => interface_id,
+            Self::Manual { manual } => &manual.device_identifier,
+        };
+        if selector.is_empty()
+            || selector.len() > 128
+            || selector.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return false;
+        }
+        if let Self::Manual { manual } = self
+            && manual.backend == Backend::Alsa
+        {
+            return selector.strip_prefix("hw:").is_some_and(|value| {
+                let mut parts = value.split(',');
+                let index = |part: &str| {
+                    !part.is_empty()
+                        && part.bytes().all(|digit| digit.is_ascii_digit())
+                        && part.parse::<u32>().is_ok()
+                };
+                parts.next().is_some_and(index)
+                    && parts.next().is_none_or(index)
+                    && parts.next().is_none()
+            });
+        }
+        true
+    }
+}
+
+/// Station mode selected independently of the site port count.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Half-duplex radio.
+    #[default]
+    Simplex,
+    /// Full-duplex repeater.
+    Repeater,
+}
+
+/// Receive qualification under test.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CosSource {
+    /// Native controller noise squelch.
+    #[default]
+    Dsp,
+    /// Receiver COS input on the interface.
+    Hardware,
+    /// An external CTCSS decoder qualifies the received carrier.
+    ExternalCtcss,
+}
+
+/// Mutually exclusive signaling family for one port.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToneFamily {
+    /// Carrier only.
+    #[default]
+    None,
+    /// Continuous tone-coded squelch.
+    Ctcss,
+    /// Digital coded squelch.
+    Dcs,
+}
+
+/// Ownership of the optional receive CTCSS decoder.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CtcssSource {
+    /// Use the controller's DSP detector.
+    #[default]
+    Dsp,
+    /// Read the external decoder input.
+    External,
+}
+
+/// Routing for the configured transmit signaling.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToneOutput {
+    /// Send on the voice output.
+    #[default]
+    Shared,
+    /// Send on a separate output A.
+    A,
+    /// Send on a separate output B.
+    B,
+}
+
+/// Volatile values being prepared for one port.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// Friendly port name.
+    pub name: String,
+    /// Station callsign.
+    pub callsign: String,
+    /// Repeater or simplex operation.
+    pub mode: Mode,
+    /// Site port-count choice for the first port only.
+    pub multiport: bool,
+    /// Apply receiver de-emphasis.
+    pub deemphasis: bool,
+    /// Active receiver qualifier.
+    pub cos_source: CosSource,
+    /// Optional radio interface input pin.
+    pub cos_pin: Option<String>,
+    /// Invert the receiver signal input.
+    pub cos_inverted: bool,
+    /// Optional radio interface PTT output pin.
+    pub ptt_pin: Option<String>,
+    /// Invert the PTT output.
+    pub ptt_inverted: bool,
+    /// Analog capture mixer value.
+    pub capture_gain: Option<u16>,
+    /// Analog DAC A mixer value.
+    pub tx_a_gain: Option<u16>,
+    /// Analog DAC B mixer value.
+    pub tx_b_gain: Option<u16>,
+    /// Receive voice gain in dB.
+    pub rx_gain_db: f64,
+    /// RF DTMF detector-only gain in dB.
+    pub dtmf_gain_db: f64,
+    /// DSP CTCSS detector-only gain in dB.
+    pub ctcss_gain_db: f64,
+    /// Peak transmit signaling level relative to PCM full scale.
+    pub tx_signaling_level_dbfs: f64,
+    /// Selected port-wide signaling family.
+    pub tone_family: ToneFamily,
+    /// Require the chosen family on receive.
+    pub rx_tone_enabled: bool,
+    /// Generate the chosen family on transmit.
+    pub tx_tone_enabled: bool,
+    /// Receive tone frequency in hertz.
+    pub rx_ctcss_hz: f64,
+    /// Transmit tone frequency in hertz.
+    pub tx_ctcss_hz: f64,
+    /// Receive code as three octal digits and N/I polarity.
+    pub rx_dcs_code: String,
+    /// Transmit code as three octal digits and N/I polarity.
+    pub tx_dcs_code: String,
+    /// Receive CTCSS decoder implementation.
+    pub rx_ctcss_source: CtcssSource,
+    /// Route of the transmit signaling audio.
+    pub tone_output: ToneOutput,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            callsign: String::new(),
+            mode: Mode::Simplex,
+            multiport: false,
+            deemphasis: false,
+            cos_source: CosSource::Dsp,
+            cos_pin: None,
+            cos_inverted: false,
+            ptt_pin: None,
+            ptt_inverted: false,
+            capture_gain: None,
+            tx_a_gain: None,
+            tx_b_gain: None,
+            rx_gain_db: 0.0,
+            dtmf_gain_db: 0.0,
+            ctcss_gain_db: 0.0,
+            tx_signaling_level_dbfs: -24.0,
+            tone_family: ToneFamily::None,
+            rx_tone_enabled: false,
+            tx_tone_enabled: false,
+            rx_ctcss_hz: 100.0,
+            tx_ctcss_hz: 100.0,
+            rx_dcs_code: "023N".into(),
+            tx_dcs_code: "023N".into(),
+            rx_ctcss_source: CtcssSource::Dsp,
+            tone_output: ToneOutput::Shared,
+        }
+    }
+}
+
+impl Settings {
+    pub(crate) fn update(&self, changes: Map<String, Value>) -> Result<Self, Fault> {
+        let mut prior = serde_json::to_value(self).map_err(|_| Fault::Invalid)?;
+        prior.as_object_mut().ok_or(Fault::Invalid)?.extend(changes);
+        let next: Self = serde_json::from_value(prior).map_err(|_| Fault::Invalid)?;
+        next.valid().then_some(next).ok_or(Fault::Invalid)
+    }
+
+    fn valid(&self) -> bool {
+        let code = |text: &str| {
+            let bytes = text.as_bytes();
+            bytes.len() == 4
+                && bytes[..3].iter().all(|digit| matches!(digit, b'0'..=b'7'))
+                && matches!(bytes[3], b'N' | b'I')
+        };
+        self.name.len() <= 100
+            && self.callsign.len() <= 16
+            && [self.name.as_str(), self.callsign.as_str()]
+                .into_iter()
+                .all(|value| !value.chars().any(char::is_control))
+            && [&self.cos_pin, &self.ptt_pin]
+                .into_iter()
+                .flatten()
+                .all(|pin| !pin.is_empty() && pin.len() <= 16 && !pin.chars().any(char::is_control))
+            && [self.capture_gain, self.tx_a_gain, self.tx_b_gain]
+                .into_iter()
+                .flatten()
+                .all(|value| (16..=999).contains(&value))
+            && [self.rx_gain_db, self.dtmf_gain_db, self.ctcss_gain_db]
+                .into_iter()
+                .all(|value| (-30.0..=30.0).contains(&value))
+            && (-90.0..=0.0).contains(&self.tx_signaling_level_dbfs)
+            && [self.rx_ctcss_hz, self.tx_ctcss_hz]
+                .into_iter()
+                .all(|value| (50.0..=300.0).contains(&value))
+            && code(&self.rx_dcs_code)
+            && code(&self.tx_dcs_code)
+    }
+}
+
+/// Runtime-only action, approved by the management session owner.
+pub enum Input {
+    /// Apply the latest validated settings to this owner.
+    Settings(Settings),
+    /// Start a bounded receive measurement.
+    Measure(Measurement),
+    /// Explicitly request one bounded native TX test.
+    Test(TestSignal),
+    /// Deassert test PTT and clear test signals first.
+    Stop,
+    /// Extend the idle lease without extending test PTT.
+    Keepalive,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Command {
+    Settings { settings: Map<String, Value> },
+    Measure { kind: Measurement },
+    Test { signal: TestSignal },
+    Stop {},
+    Keepalive {},
+    Save {},
+}
+
+/// Bounded sample or state transition to observe on the native receiver.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Measurement {
+    /// Measure uncapped unsquelched noise capacity.
+    Noise,
+    /// Observe COS while the operator opens and closes receiver squelch.
+    Cos,
+    /// Verify DSP carrier open, closed, and release transitions.
+    Squelch,
+    /// Record and normalize a speech sample.
+    Voice,
+    /// Fit the RF DTMF gain against 1, A, D, and *.
+    Dtmf,
+    /// Verify the complete DTMF keypad.
+    DtmfFull,
+    /// Fit the DSP CTCSS decoder gain.
+    Ctcss,
+    /// Verify the normally configured receive path.
+    Receive,
+}
+
+/// Isolated and time-limited test signal selection.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum TestSignal {
+    /// Carrier only.
+    Carrier,
+    /// Fixed 1 kHz DAC reference.
+    Reference,
+    /// Configured CTCSS or DCS with program audio silent.
+    Signaling,
+    /// Check the normal audio and signaling routes.
+    Verify,
+}
+
+/// Current meter readings and feedback, never guessed when unavailable.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Observations {
+    /// Logical receiver COS if available.
+    pub cos: Option<bool>,
+    /// DSP squelch indication.
+    pub squelch_open: Option<bool>,
+    /// Explicit logical TX demand.
+    pub ptt_requested: Option<bool>,
+    /// Independently reported physical TX indication.
+    pub physical_ptt: Option<bool>,
+    /// Raw input peak relative to full scale.
+    pub raw_peak_dbfs: Option<f64>,
+    /// Post-de-emphasis peak before squelch and limiting.
+    pub deemphasized_peak_dbfs: Option<f64>,
+    /// Speech sample peak.
+    pub voice_peak_dbfs: Option<f64>,
+    /// Speech sample RMS.
+    pub voice_rms_dbfs: Option<f64>,
+    /// Integrated speech loudness.
+    pub voice_lufs: Option<f64>,
+    /// Physical output PCM peak.
+    pub tx_peak_dbfs: Option<f64>,
+    /// At least one ADC rail hit in the observed interval.
+    pub adc_clipped: Option<bool>,
+    /// The selected tone is detected.
+    pub ctcss_detected: Option<bool>,
+    /// Peak level at the CTCSS detector expressed in PCM codes.
+    pub ctcss_decoder_peak_codes: Option<f64>,
+}
+
+/// State of the current receive observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementState {
+    /// Awaiting the requested signal or transition.
+    Waiting,
+    /// Currently collecting observations.
+    Running,
+    /// The input met the check.
+    Passed,
+    /// The observation was inconclusive or failed to reach the target.
+    NeedsVerification,
+}
+
+/// Status of the latest active measurement.
+#[derive(Clone, Debug, Serialize)]
+pub struct ResultStatus {
+    /// Check being reported.
+    pub kind: Measurement,
+    /// Current measurement state.
+    pub state: MeasurementState,
+    /// Observed keypad sequence for DTMF checks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub received: Vec<String>,
+}
+
+/// Latest immutable state of one reserved native interface.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Reading {
+    /// Settings confirmed by the active test owner.
+    pub settings: Settings,
+    /// Latest native observations.
+    pub observations: Observations,
+    /// Latest measurement state.
+    pub result: Option<ResultStatus>,
+}
+
+/// Exact controller interface fields provided by the native device owner.
+#[derive(Clone)]
+pub struct PortHardware {
+    /// Verified physical interface held by this setup.
+    pub selected: Interface,
+    /// Sparse normalized interface configuration suitable for the normal station graph.
+    pub interface: Map<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn commissioning_accepts_only_typed_settings_within_hardware_bounds() {
+        let initial = Settings::default();
+        let changed = initial
+            .update(
+                json!({"capture_gain":775,"tone_family":"ctcss",
+            "rx_tone_enabled":true,"rx_ctcss_hz":100.0})
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+        assert_eq!(changed.capture_gain, Some(775));
+        assert_eq!(changed.rx_ctcss_hz, 100.0);
+        assert_eq!(changed.mode, Mode::Simplex);
+        for invalid in [
+            json!({"capture_gain":1000}),
+            json!({"tx_a_gain":15}),
+            json!({"rx_gain_db":31}),
+            json!({"rx_dcs_code":"823I"}),
+            json!({"service_monitor_deviation":3.0}),
+        ] {
+            assert!(
+                initial
+                    .update(invalid.as_object().unwrap().clone())
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn commissioning_rejects_ambiguous_and_malformed_interface_selection() {
+        let selection =
+            serde_json::from_value::<Selection>(json!({"interface_id":"usb-1"})).unwrap();
+        assert!(selection.valid());
+        let fallback = serde_json::from_value::<Selection>(
+            json!({"manual":{"backend":"alsa","device_identifier":"hw:1,0"}}),
+        )
+        .unwrap();
+        assert!(fallback.valid());
+        let unsupported = serde_json::from_value::<Selection>(
+            json!({"manual":{"backend":"alsa","device_identifier":"pipewire"}}),
+        )
+        .unwrap();
+        assert!(!unsupported.valid());
+        assert!(
+            serde_json::from_value::<Selection>(json!({"interface_id":"usb-1",
+            "manual":{"backend":"alsa","device_identifier":"hw:1,0"}}))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn commissioning_command_rejects_extra_fields() {
+        assert!(
+            serde_json::from_value::<Command>(json!({"action":"test","signal":"reference"}))
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<Command>(
+                json!({"action":"test","signal":"reference","hold_seconds":99})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Command>(json!({"action":"save","name":"unvalidated"}))
+                .is_err()
+        );
+    }
+}
