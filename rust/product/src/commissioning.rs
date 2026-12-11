@@ -213,6 +213,8 @@ pub struct Settings {
     pub deemphasis: bool,
     /// Active receiver qualifier.
     pub cos_source: CosSource,
+    /// DSP noise squelch level confirmed at the receiver.
+    pub squelch_level: u16,
     /// Optional radio interface input pin.
     pub cos_pin: Option<String>,
     /// Invert the receiver signal input.
@@ -264,6 +266,7 @@ impl Default for Settings {
             multiport: false,
             deemphasis: false,
             cos_source: CosSource::Dsp,
+            squelch_level: 500,
             cos_pin: None,
             cos_inverted: false,
             ptt_pin: None,
@@ -305,6 +308,7 @@ impl Settings {
         };
         self.name.len() <= 100
             && self.callsign.len() <= 16
+            && self.squelch_level <= 999
             && [self.name.as_str(), self.callsign.as_str()]
                 .into_iter()
                 .all(|value| !value.chars().any(char::is_control))
@@ -434,6 +438,30 @@ pub enum MeasurementState {
     NeedsVerification,
 }
 
+/// The next operator action, based on a fresh receiver observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementPrompt {
+    /// Keep the test radio unkeyed while establishing the idle state.
+    WaitForIdle,
+    /// Key the test radio with the stimulus specified by the measurement.
+    KeyRadio,
+    /// Release the test radio's PTT.
+    UnkeyRadio,
+    /// Open the receiving radio's squelch.
+    OpenSquelch,
+    /// Restore the receiving radio's squelch.
+    CloseSquelch,
+    /// The controller is taking an unsquelched noise sample.
+    MeasureNoise,
+    /// Speak normally while the controller samples the keyed receiver.
+    RecordVoice,
+    /// Send the DTMF digits specified by the measurement.
+    SendDigits,
+    /// Hold the carrier steady while the decoder settles.
+    HoldCarrier,
+}
+
 /// Status of the latest active measurement.
 #[derive(Clone, Debug, Serialize)]
 pub struct ResultStatus {
@@ -441,6 +469,9 @@ pub struct ResultStatus {
     pub kind: Measurement,
     /// Current measurement state.
     pub state: MeasurementState,
+    /// The operator's next action while the check is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<MeasurementPrompt>,
     /// Observed keypad sequence for DTMF checks.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub received: Vec<String>,

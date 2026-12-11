@@ -166,8 +166,10 @@ pub(super) fn stage_sections(
     } else {
         "radio_interface_gpio"
     };
-    let mut squelch =
-        json!({"enabled":true,"source":squelch_source,"inverted":settings.cos_inverted});
+    let mut squelch = json!({
+        "enabled": true, "source": squelch_source, "inverted": settings.cos_inverted,
+        "level": settings.squelch_level,
+    });
     if squelch_source != "dsp" {
         pin(&mut squelch, settings.cos_pin.as_deref());
     }

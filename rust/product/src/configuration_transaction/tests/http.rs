@@ -289,6 +289,7 @@ impl Runtime for RuntimeFixture {
             Input::Stop => reading.observations.ptt_requested = Some(false),
             Input::Measure(kind) => {
                 reading.result = Some(ResultStatus {
+                    prompt: None,
                     kind,
                     state: MeasurementState::Passed,
                     received: Vec::new(),

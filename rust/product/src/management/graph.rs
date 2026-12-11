@@ -636,6 +636,7 @@ mod factory_profile_tests {
             tx_tone_enabled: true,
             tone_output: ToneOutput::B,
             deemphasis: false,
+            squelch_level: 844,
             rx_gain_db: -2.0,
             dtmf_gain_db: 3.0,
             ctcss_gain_db: 4.0,
@@ -658,6 +659,7 @@ mod factory_profile_tests {
         );
         assert!(!profile.rx_audio.deemphasis.enabled);
         assert_eq!(profile.rx_audio.input_gain_db, -2.0);
+        assert_eq!(profile.signals.rx.squelch.level, 844);
         assert_eq!(profile.signals.rx.dtmf_gain_db, 3.0);
         assert_eq!(profile.signals.rx.ctcss.gain_db, 4.0);
         assert!(profile.signals.tx.ctcss.enabled);
