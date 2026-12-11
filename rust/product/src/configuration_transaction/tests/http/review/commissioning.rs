@@ -270,6 +270,10 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             "N0TEST/R"
         );
         assert_eq!(
+            send("GET", &format!("{port}interface/"), None, None).body["configuration"]["serial"]["device"],
+            FIXTURE_SA818_DEVICE
+        );
+        assert_eq!(
             send(
                 "POST",
                 session,

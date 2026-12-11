@@ -720,6 +720,13 @@ impl<R: Runtime> Backend<R> {
             lease.hardware = self.runtime.commissioning_finish(id)?;
             lease.open = false;
         }
+        if let Some(channel) = &lease.sa818_channel {
+            // Remember the physical UART so a later setup cannot offer it for a different port.
+            lease
+                .hardware
+                .interface
+                .insert("serial".into(), json!({"device":channel.device}));
+        }
         let mut graph = Graph::selected(&selected.desired);
         if lease.set_site_mode
             && snapshot.registry.port_keys().next().is_none()
