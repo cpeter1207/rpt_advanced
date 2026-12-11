@@ -163,6 +163,11 @@ If a test fails, check the log and radio settings before changing audio gains.
 See [radio operation](implementation-status.md) and
 [link operation](allstarlink-status.md).
 
+If a USB radio interface drops off the bus, the standalone service waits for
+the missing PCM endpoints to return at the same physical location, then
+restarts to reopen them. This briefly interrupts network links. The journal
+records the recovery under `rpt-advanced.service`.
+
 ## Read controller status
 
 Use the authenticated operator CLI to read a point-in-time snapshot.
