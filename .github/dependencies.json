@@ -1,7 +1,7 @@
 [
   {
     "repository": "librptadvradio",
-    "sha": "e1fd2d68c9764bf31c9074e03822bf9623f6aca4",
+    "sha": "ee2a843cf987e378d1fceb0a389602cf0df25757",
     "packages": ["librptadvradio5", "librptadvradio-dev"]
   },
   {
@@ -60,7 +60,7 @@
   },
   {
     "repository": "USBRadioPlus",
-    "sha": "10602e37dc3b2bb13b506bc7062cc521357ef18d",
+    "sha": "bf480d42e819a670787185a53f7ec9a1f1dd9c7b",
     "packages": ["libusbradioplus-product1", "libusbradioplus-product-dev"]
   },
   {

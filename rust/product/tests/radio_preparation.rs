@@ -165,6 +165,19 @@ fn actual_prepared_station_visits_typed_values_and_uses_port_uuid_identity() {
 }
 
 #[test]
+fn changing_only_tx_settle_grace_changes_the_prepared_station() {
+    station(|profile| {
+        let api = RadioPreparationApi::open().unwrap();
+        let original = api.prepare_station(profile, "6").unwrap();
+        let mut changed = profile.clone();
+        changed.settings.signals.tx.settle_grace_ms = 0;
+        let updated = api.prepare_station(&changed, "6").unwrap();
+        assert!(!original.equivalent(&updated).unwrap());
+        assert_eq!(original.controller_policy(), updated.controller_policy());
+    });
+}
+
+#[test]
 fn a_matching_product_can_compare_neutral_and_configured_peer_roles_after_station_preparation() {
     station(|p| {
         let api = RadioPreparationApi::open().unwrap();

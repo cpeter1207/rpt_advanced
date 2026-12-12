@@ -10655,6 +10655,13 @@
               "maximum": 2147483647,
               "default": 500
             },
+            "settle_grace_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647,
+              "default": 10000,
+              "description": "Skip the TX settle delay when the transmitter has been unkeyed for less than this duration. Zero disables the grace period."
+            },
             "off_delay_ms": {
               "type": "integer",
               "minimum": 0,

@@ -119,6 +119,7 @@ pub(in super::super) const RX: Fields = &[
 ];
 const TX_PTT_TIMING: Fields = &[
     ("settle_ms", Rule::Unsigned(0, 2147483647)),
+    ("settle_grace_ms", Rule::Unsigned(0, 2147483647)),
     ("off_delay_ms", Rule::Unsigned(0, 60000)),
     ("hang_ms", Rule::Unsigned(0, 4294967295)),
     ("timeout_ms", Rule::Unsigned(0, 4294967295)),

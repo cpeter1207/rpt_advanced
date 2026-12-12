@@ -65,7 +65,14 @@ fn rx_signals(s: &RxSignals) -> Value {
 }
 fn tx_signals(s: &TxSignals) -> Value {
     let mut ptt = binding(&s.ptt);
-    ptt["timing"] = json!({"settle_ms":s.settle_ms,"off_delay_ms":s.off_delay_ms,"hang_ms":s.hang_ms,"timeout_ms":s.timeout_ms,"rx_blanking_ms":s.rx_blanking_ms});
+    ptt["timing"] = json!({
+        "settle_ms": s.settle_ms,
+        "settle_grace_ms": s.settle_grace_ms,
+        "off_delay_ms": s.off_delay_ms,
+        "hang_ms": s.hang_ms,
+        "timeout_ms": s.timeout_ms,
+        "rx_blanking_ms": s.rx_blanking_ms
+    });
     let c = &s.ctcss;
     let mut ctcss = json!({"enabled":c.enabled,"source":c.source.as_str(),"frequency_hz":hz(c.tones.frequency),
         "tones_hz":c.tones.ordered.iter().copied().map(hz).collect::<Vec<_>>(),"level_dbfs":c.level_dbfs,"on_input":c.on_input,"timing":{"hang_ms":c.hang_ms},

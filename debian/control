@@ -14,8 +14,8 @@ Build-Depends: debhelper-compat (= 13), cargo (>= 1.88), rustc (>= 1.88), python
  librptadvdtmf-dev (>= 0.1.0~alpha4-1),
  librptadvtemplate-dev (>= 0.1.0~alpha1-1),
  librptadvschedule-dev (>= 0.1.0~alpha3-1),
- libusbradioplus-product-dev (>= 0.1.0~alpha39-1),
- librptadvradio-dev (>= 0.1.0~alpha15),
+ libusbradioplus-product-dev (>= 0.1.0~alpha40-1),
+ librptadvradio-dev (>= 0.1.0~alpha16),
  librptadv-portaudio-alsa-adapter-dev (>= 0.2.0~alpha4),
  librptadv-gpio-adapter-dev (>= 0.1.0~alpha5),
  librptadv-ffmpeg-adapter-dev (>= 0.1.0~alpha2), ffmpeg
@@ -32,13 +32,13 @@ Depends: ${misc:Depends}, ${shlibs:Depends}, adduser, python3, python3-pamela,
  librptadv-samplerate-adapter2 (>= 0.2.0~alpha3),
  librptadv-product3 (= ${binary:Version}),
  librptadvecholink1 (>= 0.1.0~alpha3-1),
- libusbradioplus-product1 (>= 0.1.0~alpha39-1),
+ libusbradioplus-product1 (>= 0.1.0~alpha40-1),
  librptadv-file-adapter2 (= ${binary:Version}),
  librptadv-speech-adapter2 (= ${binary:Version}),
  librptadv-control-standalone-adapter1 (= ${binary:Version}),
  librptadv-resolver-adapter1 (= ${binary:Version}),
  librptadv-jitter-adapter1 (= ${binary:Version}),
- librptadvradio5 (>= 0.1.0~alpha15),
+ librptadvradio5 (>= 0.1.0~alpha16),
  librptadv-portaudio-alsa-adapter2 (>= 0.2.0~alpha4),
  librptadv-gpio-adapter1 (>= 0.1.0~alpha5),
  librptadv-ffmpeg-adapter1 (>= 0.1.0~alpha2),
@@ -68,7 +68,7 @@ Depends: ${misc:Depends}, ${shlibs:Depends}, ${asterisk:Depends},
  librptadv-file-adapter2 (= ${binary:Version}),
  librptadv-speech-adapter2 (= ${binary:Version}),
  librptadv-control-asterisk-adapter1 (= ${binary:Version})
-Suggests: usbradioplus (>= 0.1.0~alpha39-1)
+Suggests: usbradioplus (>= 0.1.0~alpha40-1)
 Description: optional Asterisk adapter for the RPT Advanced controller
  Deprecated Asterisk module adapter for RadioPlusAdvanced channels. It may be
  installed independently of the standalone controller package.
@@ -78,8 +78,8 @@ Architecture: amd64 arm64
 Multi-Arch: same
 Depends: ${misc:Depends}, ${shlibs:Depends}, libopus0,
  rpt-advanced-defaults (>= 1.0.0-1), rpt-advanced-defaults (<< 2~),
- libusbradioplus-product1 (>= 0.1.0~alpha39-1),
- librptadvradio5 (>= 0.1.0~alpha15),
+ libusbradioplus-product1 (>= 0.1.0~alpha40-1),
+ librptadvradio5 (>= 0.1.0~alpha16),
  librate-adjusting-pcm-ring3 (>= 3.0.0~alpha6),
  librptadv-samplerate-adapter2 (>= 0.2.0~alpha3),
  librptadvtone1 (>= 0.1.0~alpha1),
@@ -97,7 +97,7 @@ Package: librptadv-product-dev
 Architecture: amd64 arm64
 Multi-Arch: same
 Depends: ${misc:Depends}, librptadv-product3 (= ${binary:Version}), librptadv-codec-dev,
- libusbradioplus-product-dev (>= 0.1.0~alpha39-1)
+ libusbradioplus-product-dev (>= 0.1.0~alpha40-1)
 Description: development files for the rpt_advanced product
  Public C header and unversioned linker name for the versioned product.
 
