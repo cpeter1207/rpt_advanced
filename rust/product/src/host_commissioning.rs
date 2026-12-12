@@ -2801,6 +2801,10 @@ impl Engine {
 }
 
 #[cfg(test)]
+#[path = "native_commissioning_host_tests.rs"]
+mod native_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

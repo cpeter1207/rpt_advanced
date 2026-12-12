@@ -740,14 +740,37 @@ mod tests {
             json!({"tx_a_gain":15}),
             json!({"rx_gain_db":31}),
             json!({"rx_dcs_code":"823I"}),
+            json!({"tx_dcs_code":"23N"}),
+            json!({"name":"x".repeat(101)}),
+            json!({"callsign":"x".repeat(17)}),
+            json!({"squelch_level":1000}),
+            json!({"name":"another\nport"}),
+            json!({"callsign":"N0\u{7}ACT"}),
+            json!({"cos_pin":""}),
+            json!({"ptt_pin":"x".repeat(17)}),
+            json!({"cos_pin":"3\n"}),
+            json!({"tx_signaling_level_dbfs":0.1}),
+            json!({"tx_ctcss_hz":301.0}),
             json!({"service_monitor_deviation":3.0}),
         ] {
             assert!(
                 initial
                     .update(invalid.as_object().unwrap().clone())
-                    .is_err()
+                    .is_err(),
+                "{invalid}"
             );
         }
+        let valid = initial
+            .update(
+                json!({"cos_pin":"3","ptt_pin":"2","tx_dcs_code":"023I"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(valid.cos_pin.as_deref(), Some("3"));
+        assert_eq!(valid.ptt_pin.as_deref(), Some("2"));
+        assert_eq!(valid.tx_dcs_code, "023I");
     }
 
     #[test]
@@ -801,6 +824,16 @@ mod tests {
         let reaffirmed = mixed.update(enable_rx()).unwrap();
         assert_eq!(reaffirmed.receive_tone_family(), ToneFamily::Dcs);
         assert_eq!(reaffirmed.transmit_tone_family(), ToneFamily::Ctcss);
+        let transmit_off = reaffirmed
+            .update(fields(json!({"tx_tone_enabled":false})))
+            .unwrap();
+        assert_eq!(transmit_off.receive_tone_family(), ToneFamily::Dcs);
+        assert_eq!(transmit_off.transmit_tone_family(), ToneFamily::None);
+        let restored = transmit_off
+            .update(fields(json!({"tx_tone_enabled":true})))
+            .unwrap();
+        assert_eq!(restored.receive_tone_family(), ToneFamily::Dcs);
+        assert_eq!(restored.transmit_tone_family(), ToneFamily::Ctcss);
     }
 
     #[test]
@@ -823,6 +856,23 @@ mod tests {
             "manual":{"backend":"alsa","device_identifier":"hw:1,0"}}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn commissioning_validates_manual_backend_selectors_and_saved_ids() {
+        let selection = |value| serde_json::from_value::<Selection>(value).unwrap();
+        for id in [String::new(), "x".repeat(129), "usb-1\n".into()] {
+            assert!(!selection(json!({"interface_id":id})).valid());
+        }
+        assert!(selection(json!({"manual":{"backend":"usb","device_identifier":"1-1.3"}})).valid());
+        let alsa = |id| selection(json!({"manual":{"backend":"alsa","device_identifier":id}}));
+        assert!(alsa("hw:0").valid());
+        for id in ["hw:", "hw:CARD", "hw:4294967296", "hw:1,", "hw:1,0,2"] {
+            assert!(!alsa(id).valid(), "{id}");
+        }
+        let saved = selection(json!({"existing_port":"5c9bc062-0a2f-4aec-b769-669d05dacc84"}));
+        assert!(saved.valid());
+        assert!(serde_json::from_value::<Selection>(json!({"existing_port":"local"})).is_err());
     }
 
     #[test]

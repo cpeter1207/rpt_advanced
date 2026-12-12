@@ -138,4 +138,34 @@ mod tests {
         }
         assert_eq!(spectrum.classify(), None);
     }
+
+    #[test]
+    fn commissioning_noise_keeps_short_invalid_and_ambiguous_windows_inconclusive() {
+        let mut spectrum = NoiseSpectrum::new();
+        let amplitudes: [f32; FREQUENCIES_HZ.len()] = std::array::from_fn(|index| {
+            let level = if index < 4 { 0.01 } else { 0.005 };
+            (level / spectrum.bins[index].inverse_power.sqrt()) as f32
+        });
+        for frame in 0..25 * BLOCK {
+            if frame == 10 * BLOCK {
+                assert_eq!(spectrum.classify(), None);
+            }
+            let phase = std::f32::consts::TAU * frame as f32 / RATE_HZ;
+            let sample = FREQUENCIES_HZ
+                .iter()
+                .zip(amplitudes)
+                .map(|(hz, level)| level * (phase * hz).sin())
+                .sum();
+            spectrum.observe(sample);
+        }
+        assert_eq!(spectrum.classify(), None);
+
+        spectrum.observe(f32::NAN);
+        assert_eq!(spectrum.classify(), None);
+        spectrum.clear();
+        for _ in 0..25 * BLOCK {
+            spectrum.observe(0.0);
+        }
+        assert_eq!(spectrum.classify(), Some(ReceiverNoise::Silence));
+    }
 }

@@ -84,6 +84,19 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         );
         assert_eq!(inventory.body["interfaces"][0]["available"], true);
         let selector = inventory.body["interfaces"][0]["id"].as_str().unwrap();
+        let unknown = "f49c24c3-6c52-4a6b-942f-a8bd4eb56c50";
+        for (selection, status) in [
+            (json!({"interface_id":""}), 422),
+            (json!({"interface_id":"unknown-radio"}), 404),
+            (json!({"existing_port":unknown}), 404),
+            (
+                json!({"interface_id":selector,"ignored":"x".repeat(8192)}),
+                413,
+            ),
+        ] {
+            let rejected = send("POST", COLLECTION, None, Some(selection));
+            assert_eq!(rejected.code, status, "{}", rejected.body);
+        }
         let opened = send(
             "POST",
             COLLECTION,
@@ -105,6 +118,35 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(
             send("GET", session, None, None).headers["etag"],
             *first_etag
+        );
+        let in_use = json!({"interface_id":selector});
+        assert_eq!(
+            send("POST", COLLECTION, None, Some(in_use.clone())).code,
+            409
+        );
+        assert_eq!(
+            scenario
+                .client
+                .send_as_account(
+                    "POST",
+                    COLLECTION,
+                    None,
+                    Some(&in_use),
+                    Some("different-console-session"),
+                    Some(&browser),
+                )
+                .code,
+            409
+        );
+        assert_eq!(
+            send(
+                "POST",
+                session,
+                Some(first_etag),
+                Some(json!({"action":"save"}))
+            )
+            .code,
+            422
         );
         assert_eq!(
             scenario
@@ -142,6 +184,14 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(staged.code, 200, "{}", staged.body);
         assert_ne!(staged.headers["etag"], *first_etag);
         assert_eq!(staged.body["settings"]["name"], "Fixture Commissioned");
+        staged = send(
+            "POST",
+            session,
+            Some(&staged.headers["etag"]),
+            Some(json!({"action":"measure","kind":"voice"})),
+        );
+        assert_eq!(staged.code, 200, "{}", staged.body);
+        assert_eq!(staged.body["result"]["kind"], "voice");
         for (edit, expected) in [
             (json!({"tone_family":"ctcss"}), -24.5),
             (json!({"tone_family":"dcs"}), -24.0),
@@ -219,7 +269,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(used.code, 200, "{}", used.body);
         assert_eq!(used.body["sa818_channel"], verified.body["sa818_readback"]);
         let staged_etag = &used.headers["etag"];
-        let programmed = send("POST", session, Some(staged_etag), Some(program.clone()));
+        let mut programmed = send("POST", session, Some(staged_etag), Some(program.clone()));
         assert_eq!(programmed.code, 200, "{}", programmed.body);
         assert_eq!(programmed.body["sa818_channel"], program["channel"]);
         assert_eq!(programmed.body["sa818_program_uncertain"], false);
@@ -227,6 +277,26 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(programmed.body["settings"]["deemphasis"], true);
         assert_eq!(programmed.body["settings"]["tx_preemphasis"], true);
         assert_ne!(programmed.headers["etag"], *staged_etag);
+        for kind in ["noise", "squelch", "cos"] {
+            programmed = send(
+                "POST",
+                session,
+                Some(&programmed.headers["etag"]),
+                Some(json!({"action":"measure", "kind":kind})),
+            );
+            assert_eq!(programmed.code, 200, "{}", programmed.body);
+            assert_eq!(programmed.body["result"]["kind"], kind);
+        }
+        use commissioning_fixture::Measurement;
+        assert_eq!(
+            *runtime.commissioning_measurements.lock().unwrap(),
+            [
+                (Measurement::Voice, false),
+                (Measurement::Noise, true),
+                (Measurement::Squelch, true),
+                (Measurement::Cos, false),
+            ]
+        );
         let keyed = send(
             "POST",
             session,
@@ -235,6 +305,18 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         );
         assert_eq!(keyed.code, 200, "{}", keyed.body);
         assert_eq!(keyed.body["observations"]["ptt_requested"], true);
+        assert_eq!(
+            send(
+                "POST",
+                session,
+                Some(&keyed.headers["etag"]),
+                Some(json!({
+                    "action":"read_sa818","device":FIXTURE_SA818_DEVICE,
+                }))
+            )
+            .code,
+            409
+        );
         let while_keyed = send(
             "POST",
             session,
@@ -398,6 +480,10 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             send("GET", PORTS, None, None).body["configuration"]["members"],
             json!([id])
         );
+        assert_eq!(
+            send("DELETE", session, Some(&readback.headers["etag"]), None).code,
+            204
+        );
         let saved = send("GET", &port, None, None);
         assert_eq!(
             saved.body["_links"]["rpt:commissioning"]["href"],
@@ -421,6 +507,18 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let reopen = send("POST", COLLECTION, None, Some(start));
         assert_eq!(reopen.code, 201, "{}", reopen.body);
         let path = &reopen.headers["location"];
+        assert_eq!(
+            send(
+                "POST",
+                path,
+                Some(&reopen.headers["etag"]),
+                Some(json!({
+                    "action":"settings", "settings":{"multiport":false},
+                }))
+            )
+            .code,
+            403
+        );
         let draft = send(
             "POST",
             path,
@@ -457,5 +555,56 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let tx = send("GET", &format!("{port}tx/signaling/"), None, None);
         assert_eq!(rx.body["configuration"]["dcs"]["enabled"], true);
         assert_eq!(tx.body["configuration"]["ctcss"]["enabled"], true);
+
+        let retry = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+        assert_eq!(retry.code, 201, "{}", retry.body);
+        let retry_path = &retry.headers["location"];
+        let staged = send(
+            "POST",
+            retry_path,
+            Some(&retry.headers["etag"]),
+            Some(json!({
+                "action":"settings", "settings":{"name":"Unconfirmed commissioning save"},
+            })),
+        );
+        assert_eq!(staged.code, 200, "{}", staged.body);
+        let revision_before_save = runtime.observed().active_revision;
+        let working = scenario.fixture.0.join("working/site/command/macros");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&working)
+            .unwrap();
+        let late = working.join("commissioning-late-edit.json");
+        *runtime.late_working_edit.lock().unwrap() =
+            Some((WorkingEditPoint::BeforeFinalInspection, late.clone()));
+        let uncertain = send(
+            "POST",
+            retry_path,
+            Some(&staged.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
+        assert_eq!(
+            uncertain.body["error"], "durability_unknown",
+            "{}",
+            uncertain.body
+        );
+        let status = send("GET", retry_path, None, None);
+        assert_eq!(status.body["save_state"], "saved", "{}", status.body);
+        assert_eq!(status.body["saved"]["created"], id);
+        assert_eq!(status.body["saved"]["location"], port);
+        assert_eq!(runtime.observed().active_revision, revision_before_save);
+        assert!(late.exists());
+        assert!(runtime.commissioning.lock().unwrap().is_none());
+        assert_eq!(
+            send(
+                "POST",
+                retry_path,
+                Some(&status.headers["etag"]),
+                Some(json!({"action":"save"}))
+            )
+            .code,
+            409
+        );
     });
 }

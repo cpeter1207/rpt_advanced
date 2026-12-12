@@ -47,6 +47,7 @@ pub(crate) struct RuntimeFixture {
     commissioning_enabled: AtomicBool,
     commissioning_sa818_unavailable: AtomicBool,
     commissioning_sa818_offset_hz: AtomicI32,
+    commissioning_measurements: Mutex<Vec<(commissioning_fixture::Measurement, bool)>>,
     commissioning: Mutex<
         Option<(
             ResourceId,
@@ -353,7 +354,11 @@ impl Runtime for RuntimeFixture {
             }
             Input::Test(_) => reading.observations.ptt_requested = Some(true),
             Input::Stop => reading.observations.ptt_requested = Some(false),
-            Input::Measure(kind) | Input::Sa818Measure(kind, _) => {
+            ref measurement @ (Input::Measure(kind) | Input::Sa818Measure(kind, _)) => {
+                self.commissioning_measurements
+                    .lock()
+                    .unwrap()
+                    .push((kind, matches!(measurement, Input::Sa818Measure(_, _))));
                 reading.result = Some(ResultStatus {
                     prompt: None,
                     kind,

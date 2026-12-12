@@ -404,27 +404,59 @@ mod tests {
         assert!((ctcss_gain_delta(1_200.0).unwrap() - 6.0206).abs() < 0.0001);
         assert_eq!(ctcss_gain_delta(100.0), Some(12.0));
         assert_eq!(ctcss_gain_delta(0.0), None);
+        assert_eq!(ctcss_gain_delta(f64::INFINITY), None);
     }
 
     #[test]
     fn replay_refuses_to_fit_missing_clipped_or_nonfinite_samples() {
+        assert_eq!(fit_dtmf(&[], &[], &['1'], 0.0), None);
         assert_eq!(fit_dtmf(&[0.0; 960], &[], &['1'], 0.0), None);
         assert_eq!(fit_dtmf(&[1.0; 960], &[], &['1'], 0.0), None);
         assert_eq!(fit_dtmf(&[f32::NAN; 960], &[], &['1'], 0.0), None);
         assert_eq!(fit_dtmf(&[0.5; 960], &[], &[], 0.0), None);
+        assert_eq!(
+            fit_dtmf(&vec![0.2; 48_000 * 12 + 1], &[], &['1'], 0.0),
+            None
+        );
+        assert_eq!(fit_dtmf(&[0.5; 960], &[], &['1'; 17], 0.0), None);
     }
 
     #[test]
     fn dtmf_replay_completes_each_digit_on_its_captured_carrier_drop() {
-        let tone: Vec<_> = (0..4_800)
-            .map(|index| {
-                let phase = std::f32::consts::TAU * index as f32 / 48_000.0;
-                0.031 * ((phase * 697.0).sin() + (phase * 1209.0).sin())
-            })
-            .collect();
+        let tone = single_dtmf_tone(0.031);
         let samples = [tone.as_slice(), tone.as_slice()].concat();
         assert_eq!(fit_dtmf(&samples, &[], &['1', '1'], 0.0), None);
         assert!(fit_dtmf(&samples, &[tone.len()], &['1', '1'], 0.0).is_some());
+        assert_eq!(fit_dtmf(&tone, &[], &['2'], 0.0), None);
+    }
+
+    fn single_dtmf_tone(level: f32) -> Vec<f32> {
+        (0..4_800)
+            .map(|index| {
+                let phase = std::f32::consts::TAU * index as f32 / 48_000.0;
+                level * ((phase * 697.0).sin() + (phase * 1209.0).sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dtmf_fit_obeys_headroom_and_retains_a_valid_gain_without_nearby_margin() {
+        let strong = single_dtmf_tone(0.47);
+        let peak = f64::from(
+            strong
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs())),
+        );
+        let gain = fit_dtmf(&strong, &[], &['1'], 0.0).unwrap();
+        assert!(peak * 10.0_f64.powf((gain + 1.5) / 20.0) <= 0.9);
+        assert_eq!(fit_dtmf(&strong, &[], &['1'], -30.0), Some(-27.0));
+
+        // A loud onset transient constrains headroom, but the following tone
+        // is weak enough that a lower candidate would lose the observed key.
+        let mut quiet = vec![0.0; 960];
+        quiet[0] = 0.89;
+        quiet.extend(single_dtmf_tone(0.006));
+        assert_eq!(fit_dtmf(&quiet, &[], &['1'], 0.0), Some(0.0));
     }
 
     const PROBE: [char; 4] = ['1', 'A', 'D', '*'];
@@ -494,6 +526,7 @@ mod tests {
             Some(false)
         );
         assert!(fit_dtmf(&samples, &[], &PROBE, 0.0).is_none());
+        assert!(calibrate_dtmf(&samples, &[], &PROBE, 0.0, false, CORNER_HZ).is_none());
         let result = calibrate_dtmf(&samples, &[], &PROBE, 0.0, true, CORNER_HZ).unwrap();
         assert_eq!(result.deemphasis, None);
     }
@@ -512,8 +545,37 @@ mod tests {
         let mut samples = calibration_sequence(1.0, 0.08, 0.0);
         let wrong_order = ['A', '1', 'D', '*'];
         assert!(calibrate_dtmf(&samples, &[], &wrong_order, 0.0, false, CORNER_HZ).is_none());
+        assert!(calibrate_dtmf(&samples, &[], &PROBE[1..], 0.0, false, CORNER_HZ).is_none());
         samples[0] = 1.0;
         assert!(calibrate_dtmf(&samples, &[], &PROBE, 0.0, false, CORNER_HZ).is_none());
+    }
+
+    #[test]
+    fn dtmf_uses_replay_without_changing_filter_for_insufficient_or_inconclusive_tilt() {
+        let samples = calibration_sequence(0.0, 0.08, 3.0);
+        let short =
+            calibrate_dtmf(&samples[..21_600], &[], &PROBE[..2], 0.0, false, CORNER_HZ).unwrap();
+        assert_eq!(short.deemphasis, None);
+
+        let wide_corner = calibrate_dtmf(&samples, &[], &PROBE, 0.0, false, 5_000.0).unwrap();
+        assert_eq!(wide_corner.deemphasis, None);
+
+        let weak_high_group = calibration_sequence(1.0, 0.08, -6.0);
+        let filtered = deemphasized_pcm(&weak_high_group, &[], CORNER_HZ).unwrap();
+        assert_eq!(
+            prefer_deemphasis(&weak_high_group, &filtered, &[], &PROBE),
+            None
+        );
+    }
+
+    #[test]
+    fn dtmf_refuses_invalid_filter_corners_without_discarding_valid_raw_replay() {
+        let samples = calibration_sequence(0.0, 0.08, 0.0);
+        for corner in [0.0, DTMF_RATE / 2.0, f64::NAN] {
+            let raw = calibrate_dtmf(&samples, &[], &PROBE, 0.0, false, corner).unwrap();
+            assert_eq!(raw.deemphasis, None);
+            assert!(calibrate_dtmf(&samples, &[], &PROBE, 0.0, true, corner).is_none());
+        }
     }
 
     #[test]
