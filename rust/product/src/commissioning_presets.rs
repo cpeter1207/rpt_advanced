@@ -11,9 +11,12 @@ use serde::{Deserialize, Serialize};
 pub enum PresetId {
     /// Standard CM1xx radio interface wiring with DSP discovery.
     StandardUsb,
-    /// Shared SHARI, HotSpotRadio, and ClearNode USB wiring.
-    #[serde(alias = "hot_spot_radio", alias = "clear_node")]
+    /// Shared SHARI, HotSpotRadio Pi HAT, and ClearNode audio wiring.
+    #[serde(alias = "clear_node")]
     Shari,
+    /// HotSpotRadio USB with a separate programming mode.
+    #[serde(alias = "hot_spot_radio")]
+    HotSpotRadioUsb,
     /// TORUN DigiGate SA818 with operator-verified USB wiring.
     DigiGate,
     /// DMK USB Radio Interface family.
@@ -47,6 +50,8 @@ pub struct InterfacePreset {
     pub prefer_hardware_cos: bool,
     /// Setup may offer serial channel programming to this radio family.
     pub sa818: bool,
+    /// The radio must be programmed separately before opening the audio device.
+    pub external_channel_programming: bool,
     /// The input and output serve a local microphone and speaker.
     pub radioless: bool,
     /// The operator must verify undocumented wiring or polarity.
@@ -54,8 +59,9 @@ pub struct InterfacePreset {
 }
 
 impl PresetId {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Shari,
+        Self::HotSpotRadioUsb,
         Self::DigiGate,
         Self::DmkUri,
         Self::RepeaterBuilderRim,
@@ -77,9 +83,14 @@ impl PresetId {
                 "Default GPIO 3 PTT, dedicated USB COS and CTCSS inputs, voice on output A.",
             ),
             Shari => (
-                "SHARI / HotSpotRadio / ClearNode (SA818)",
+                "SHARI / HotSpotRadio Pi HAT / ClearNode (SA818)",
                 true,
-                "Ground-key PTT, active-low dedicated USB COS and voice on output A. Verify ClearNode wiring with the live checks. Confirm the radio model before serial programming.",
+                "Ground-key PTT, active-low dedicated USB COS and voice on output A. Verify ClearNode wiring with the live checks. Pi HAT programming requires the GPIO UART to be enabled.",
+            ),
+            HotSpotRadioUsb => (
+                "HotSpotRadio USB",
+                true,
+                "Ground-key PTT, active-low USB COS and voice on output A. Program the radio separately, then reconnect in audio mode. Program both channel groups on a Duplex unit.",
             ),
             DigiGate => (
                 "TORUN DigiGate v2 (SA818)",
@@ -109,7 +120,7 @@ impl PresetId {
             ClearRls => (
                 "ClearRLS (radio-less)",
                 true,
-                "The built-in microphone uses push-to-talk. Check input polarity on your unit.",
+                "Use the built-in USB microphone and speaker on the local controller host. Check talk-button polarity on your unit.",
             ),
             DingotelSph => (
                 "Dingotel / SphUSB",
@@ -133,6 +144,7 @@ impl PresetId {
             description,
             prefer_hardware_cos: hardware,
             sa818: self.sa818(),
+            external_channel_programming: self == HotSpotRadioUsb,
             radioless: self.radioless(),
             provisional: matches!(self, ClearRls | DigiGate),
         }
@@ -155,7 +167,7 @@ impl PresetId {
     }
 
     pub(crate) fn dedicated_ctcss(self) -> bool {
-        !self.sa818() && !self.radioless() && self != Self::Aioc
+        !self.sa818() && !self.radioless() && !matches!(self, Self::Aioc | Self::HotSpotRadioUsb)
     }
 
     pub(crate) fn seed(self, settings: &mut Settings) {
@@ -167,7 +179,10 @@ impl PresetId {
         settings.tone_output = ToneOutput::Shared;
         if self.describe().prefer_hardware_cos {
             settings.cos_source = CosSource::Hardware;
-            settings.cos_inverted = matches!(self, Self::Shari | Self::AllScanRadioless);
+            settings.cos_inverted = matches!(
+                self,
+                Self::Shari | Self::HotSpotRadioUsb | Self::AllScanRadioless
+            );
             if self.dedicated_ctcss() {
                 // The choice is available; the operator must still enable CTCSS
                 // and verify its independent input before relying on it.
@@ -203,11 +218,18 @@ pub(crate) fn recommend(identity: &UsbIdentity) -> Option<PresetId> {
                 "SHARI",
                 "SHARI PiHat",
                 "SHARI PiXX",
-                "HotSpotRadio",
-                "HotSpotRadio USB",
-                "HotSpotRadio-USB",
+                "HotSpotRadio PiHat",
+                "HotSpotRadio Pi HAT",
                 "ClearNode",
             ][..],
+        ),
+        (
+            HotSpotRadioUsb,
+            &[
+                "HotSpotRadio USB",
+                "HotSpotRadio-USB",
+                "HotSpotRadio USB Duplex",
+            ],
         ),
         (DigiGate, &["DigiGate v2", "TORUN DigiGate v2"]),
         (ClearRls, &["ClearRLS"]),
@@ -314,9 +336,8 @@ mod tests {
 
     #[test]
     fn assisted_presets_distinguish_local_microphones_from_sa818_radios() {
-        let shared: PresetId = serde_json::from_str(r#""hot_spot_radio""#).unwrap();
-        assert_eq!(shared, PresetId::Shari);
-        assert_eq!(recommend(&cm119("HotSpotRadio USB")), Some(shared));
+        let shared = PresetId::Shari;
+        assert_eq!(recommend(&cm119("HotSpotRadio PiHat")), Some(shared));
         assert!(shared.describe().sa818);
         assert!(!shared.describe().radioless);
 
@@ -353,5 +374,23 @@ mod tests {
         let clear_rls = PresetId::ClearRls.describe();
         assert!(clear_rls.radioless && clear_rls.provisional && !clear_rls.sa818);
         assert_eq!(choices(None).last().unwrap().id, PresetId::StandardUsb);
+    }
+
+    #[test]
+    fn hotspotradio_usb_uses_shared_wiring_after_separate_programming() {
+        let usb: PresetId = serde_json::from_str(r#""hot_spot_radio""#).unwrap();
+        assert_eq!(usb, PresetId::HotSpotRadioUsb);
+        assert_eq!(recommend(&cm119("HotSpotRadio USB Duplex")), Some(usb));
+        assert_eq!(recommend(&cm119("HotSpotRadio")), None);
+        assert_eq!(usb.wiring(), PresetId::Shari.wiring());
+        assert!(usb.describe().external_channel_programming);
+        assert!(!usb.describe().sa818);
+        assert!(!usb.dedicated_ctcss());
+        let mut settings = Settings::default();
+        usb.seed(&mut settings);
+        assert_eq!(settings.cos_source, CosSource::Hardware);
+        assert!(settings.cos_inverted);
+        assert!(!settings.ptt_inverted);
+        assert_eq!(settings.tone_output, ToneOutput::Shared);
     }
 }

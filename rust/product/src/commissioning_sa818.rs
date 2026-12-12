@@ -125,12 +125,23 @@ fn entries(path: &str) -> Vec<PathBuf> {
     candidates
 }
 
+fn onboard_uart(model: &[u8]) -> &'static str {
+    // Pi 5 uses serial0 for its separate debug connector. A GPIO HAT uses
+    // UART0 on the 40-pin header when that UART is enabled by the OS.
+    if model.starts_with(b"Raspberry Pi 5 Model ") {
+        "/dev/ttyAMA0"
+    } else {
+        "/dev/serial0"
+    }
+}
+
 fn candidates() -> Vec<(String, PathBuf)> {
     let mut used = BTreeSet::new();
+    let model = fs::read("/proc/device-tree/model").unwrap_or_default();
     entries("/dev/serial/by-id")
         .into_iter()
         .chain(entries("/dev/serial/by-path"))
-        .chain([PathBuf::from("/dev/serial0")])
+        .chain([PathBuf::from(onboard_uart(&model))])
         .chain(entries("/dev").into_iter().filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
@@ -460,6 +471,19 @@ mod tests {
             "AT+DMOSETGROUP=0,441.1250,446.1250,0000,0,023N\r\n"
         );
         assert_eq!(saved.squelch, 4);
+    }
+
+    #[test]
+    fn commissioning_sa818_uses_the_pi5_gpio_header_uart() {
+        assert_eq!(
+            onboard_uart(b"Raspberry Pi 5 Model B Rev 1.0\0"),
+            "/dev/ttyAMA0"
+        );
+        assert_eq!(
+            onboard_uart(b"Raspberry Pi 4 Model B Rev 1.5\0"),
+            "/dev/serial0"
+        );
+        assert_eq!(onboard_uart(b""), "/dev/serial0");
     }
 
     #[test]
