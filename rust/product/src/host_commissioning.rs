@@ -1724,7 +1724,7 @@ fn hardware(
 }
 
 impl Host {
-    fn suspend_setup_port(
+    pub(super) fn suspend_setup_port(
         &mut self,
         session: ResourceId,
         profile: &RadioPortProfile,
@@ -1778,7 +1778,7 @@ impl Host {
         Ok(())
     }
 
-    fn resume_setup_port(&mut self) -> Result<(), RuntimeError> {
+    pub(super) fn resume_setup_port(&mut self) -> Result<(), RuntimeError> {
         let Some(prior) = self.suspended_setup_port.as_mut() else {
             return Ok(());
         };

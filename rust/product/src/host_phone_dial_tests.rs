@@ -242,6 +242,9 @@ impl Host {
     pub(crate) fn fixture_check_unanswered_phone_dial(&mut self, clock: RuntimeClock) {
         let mut pending = self.phone_dials.pop_back().unwrap();
         assert!(matches!(pending.phase, Phase::Dialing(_)));
+        assert!(pending.activity.is_some());
+        let station = self.radio_preparation.active_plan(&pending.local).unwrap();
+        assert_eq!(station.phone_activity.epoch() & 1, 1);
         assert_eq!(
             self.publish_phone_dial(&mut pending, clock),
             Err(RuntimeError::Rejected)
@@ -413,6 +416,7 @@ fn check_dial_endings<const N: usize>(endings: [DialEnding; N], report: bool) {
                     revision: 1,
                     deadline: None,
                     isolation: None,
+                    activity: None,
                     report,
                     phase: Phase::Dialing(services.begin_phone(&account, "01852").unwrap()),
                     presentation,
@@ -471,6 +475,7 @@ fn check_dial_endings<const N: usize>(endings: [DialEnding; N], report: bool) {
                                 revision: 1,
                                 deadline: Some(Instant::now() + Duration::from_secs(2)),
                                 isolation: None,
+                                activity: None,
                                 report,
                                 phase: Phase::Answered(Some(io)),
                                 presentation: answered,
@@ -1114,6 +1119,7 @@ fn answered_phone_waits_for_establishment_and_retires_if_the_peer_goes_away() {
                     revision: 1,
                     deadline: Some(deadline),
                     isolation: None,
+                    activity: None,
                     report: true,
                     phase: Phase::Answered(Some(io)),
                     presentation,

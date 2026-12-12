@@ -63,6 +63,26 @@ fn retire_before_next_publication(reply: &PeerReply) -> std::thread::JoinHandle<
 }
 
 #[test]
+fn detached_incoming_and_answered_outgoing_calls_hold_independent_activity_claims() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let gate = Arc::new(rpt_advanced_core::link::MediaIsolation::default());
+    let mut calls = PhoneCalls::new(2, 1).unwrap();
+    let incoming = calls.admit_incoming(peer(false), 0, gate.hold()).unwrap();
+    assert!(!calls.reply(&incoming).unwrap().phone_media_allowed());
+    assert_eq!(gate.epoch() & 1, 1);
+    let outgoing = calls
+        .admit_outgoing(peer(true), 0, None, gate.hold())
+        .unwrap();
+    assert!(calls.reply(&outgoing).unwrap().phone_media_allowed());
+    assert!(calls.retire(&incoming).is_some());
+    assert_eq!(gate.epoch() & 1, 1);
+    assert!(calls.retire(&outgoing).is_some());
+    assert_eq!(gate.epoch() & 1, 0);
+}
+
+#[test]
 fn concurrent_owner_retirement_wins_between_admission_and_authentication_publish() {
     let _serial = crate::fixture::LIFECYCLE
         .lock()
@@ -571,8 +591,8 @@ fn outgoing_phone_attachment_requires_the_exact_live_route_acknowledgement() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut calls = PhoneCalls::new(2, 1).unwrap();
-    let first = calls.admit_outgoing(peer(false), 0, None).unwrap();
-    let second = calls.admit_outgoing(peer(true), 0, None).unwrap();
+    let first = calls.admit_outgoing(peer(false), 0, None, None).unwrap();
+    let second = calls.admit_outgoing(peer(true), 0, None, None).unwrap();
     let first_reply = calls.reply(&first).unwrap();
     let second_reply = calls.reply(&second).unwrap();
     assert!(first_reply.phone_media_allowed());
@@ -621,7 +641,7 @@ fn outgoing_phone_attachment_requires_the_exact_live_route_acknowledgement() {
         [(second.clone(), second_reply.clone())]
     );
     assert!(first_reply.phone_media_allowed());
-    let replacement = calls.admit_outgoing(peer(true), 1, None).unwrap();
+    let replacement = calls.admit_outgoing(peer(true), 1, None, None).unwrap();
     assert_eq!(second.call_id(), replacement.call_id());
     assert_ne!(second, replacement);
     calls.confirm_radio_attachment(&second_reply);

@@ -430,6 +430,7 @@ impl<P: PeerInput> AudioPeer<P> {
 /// Fixed prepared peer set retained until its generation is detached and reclaimed.
 pub struct LinkAudio<P: PeerInput> {
     media_isolation: Option<Arc<super::MediaIsolation>>,
+    phone_activity: Option<Arc<super::MediaIsolation>>,
     peer_source_active: bool,
     text: Option<Box<dyn LocalTextInput>>,
     text_samples: Vec<f32>,
@@ -687,6 +688,7 @@ impl<P: PeerInput> LinkAudio<P> {
         Ok((
             Self {
                 media_isolation: None,
+                phone_activity: None,
                 peer_source_active: false,
                 text: None,
                 text_samples: vec![0.0; maximum],
@@ -726,6 +728,12 @@ impl<P: PeerInput> LinkAudio<P> {
     ) -> Self {
         dispatcher.media_isolation = Some(Arc::clone(&gate));
         self.media_isolation = Some(gate);
+        self
+    }
+
+    /// Suppress automatic local parrot playback during call setup and attached calls.
+    pub fn with_phone_activity(mut self, activity: Arc<super::MediaIsolation>) -> Self {
+        self.phone_activity = Some(activity);
         self
     }
     /// Clone the read-only status handle before audio ownership is published.
@@ -957,11 +965,15 @@ impl<P: PeerInput> LinkAudio<P> {
         let any_peer_active = self.peers.iter().any(|peer| peer.active);
         let local_parrot = controller.local_parrot_only();
         if local_parrot {
-            let external_connection = self.peers.iter().any(|peer| {
-                !matches!(peer.origin, AudioOrigin::Application { .. })
-                    && peer.origin.current()
-                    && !peer.input.signals().ended()
-            });
+            let external_connection = self
+                .phone_activity
+                .as_ref()
+                .is_some_and(|activity| activity.epoch() & 1 != 0)
+                || self.peers.iter().any(|peer| {
+                    !matches!(peer.origin, AudioOrigin::Application { .. })
+                        && peer.origin.current()
+                        && !peer.input.signals().ended()
+                });
             controller.observe_parrot_at_epoch(
                 receiving,
                 &self.local[..count],

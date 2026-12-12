@@ -29,6 +29,7 @@ pub(super) struct Pending {
     revision: u64,
     deadline: Option<Instant>,
     isolation: Option<MediaIsolationClaim>,
+    activity: Option<MediaIsolationClaim>,
     report: bool,
     phase: Phase,
     presentation: Arc<super::phone_progress::State>,
@@ -394,6 +395,7 @@ impl Host {
                 policy.account == account.binding && policy.confirmed.load(Ordering::Acquire)
             })
             .ok_or(RuntimeError::Rejected)?;
+        let activity = plan.phone_activity.hold().ok_or(RuntimeError::Busy)?;
         let isolation = if policy.settings.isolate_peers {
             Some(plan.media_isolation.hold().ok_or(RuntimeError::Busy)?)
         } else {
@@ -421,6 +423,7 @@ impl Host {
             revision,
             report,
             isolation,
+            activity: Some(activity),
             presentation,
             failure_status: 0,
             observed_generation,
@@ -522,7 +525,12 @@ impl Host {
         if let Some(io) = attempt.take_answer()? {
             let source = self
                 .phone_calls
-                .admit_outgoing(io, clock.now_ms, attempt.isolation.take())
+                .admit_outgoing(
+                    io,
+                    clock.now_ms,
+                    attempt.isolation.take(),
+                    attempt.activity.take(),
+                )
                 .map_err(|_| RuntimeError::Rejected)?;
             attempt.phase = Phase::Publishing {
                 source: source.clone(),

@@ -301,6 +301,58 @@ fn unsupported_physical_update_uses_handoff_and_later_failure_aborts_the_retaine
 }
 
 #[test]
+fn commissioning_handoff_releases_and_restores_the_same_saved_station() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let calls = Box::new(Mutex::new(Calls::default()));
+    let mut host = Host::fixture_start(
+        configuration("usb", &[]),
+        media(),
+        tracked_services(&calls),
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    let id = LOCAL.parse().unwrap();
+    let session = "5c9bc062-0a2f-4aec-b769-669d05dacc84".parse().unwrap();
+    let saved = host
+        .runtime
+        .modular_configuration()
+        .unwrap()
+        .radio
+        .port(id)
+        .unwrap()
+        .clone();
+    let device = host
+        .leases
+        .iter()
+        .find(|(name, _)| name == LOCAL)
+        .unwrap()
+        .1
+        .clone();
+    let before = device_counts();
+    calls.lock().unwrap().quiesce_pending = true;
+    assert_eq!(
+        host.suspend_setup_port(session, &saved),
+        Err(RuntimeError::Busy)
+    );
+    assert!(device.lock().unwrap().worker.is_some());
+    assert_eq!(host.suspend_setup_port(id, &saved), Err(RuntimeError::Busy));
+    host.suspend_setup_port(session, &saved).unwrap();
+    assert!(device.lock().unwrap().worker.is_none());
+    assert_eq!(device_counts(), (before.0, before.1 + 1));
+    host.resume_setup_port().unwrap();
+    host.resume_setup_port().unwrap();
+    assert!(device.lock().unwrap().worker.is_some());
+    assert_eq!(device_counts(), (before.0 + 1, before.1 + 1));
+    assert_eq!(
+        host.runtime.modular_configuration().unwrap().radio.port(id),
+        Some(&saved)
+    );
+}
+
+#[test]
 fn radio_preview_uses_only_the_retained_station_and_restores_the_saved_binding() {
     use crate::host::preview::Progress;
     let _serial = crate::fixture::LIFECYCLE

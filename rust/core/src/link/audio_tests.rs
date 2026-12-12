@@ -797,7 +797,9 @@ fn simplex_parrot_discards_local_capture_for_idle_links_and_calls() {
     .unwrap();
     let (mut direct, _) = LinkAudio::new(vec![direct], 4).unwrap();
     let (mut call, _) = LinkAudio::new(vec![caller], 4).unwrap();
-    let (mut disconnected, _) = LinkAudio::new(vec![], 4).unwrap();
+    let phone_activity = Arc::new(crate::link::MediaIsolation::default());
+    let (disconnected, _) = LinkAudio::new(vec![], 4).unwrap();
+    let mut disconnected = disconnected.with_phone_activity(Arc::clone(&phone_activity));
     let (mut node, mut control) = NodeController::new(
         ControllerSettings {
             parrot_enabled: true,
@@ -826,6 +828,17 @@ fn simplex_parrot_discards_local_capture_for_idle_links_and_calls() {
         assert!(control.take_parrot_capture().is_none());
         tick(&mut disconnected, false);
     }
+    let dialing = phone_activity.hold().unwrap();
+    let incoming = phone_activity.hold().unwrap();
+    tick(&mut disconnected, true);
+    tick(&mut disconnected, false);
+    assert!(control.take_parrot_capture().is_none());
+    drop(dialing);
+    tick(&mut disconnected, true);
+    tick(&mut disconnected, false);
+    assert!(control.take_parrot_capture().is_none());
+    drop(incoming);
+    tick(&mut disconnected, false);
     tick(&mut disconnected, true);
     tick(&mut disconnected, false);
     assert_eq!(control.take_parrot_capture().unwrap().samples(), &[0.25; 4]);

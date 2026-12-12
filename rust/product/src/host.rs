@@ -640,7 +640,9 @@ fn prepared(
     #[cfg(target_os = "linux")]
     {
         let StationAudio::Modular(plan) = source;
-        audio = audio.with_media_isolation(&mut dispatcher, Arc::clone(&plan.media_isolation));
+        audio = audio
+            .with_media_isolation(&mut dispatcher, Arc::clone(&plan.media_isolation))
+            .with_phone_activity(Arc::clone(&plan.phone_activity));
     }
     #[cfg(target_os = "linux")]
     let (progress_readers, progress) = match source {
@@ -1088,9 +1090,18 @@ impl Host {
                 io.phone_account().ok_or(RuntimeError::Rejected)?,
                 io.generations().0,
             )?;
+            #[cfg(target_os = "linux")]
+            let activity = self
+                .radio_preparation
+                .active_plan(&local)
+                .ok()
+                .map(|plan| plan.phone_activity.hold().ok_or(RuntimeError::Busy))
+                .transpose()?;
+            #[cfg(not(target_os = "linux"))]
+            let activity = None;
             let source = self
                 .phone_calls
-                .admit(io, clock.now_ms)
+                .admit_incoming(io, clock.now_ms, activity)
                 .map_err(|_| RuntimeError::Rejected)?;
             let reply = self
                 .phone_calls
