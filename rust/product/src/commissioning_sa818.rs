@@ -544,6 +544,54 @@ mod tests {
     }
 
     #[test]
+    fn discovery_excludes_nonserial_paths_and_unlisted_terminal_aliases() {
+        let (_module, uart) = pseudo_terminal();
+        let alias = format!("/proc/self/fd/{}", uart.as_raw_fd());
+        assert_eq!(
+            serial_identity(&alias),
+            Some(uart.metadata().unwrap().rdev())
+        );
+        assert_eq!(serial_identity("."), None);
+        assert!(serial_endpoint(Path::new(&alias)).is_none());
+        assert_eq!(read(&alias), Err(RuntimeError::Rejected));
+        let settings = Channel {
+            device: alias,
+            ..channel()
+        };
+        assert_eq!(program(&settings), Err(RuntimeError::Rejected));
+        assert_eq!(retune(&settings), Err(RuntimeError::Rejected));
+
+        for name in ["ttyUSB", "ttyUSBfallback", "ttyACM0", "ttyUSB0.old"] {
+            assert!(!numbered_tty(name, "ttyUSB"), "accepted {name}");
+        }
+        for name in ["ttyUSB0", "ttyUSB45"] {
+            assert!(numbered_tty(name, "ttyUSB"), "rejected {name}");
+        }
+    }
+
+    #[test]
+    fn tty_claim_is_exclusive_until_the_owner_releases_it() {
+        let (_module, uart) = pseudo_terminal();
+        let alias = format!("/proc/self/fd/{}", uart.as_raw_fd());
+        let second_open = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&alias)
+            .unwrap();
+        let owner = Serial::claim(uart).unwrap();
+        assert!(matches!(
+            Serial::claim(second_open.try_clone().unwrap()),
+            Err(RuntimeError::Busy)
+        ));
+        drop(owner);
+        assert!(Serial::claim(second_open).is_ok());
+        assert!(matches!(
+            Serial::claim(File::open(".").unwrap()),
+            Err(RuntimeError::Unavailable)
+        ));
+    }
+
+    #[test]
     fn tty_programming_requires_handshake_and_sends_one_confirmed_group() {
         let (mut module, uart) = pseudo_terminal();
         let command = channel().command().unwrap();
@@ -594,6 +642,22 @@ mod tests {
     }
 
     #[test]
+    fn tty_read_group_rejects_an_overlong_unterminated_reply() {
+        let (mut module, uart) = pseudo_terminal();
+        std::thread::scope(|scope| {
+            let emulator = scope.spawn(|| {
+                expect_serial(&mut module, b"AT+DMOCONNECT\r\n", b"+DMOCONNECT:0\r\n");
+                expect_serial(&mut module, b"AT+DMOREADGROUP\r\n", &[b'x'; 256]);
+            });
+            assert_eq!(
+                read_group(uart, &channel().device),
+                Err(RuntimeError::Preparation)
+            );
+            emulator.join().unwrap();
+        });
+    }
+
+    #[test]
     fn read_group_requires_a_complete_valid_radio_reply() {
         let device = &channel().device;
         let expected = channel();
@@ -613,10 +677,13 @@ mod tests {
             "+DMOREADGROUP:0,145.1250,446.1250,0000,4,023N",
             "+DMOREADGROUP=0,441.125,446.1250,0000,4,023N",
             "+DMOREADGROUP=0,441.1250,446.1250,0000,4,023N,extra",
+            "+DMOREADGROUP=2,441.1250,446.1250,0000,4,023N",
+            "+DMOREADGROUP=0,441.1250,446.1250,0000,unknown,023N",
             "+DMOSETGROUP=0,441.1250,446.1250,0000,4,023N",
         ] {
             assert!(parse_read_group(device, reply.as_bytes()).is_none());
         }
+        assert!(parse_read_group(device, b"+DMOREADGROUP=0,\xff").is_none());
     }
 
     #[test]

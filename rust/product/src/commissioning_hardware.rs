@@ -425,6 +425,22 @@ mod tests {
     }
 
     #[test]
+    fn usb_identity_requires_regular_attributes_without_following_symlinks() {
+        let sysfs = Sysfs::fixture();
+        let device = sysfs.0.join("devices/usb1/1-2");
+        fs::create_dir(device.join("product")).unwrap();
+        symlink(device.join("idVendor"), device.join("manufacturer")).unwrap();
+
+        let identity = usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2).unwrap();
+        assert_eq!((identity.vendor_id, identity.product_id), (0x0d8c, 0x0013));
+        assert_eq!((identity.manufacturer, identity.product), (None, None));
+
+        fs::remove_file(device.join("idProduct")).unwrap();
+        symlink(device.join("idVendor"), device.join("idProduct")).unwrap();
+        assert!(usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2).is_none());
+    }
+
+    #[test]
     fn usb_pair_requires_both_native_directions_and_the_selected_hid_topology() {
         let mut matched: abi::rptadv_audio_usb_device_match = unsafe { std::mem::zeroed() };
         matched.struct_size = size_of_val(&matched) as u32;
@@ -459,6 +475,20 @@ mod tests {
         assert!(usb_match("1-3", &matched, 2).is_none());
         matched.selection.output_device_index = -1;
         assert!(usb_match("1-2", &matched, 2).is_none());
+        matched.selection.output_device_index = 7;
+        matched.selection.input_device_index = -1;
+        assert!(usb_match("1-2", &matched, 2).is_none());
+        matched.selection.input_device_index = 6;
+        matched.usb_serial.fill(0);
+        let mono = usb_match("1-2", &matched, 1).unwrap();
+        assert_eq!(mono.audio.output_channels, 1);
+        assert_eq!(mono.serial, None);
+
+        matched.selection.struct_size -= 1;
+        assert!(usb_match("1-2", &matched, 1).is_none());
+        matched.selection.struct_size += 1;
+        matched.abi_version -= 1;
+        assert!(usb_match("1-2", &matched, 1).is_none());
     }
 
     #[test]
@@ -481,11 +511,21 @@ mod tests {
                 dac_b_gain: true
             }
         );
-        paths.tx_playback_path_count = 2;
-        assert!(mixer_paths(&paths).dac_b_gain);
+        paths.rx_capture_path_count = 0;
+        assert_eq!(mixer_paths(&paths), MixerCapabilities::default());
+        paths.rx_capture_path_count = u32::MAX;
+        assert_eq!(mixer_paths(&paths), MixerCapabilities::default());
+        paths.rx_capture_path_count = 1;
+        paths.rx_capture_paths[0].capabilities = 0;
+        assert_eq!(mixer_paths(&paths), MixerCapabilities::default());
+        paths.rx_capture_paths[0].capabilities = VOLUME;
         paths.tx_playback_paths[0].capabilities = 0;
         assert!(!mixer_paths(&paths).dac_a_gain);
         paths.tx_playback_path_count = u32::MAX;
+        assert_eq!(mixer_paths(&paths), MixerCapabilities::default());
+        paths.tx_playback_path_count = 2;
+        paths.tx_playback_paths[0].capabilities = VOLUME;
+        paths.abi_version -= 1;
         assert_eq!(mixer_paths(&paths), MixerCapabilities::default());
     }
 }
