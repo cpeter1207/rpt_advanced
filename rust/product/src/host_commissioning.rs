@@ -43,10 +43,14 @@ use std::{
 const SITE_PERMIT_MS: u64 = 250;
 const LEASE_MS: u64 = setup::LEASE_SECONDS * 1_000;
 const TEST_MS: u64 = setup::TEST_SECONDS * 1_000;
-const REFERENCE_HEARTBEAT_MS: u64 = setup::REFERENCE_HEARTBEAT_SECONDS * 1_000;
+const TRANSMIT_HEARTBEAT_MS: u64 = setup::REFERENCE_HEARTBEAT_SECONDS * 1_000;
 const SQUELCH_SAMPLE_MS: u64 = 750;
 const SQUELCH_STABLE_MS: u64 = 180;
 const GUIDED_RECEIVE_MS: u64 = 24_000;
+const CTCSS_SETTLE_MS: u64 = 500;
+const CTCSS_LOCK_MS: u64 = 300;
+const CTCSS_MAX_GAIN_STEPS: u8 = 6;
+const CTCSS_TARGET_CODES: std::ops::RangeInclusive<f64> = 2_300.0..=2_500.0;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,6 +59,12 @@ enum TestDrive {
     Signaling,
     Reference,
     Verify,
+}
+
+impl TestDrive {
+    fn renewable(self) -> bool {
+        matches!(self, Self::Reference | Self::Signaling)
+    }
 }
 
 /// Native callback authority. A stale control loop can neither hold nor rekey PTT.
@@ -90,11 +100,8 @@ impl Drive {
 
     fn keepalive(&self, now: u64) {
         let test = self.test.load(Ordering::Acquire);
-        if self.active(now) == Some(TestDrive::Reference) {
-            let next = Self::test_until(
-                now.saturating_add(REFERENCE_HEARTBEAT_MS),
-                TestDrive::Reference,
-            );
+        if let Some(signal) = self.active(now).filter(|signal| signal.renewable()) {
+            let next = Self::test_until(now.saturating_add(TRANSMIT_HEARTBEAT_MS), signal);
             // The callback may clear the drive at any time. A renewal never restores it.
             let _ = self
                 .test
@@ -118,8 +125,8 @@ impl Drive {
         if !self.permitted(now) || self.active(now).is_some() {
             return Err(RuntimeError::Busy);
         }
-        let duration = if signal == TestDrive::Reference {
-            REFERENCE_HEARTBEAT_MS
+        let duration = if signal.renewable() {
+            TRANSMIT_HEARTBEAT_MS
         } else {
             timeout.min(TEST_MS)
         };
@@ -162,6 +169,7 @@ impl Drive {
 const VOICE_CAPTURE: u64 = 1;
 const DTMF_CAPTURE: u64 = 2;
 const DTMF_IDLE_SETTLE_MS: u64 = 750;
+const DTMF_KEYPAD_MS: u64 = 8_000;
 const NOISE_CAPTURE: u64 = 3;
 const CAPTURE_SAMPLES: usize = 12 * 48_000;
 const NOISE_SAMPLES: usize = 2 * 48_000;
@@ -552,9 +560,17 @@ struct Check {
     adjusted: bool,
     idle_cos: Option<bool>,
     fallback_cos: bool,
-    ctcss_lock_at: Option<u64>,
-    ctcss_peak: Option<f64>,
+    ctcss: CtcssProbe,
     passed: bool,
+}
+
+#[derive(Default)]
+struct CtcssProbe {
+    carrier_since: Option<u64>,
+    lock_since: Option<u64>,
+    peak: Option<f64>,
+    trial_gain_db: Option<f64>,
+    gain_steps: u8,
 }
 
 impl Check {
@@ -583,8 +599,7 @@ impl Check {
             adjusted: false,
             idle_cos: None,
             fallback_cos: false,
-            ctcss_lock_at: None,
-            ctcss_peak: None,
+            ctcss: CtcssProbe::default(),
             passed: false,
         }
     }
@@ -644,6 +659,83 @@ impl Check {
         self.transitions == 3
     }
 
+    fn observe_ctcss(
+        &mut self,
+        carrier: Option<bool>,
+        detected: Option<bool>,
+        peak_codes: Option<f64>,
+        external: bool,
+        at: u64,
+    ) -> bool {
+        if self.clipped || at >= self.expires {
+            return false;
+        }
+        match carrier {
+            Some(true) if self.transitions == 1 => {
+                let since = *self.ctcss.carrier_since.get_or_insert(at);
+                if !external {
+                    self.ctcss.peak = peak_codes.filter(|peak| {
+                        at.saturating_sub(since) >= CTCSS_SETTLE_MS
+                            && peak.is_finite()
+                            && *peak >= 0.0
+                    });
+                }
+                let in_range = self
+                    .ctcss
+                    .peak
+                    .is_some_and(|peak| CTCSS_TARGET_CODES.contains(&peak));
+                if detected == Some(true) && (external || in_range) {
+                    let lock_since = *self.ctcss.lock_since.get_or_insert(at);
+                    if at.saturating_sub(lock_since) >= CTCSS_LOCK_MS {
+                        self.transitions = 2;
+                    }
+                } else {
+                    self.ctcss.lock_since = None;
+                }
+            }
+            Some(false) | None => {
+                self.ctcss.carrier_since = None;
+                self.ctcss.lock_since = None;
+                if carrier == Some(false) && detected == Some(false) {
+                    match self.transitions {
+                        0 => self.transitions = 1,
+                        2 => self.transitions = 3,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.transitions == 3
+    }
+
+    fn next_ctcss_gain(&self, now: u64, draft_gain_db: f64) -> Option<f64> {
+        if self.transitions != 1
+            || self.ctcss.carrier_since.is_none()
+            || self.clipped
+            || self.ctcss.gain_steps >= CTCSS_MAX_GAIN_STEPS
+            || now.saturating_add(CTCSS_SETTLE_MS + CTCSS_LOCK_MS) >= self.expires
+        {
+            return None;
+        }
+        let peak = self
+            .ctcss
+            .peak
+            .filter(|peak| !CTCSS_TARGET_CODES.contains(peak))?;
+        let current = self.ctcss.trial_gain_db.unwrap_or(draft_gain_db);
+        // A sub-code signal can read zero until the decoder gain is raised.
+        let gain = (current + ctcss_gain_delta(peak.max(1.0))?).clamp(-30.0, 30.0);
+        (gain != current).then_some(gain)
+    }
+
+    fn apply_ctcss_gain(&mut self, gain_db: f64, now: u64) {
+        self.ctcss.trial_gain_db = Some(gain_db);
+        self.ctcss.gain_steps += 1;
+        self.ctcss.carrier_since = Some(now);
+        self.ctcss.lock_since = None;
+        self.ctcss.peak = None;
+    }
+
     fn prompt(&self, now: u64) -> MeasurementPrompt {
         use MeasurementPrompt::*;
 
@@ -661,7 +753,7 @@ impl Check {
             },
             Measurement::Ctcss => match self.transitions {
                 0 => WaitForIdle,
-                1 if self.carrier.is_some_and(|(keyed, _)| keyed) => HoldCarrier,
+                1 if self.ctcss.carrier_since.is_some() => HoldCarrier,
                 1 => KeyRadio,
                 _ => UnkeyRadio,
             },
@@ -679,7 +771,7 @@ impl Check {
                 None => WaitForIdle,
                 Some((false, _)) => KeyRadio,
                 Some((true, began))
-                    if now.saturating_sub(began) < 8_000
+                    if now.saturating_sub(began) < DTMF_KEYPAD_MS
                         && !(self.kind == Measurement::Dtmf
                             && self.digits == ['1', 'A', 'D', '*'])
                         && !(self.kind == Measurement::DtmfFull && self.digits.len() == 16) =>
@@ -689,6 +781,13 @@ impl Check {
                 Some((true, _)) => UnkeyRadio,
             },
         }
+    }
+}
+
+fn receive_check_window(kind: Measurement) -> u64 {
+    match kind {
+        Measurement::Noise | Measurement::Voice => 12_000,
+        _ => GUIDED_RECEIVE_MS,
     }
 }
 
@@ -763,9 +862,6 @@ fn tune_receive(profile: &mut RadioPortProfile, kind: Measurement, cos_inverted:
 fn tune_transmit(profile: &mut RadioPortProfile, signal: TestSignal) {
     let p = &mut profile.settings;
     let tx = &mut p.signals.tx;
-    tx.ctcss.turnoff = TurnoffMode::None;
-    tx.dcs.turnoff_enabled = false;
-    tx.off_delay_blocks = 0;
     if matches!(signal, TestSignal::Carrier | TestSignal::Reference) {
         tx.ctcss.enabled = false;
         tx.dcs.enabled = false;
@@ -787,13 +883,19 @@ fn tune_transmit(profile: &mut RadioPortProfile, signal: TestSignal) {
     }
 }
 
-fn without_startup_mixer_writes(profile: &RadioPortProfile) -> RadioPortProfile {
+fn provisional_native_profile(profile: &RadioPortProfile) -> RadioPortProfile {
     let mut profile = profile.clone();
     let audio = &mut profile.settings.interface.audio;
     audio.input_gain_db = None;
     audio.output_a_gain_db = None;
     audio.output_b_gain_db = None;
     audio.eeprom_enabled = false;
+    // Every staged profile must release promptly when the test authority is lost.
+    let tx = &mut profile.settings.signals.tx;
+    tx.ctcss.turnoff = TurnoffMode::None;
+    tx.dcs.turnoff_enabled = false;
+    tx.off_delay_ms = 0;
+    tx.off_delay_blocks = 0;
     profile
 }
 
@@ -937,6 +1039,11 @@ impl ProvisionalRadio {
         let physical = (last_rx != 0 && now.saturating_sub(last_rx - 1) <= FRESH_MS)
             .then(|| self.radio.physical_status_raw())
             .flatten();
+        let carrier = physical.and_then(|status| match status.carrier_active {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        });
         let independent =
             PhysicalTransmit::from_word(self.callbacks.feedback.load(Ordering::Acquire), now);
         let mut observations = Observations {
@@ -948,11 +1055,6 @@ impl ProvisionalRadio {
             ..Observations::default()
         };
         if let Some(physical) = physical {
-            let carrier = match physical.carrier_active {
-                0 => Some(false),
-                1 => Some(true),
-                _ => None,
-            };
             let test_source = self
                 .measurement
                 .as_ref()
@@ -1061,37 +1163,13 @@ impl ProvisionalRadio {
                     Measurement::Squelch => {
                         check.observe_dsp_squelch(observations.squelch_open, now)
                     }
-                    Measurement::Ctcss => {
-                        let external =
-                            self.settings.rx_ctcss_source == setup::CtcssSource::External;
-                        match observations.ctcss_detected {
-                            Some(false) if check.transitions == 0 => check.transitions = 1,
-                            Some(true) if check.transitions == 1 => {
-                                if let Some(peak) = observations
-                                    .ctcss_decoder_peak_codes
-                                    .filter(|peak| *peak > 0.0)
-                                {
-                                    check.ctcss_peak = Some(peak);
-                                }
-                                if external
-                                    || check
-                                        .ctcss_peak
-                                        .is_some_and(|peak| (2_300.0..=2_500.0).contains(&peak))
-                                {
-                                    let start = check.ctcss_lock_at.get_or_insert(now);
-                                    if now.saturating_sub(*start) >= 300 {
-                                        check.transitions = 2;
-                                    }
-                                } else {
-                                    check.ctcss_lock_at = None;
-                                }
-                            }
-                            Some(false) if check.transitions == 2 => check.transitions = 3,
-                            Some(false) => check.ctcss_lock_at = None,
-                            _ => {}
-                        }
-                        check.transitions == 3 && !check.clipped
-                    }
+                    Measurement::Ctcss => check.observe_ctcss(
+                        carrier,
+                        observations.ctcss_detected,
+                        observations.ctcss_decoder_peak_codes,
+                        self.settings.rx_ctcss_source == setup::CtcssSource::External,
+                        last_rx.saturating_sub(1),
+                    ),
                     Measurement::Receive => {
                         let qualified = physical.and_then(|status| match status.receiver_keyed {
                             0 => Some(false),
@@ -1116,8 +1194,16 @@ impl ProvisionalRadio {
                                 .all(|digit| check.digits.contains(&digit))
                     }
                 };
-            if check.kind == Measurement::Ctcss && check.ctcss_peak.is_some() {
-                observations.ctcss_decoder_peak_codes = check.ctcss_peak;
+            if check.kind == Measurement::Ctcss {
+                observations.ctcss_decoder_peak_codes = check.ctcss.peak;
+                if check.passed
+                    && let Some(gain) = check.ctcss.trial_gain_db.take()
+                {
+                    // The verified trial is already the active native profile.
+                    self.settings.ctcss_gain_db = gain;
+                    self.profile.settings.signals.rx.ctcss.gain_db = gain;
+                    self.temporary = false;
+                }
             }
             let state = if check.passed {
                 MeasurementState::Passed
@@ -1127,6 +1213,7 @@ impl ProvisionalRadio {
             {
                 MeasurementState::NotApplicable
             } else if now >= check.expires
+                || (check.kind == Measurement::Ctcss && check.clipped)
                 || (check.speech.is_some() && check.adjusted)
                 || check.noise_peak.is_some()
                 || (check.kind == Measurement::Dtmf
@@ -1233,16 +1320,6 @@ impl ProvisionalRadio {
             Measurement::Voice => {
                 settings.rx_gain_db = check.prepare_voice_gain(now, settings.rx_gain_db)?;
                 profile.settings.rx_audio.input_gain_db = settings.rx_gain_db;
-            }
-            Measurement::Ctcss if settings.rx_ctcss_source == setup::CtcssSource::Dsp => {
-                let peak = check
-                    .ctcss_peak
-                    .filter(|peak| !(2_300.0..=2_500.0).contains(peak))?;
-                let delta = ctcss_gain_delta(peak)?;
-                settings.ctcss_gain_db = (settings.ctcss_gain_db + delta).clamp(-30.0, 30.0);
-                profile.settings.signals.rx.ctcss.gain_db = settings.ctcss_gain_db;
-                check.ctcss_peak = None;
-                check.ctcss_lock_at = None;
             }
             Measurement::Dtmf if check.dtmf_complete.is_some() => {
                 check.adjusted = true;
@@ -1779,7 +1856,7 @@ impl Host {
             .as_ref()
             .expect("commissioning station API");
         let station = api
-            .prepare_station(&without_startup_mixer_writes(&profile), "6")
+            .prepare_station(&provisional_native_profile(&profile), "6")
             .map_err(|_| RuntimeError::Preparation)?;
         let binding = self
             .services
@@ -1903,6 +1980,29 @@ impl Host {
         };
         let now = owner.callbacks.now();
         let _ = owner.reading();
+        if kind == Measurement::Ctcss {
+            let check = owner.measurement.as_ref().expect("active probe");
+            if now >= check.expires || check.clipped {
+                if self.restore_commissioning_profile().is_err() {
+                    self.commissioning.as_mut().expect("retained owner").closing = true;
+                }
+            } else if let Some(gain) = check.next_ctcss_gain(now, owner.settings.ctcss_gain_db) {
+                let mut profile = owner.profile.clone();
+                profile.settings.signals.rx.ctcss.gain_db = gain;
+                if self.apply_commissioning_profile(&profile, true).is_err() {
+                    self.commissioning.as_mut().expect("retained owner").closing = true;
+                } else {
+                    let owner = self.commissioning.as_mut().expect("retained owner");
+                    let at = owner.callbacks.now();
+                    owner
+                        .measurement
+                        .as_mut()
+                        .expect("active probe")
+                        .apply_ctcss_gain(gain, at);
+                }
+            }
+            return;
+        }
         if kind == Measurement::Noise {
             if owner.retry_noise(now).is_err() {
                 owner.stop();
@@ -2012,7 +2112,7 @@ impl Host {
             .as_ref()
             .ok_or(RuntimeError::Unavailable)?;
         let station = api
-            .prepare_station(&without_startup_mixer_writes(profile), "6")
+            .prepare_station(&provisional_native_profile(profile), "6")
             .map_err(|_| RuntimeError::Preparation)?;
         self.services
             .prepare_station_binding(&station, RadioTicket::next_serial()?)
@@ -2112,13 +2212,7 @@ impl Host {
                 owner.next_probe = sequence.checked_add(1).ok_or(RuntimeError::Preparation)?;
                 let token = (sequence << 2) | mode;
                 let started = owner.callbacks.now();
-                let window = match kind {
-                    Measurement::Cos
-                    | Measurement::Squelch
-                    | Measurement::Ctcss
-                    | Measurement::Receive => GUIDED_RECEIVE_MS,
-                    _ => 12_000,
-                };
+                let window = receive_check_window(kind);
                 let expires = started.saturating_add(window);
                 let original_clips = owner
                     .radio
@@ -2168,9 +2262,6 @@ impl Host {
                 owner.measurement = None;
                 owner.callbacks.probe_request.store(0, Ordering::Release);
                 let mut active_profile = profile.clone();
-                if tone_only {
-                    tune_transmit(&mut active_profile, TestSignal::Signaling);
-                }
                 if recheck_cos.is_some() {
                     tune_receive(&mut active_profile, Measurement::Cos, settings.cos_inverted);
                 }
@@ -2202,6 +2293,11 @@ impl Host {
                 }
                 owner.profile = profile;
                 owner.settings = settings;
+                if tone_only {
+                    // The prepared station update and mixer writes retain the running TX.
+                    // A slow or failed update cannot revive expired drive authority.
+                    owner.callbacks.drive.keepalive(owner.callbacks.now());
+                }
             }
             Input::Test(signal) => {
                 if owner.callbacks.drive.active(now).is_some() {
@@ -2406,6 +2502,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commissioning_dtmf_has_time_for_keypad_and_release_after_a_late_start() {
+        let keyed_at = 4_000;
+        let capture_ready = keyed_at + DTMF_KEYPAD_MS + DTMF_IDLE_SETTLE_MS;
+        for measurement in [Measurement::Dtmf, Measurement::DtmfFull] {
+            assert!(capture_ready < receive_check_window(measurement));
+        }
+    }
+
+    #[test]
     fn dsp_squelch_must_remain_closed_open_and_closed_at_the_measured_threshold() {
         use MeasurementPrompt::*;
 
@@ -2428,6 +2533,52 @@ mod tests {
         assert_eq!(check.prompt(780), UnkeyRadio);
         assert!(!check.observe_dsp_squelch(Some(false), 900));
         assert!(check.observe_dsp_squelch(Some(false), 1080));
+    }
+
+    #[test]
+    fn ctcss_adjusts_before_decode_then_requires_in_range_lock_and_carrier_release() {
+        use MeasurementPrompt::*;
+
+        let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 5, Some(0));
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(33.0), false, 500));
+        assert_eq!(check.prompt(500), WaitForIdle);
+        assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 600));
+        assert_eq!(check.prompt(600), KeyRadio);
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(33.0), false, 800));
+        assert_eq!(check.prompt(800), HoldCarrier);
+        assert_eq!(check.next_ctcss_gain(800, 0.0), None);
+
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(33.0), false, 1_300));
+        assert_eq!(check.next_ctcss_gain(1_300, 0.0), Some(12.0));
+        check.apply_ctcss_gain(12.0, 1_300);
+        assert_eq!(check.next_ctcss_gain(1_300, 0.0), None);
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(577.0), false, 1_800));
+        assert_eq!(check.next_ctcss_gain(1_800, 0.0), Some(24.0));
+        check.apply_ctcss_gain(24.0, 1_800);
+
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 2_300));
+        assert_eq!(check.next_ctcss_gain(2_300, 0.0), None);
+        assert_eq!(check.prompt(2_300), HoldCarrier);
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 2_600));
+        assert_eq!(check.prompt(2_600), UnkeyRadio);
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(2_387.0), false, 2_700));
+        assert!(!check.observe_ctcss(None, Some(false), None, false, 2_800));
+        assert!(check.observe_ctcss(Some(false), Some(false), None, false, 2_900));
+    }
+
+    #[test]
+    fn ctcss_rejects_clipping_and_stops_adjusting_at_gain_limit_or_expiry() {
+        let mut check = Check::new(Measurement::Ctcss, 0, 2_000, 5, Some(0));
+        assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 500));
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(40.0), false, 600));
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(40.0), false, 1_100));
+        assert_eq!(check.next_ctcss_gain(1_100, 30.0), None);
+        assert_eq!(check.next_ctcss_gain(2_000, 0.0), None);
+        check.clipped = true;
+        assert_eq!(check.next_ctcss_gain(1_100, 0.0), None);
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 1_200));
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 1_500));
+        assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 1_800));
     }
 
     #[test]
@@ -2609,6 +2760,35 @@ mod tests {
     }
 
     #[test]
+    fn commissioning_prepared_restore_never_reinstates_transmit_tails() {
+        let id = crate::fixture::station::LOCAL;
+        let configuration = crate::fixture::station::prepare(&[(id, "radio", json!({}))], &[]);
+        let mut baseline = configuration
+            .runtime()
+            .radio
+            .port(id.parse().unwrap())
+            .unwrap()
+            .clone();
+        let tx = &mut baseline.settings.signals.tx;
+        tx.off_delay_ms = 80;
+        tx.off_delay_blocks = 4;
+        tx.ctcss.turnoff = TurnoffMode::PhaseShift;
+        tx.dcs.turnoff_enabled = true;
+
+        let provisional = provisional_native_profile(&baseline);
+        let tx = &provisional.settings.signals.tx;
+        assert_eq!(tx.off_delay_ms, 0);
+        assert_eq!(tx.off_delay_blocks, 0);
+        assert_eq!(tx.ctcss.turnoff, TurnoffMode::None);
+        assert!(!tx.dcs.turnoff_enabled);
+        let tx = &baseline.settings.signals.tx;
+        assert_eq!(tx.off_delay_ms, 80);
+        assert_eq!(tx.off_delay_blocks, 4);
+        assert_eq!(tx.ctcss.turnoff, TurnoffMode::PhaseShift);
+        assert!(tx.dcs.turnoff_enabled);
+    }
+
+    #[test]
     fn commissioning_requires_fresh_protection_and_a_bounded_explicit_test() {
         let inhibited = Arc::new(AtomicBool::new(false));
         let drive = Drive::new(inhibited.clone());
@@ -2627,9 +2807,9 @@ mod tests {
         assert_eq!(drive.active(262), None);
         inhibited.store(false, Ordering::Release);
         drive.refresh_site(280, true);
-        assert_eq!(drive.arm(280, TestDrive::Signaling, 30), Ok(()));
+        assert_eq!(drive.arm(280, TestDrive::Verify, 30), Ok(()));
         drive.keepalive(285);
-        assert_eq!(drive.active(309), Some(TestDrive::Signaling));
+        assert_eq!(drive.active(309), Some(TestDrive::Verify));
         assert_eq!(drive.active(310), None);
         assert_eq!(drive.arm(310, TestDrive::Carrier, 200), Ok(()));
         drive.refresh_site(311, false);
@@ -2637,37 +2817,43 @@ mod tests {
     }
 
     #[test]
-    fn commissioning_reference_holds_while_renewed_and_cannot_rekey_after_expiry() {
+    fn commissioning_reference_and_signaling_hold_under_fresh_authority() {
+        for signal in [TestDrive::Reference, TestDrive::Signaling] {
+            assert_renewable_drive(signal);
+        }
+    }
+
+    fn assert_renewable_drive(signal: TestDrive) {
         let gate = Arc::new(AtomicBool::new(false));
         let drive = Drive::new(Arc::clone(&gate));
         drive.refresh_site(0, true);
-        assert_eq!(drive.arm(0, TestDrive::Reference, 250), Ok(()));
+        assert_eq!(drive.arm(0, signal, TEST_MS), Ok(()));
         let after_old_limit = TEST_MS + 1_000;
         for now in (100..=after_old_limit).step_by(100) {
             drive.refresh_site(now, true);
             if now % 2_000 == 0 {
                 drive.keepalive(now);
             }
-            assert_eq!(drive.active(now), Some(TestDrive::Reference));
+            assert_eq!(drive.active(now), Some(signal));
         }
         for now in (after_old_limit + 100..18_000).step_by(100) {
             drive.refresh_site(now, true);
-            assert_eq!(drive.active(now), Some(TestDrive::Reference));
+            assert_eq!(drive.active(now), Some(signal));
         }
         drive.refresh_site(18_000, true);
         drive.keepalive(18_000);
         assert_eq!(drive.active(18_000), None);
 
-        assert_eq!(drive.arm(18_000, TestDrive::Reference, TEST_MS), Ok(()));
+        assert_eq!(drive.arm(18_000, signal, TEST_MS), Ok(()));
         drive.stop();
         drive.keepalive(18_010);
         assert_eq!(drive.active(18_010), None);
-        assert_eq!(drive.arm(18_020, TestDrive::Reference, TEST_MS), Ok(()));
+        assert_eq!(drive.arm(18_020, signal, TEST_MS), Ok(()));
         // The control loop missed the site heartbeat while no audio callback ran.
         drive.refresh_site(18_251, true);
         drive.keepalive(18_251);
         assert_eq!(drive.active(18_251), None);
-        assert_eq!(drive.arm(18_251, TestDrive::Reference, TEST_MS), Ok(()));
+        assert_eq!(drive.arm(18_251, signal, TEST_MS), Ok(()));
         gate.store(true, Ordering::Release);
         drive.keepalive(18_252);
         gate.store(false, Ordering::Release);

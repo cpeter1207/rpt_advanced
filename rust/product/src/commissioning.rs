@@ -8,10 +8,10 @@ use serde_json::{Map, Value};
 /// Time since the last explicit renewal before the controller closes a draft.
 pub const LEASE_SECONDS: u64 = 60;
 
-/// Maximum duration of a carrier, signaling, or final verification test.
+/// Fallback maximum duration of a carrier or final verification test.
 pub const TEST_SECONDS: u64 = 12;
 
-/// Maximum gap between authorized renewals of the transmit reference.
+/// Maximum gap between authorized renewals of reference or signaling transmission.
 pub const REFERENCE_HEARTBEAT_SECONDS: u64 = 6;
 
 /// Capabilities the host can verify for the selected test interface.
@@ -380,7 +380,7 @@ pub enum Input {
     Test(TestSignal),
     /// Deassert test PTT and clear test signals first.
     Stop,
-    /// Extend the draft lease and an already active transmit reference.
+    /// Extend the draft lease and an already active reference or signaling test.
     Keepalive,
 }
 
@@ -432,7 +432,7 @@ pub enum Measurement {
     Receive,
 }
 
-/// Isolated and time-limited test signal selection.
+/// Isolated commissioning transmit signal.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum TestSignal {
