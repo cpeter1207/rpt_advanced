@@ -180,6 +180,8 @@ pub struct TxSignals {
     pub ptt: SignalBinding,
     /// Key-up settling time.
     pub settle_ms: u32,
+    /// Unkeyed interval below which the next key-up skips settling, in milliseconds.
+    pub settle_grace_ms: u32,
     /// Effective public PTT-off delay in milliseconds.
     pub off_delay_ms: u32,
     /// Key-down tail in 20-ms blocks.
@@ -342,6 +344,7 @@ impl TxSignals {
         Self {
             ptt,
             settle_ms: v.uint(&["ptt", "timing", "settle_ms"], 500),
+            settle_grace_ms: v.uint(&["ptt", "timing", "settle_grace_ms"], 10_000),
             off_delay_ms,
             off_delay_blocks: off_delay_ms.div_ceil(20),
             hang_ms,

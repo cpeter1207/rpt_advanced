@@ -252,6 +252,11 @@ pub(super) fn invalid(client: &Client<'_>, rt: &RuntimeFixture) {
     }
     let site_tx = format!("{SITE_PATH}tx/signaling/");
     let tx = format!("{port}tx/signaling/");
+    let initial = client.get(&effective(&tx)).body;
+    assert_eq!(
+        initial["effective"]["ptt"]["timing"]["settle_grace_ms"],
+        10000
+    );
     put(
         client,
         &site_interface,
@@ -263,7 +268,7 @@ pub(super) fn invalid(client: &Client<'_>, rt: &RuntimeFixture) {
     put(
         client,
         &site_tx,
-        json!({"ptt":{"source":"serial","pin":["RTS"]}}),
+        json!({"ptt":{"source":"serial","pin":["RTS"],"timing":{"settle_grace_ms":12000}}}),
     );
     let before = rt.warnings.load(Ordering::Acquire);
     put(
@@ -287,9 +292,11 @@ pub(super) fn invalid(client: &Client<'_>, rt: &RuntimeFixture) {
     assert_eq!(doc["effective"]["ptt"]["source"], "serial");
     assert_eq!(doc["effective"]["ptt"]["pin"], json!(["RTS"]));
     assert_eq!(doc["effective"]["ptt"]["timing"]["settle_ms"], 77);
+    assert_eq!(doc["effective"]["ptt"]["timing"]["settle_grace_ms"], 12000);
     source(&doc, "/ptt/source", &site_tx);
     source(&doc, "/ptt/pin", &site_tx);
     source(&doc, "/ptt/timing/settle_ms", &tx);
+    source(&doc, "/ptt/timing/settle_grace_ms", &site_tx);
     assert!(doc["effective"]["ptt"].get("scancode").is_none());
     let properties = &schema["$defs"]["ptt"]["properties"];
     assert!(
@@ -303,10 +310,16 @@ pub(super) fn invalid(client: &Client<'_>, rt: &RuntimeFixture) {
     let rx = client.get(&effective(&rx)).body;
     assert_eq!(rx["effective"]["squelch"]["source"], "key_down");
     assert_eq!(rx["effective"]["squelch"]["scancode"], 767);
-    put(client, &tx, json!({"ptt":{"source":"none"}}));
+    put(
+        client,
+        &tx,
+        json!({"ptt":{"source":"none","timing":{"settle_grace_ms":0}}}),
+    );
     let doc = client.get(&effective(&tx)).body;
     assert_eq!(doc["effective"]["ptt"]["source"], "none");
+    assert_eq!(doc["effective"]["ptt"]["timing"]["settle_grace_ms"], 0);
     source(&doc, "/ptt/source", &tx);
+    source(&doc, "/ptt/timing/settle_grace_ms", &tx);
     assert!(doc["effective"]["ptt"].get("pin").is_none());
     assert!(
         properties["source"]["enum"]
