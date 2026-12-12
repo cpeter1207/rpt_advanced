@@ -676,8 +676,10 @@ mod factory_profile_tests {
             ptt_pin: Some("4".into()),
             ..Settings::default()
         };
-        crate::management::commissioning::stage_sections(&mut graph, id, &settings, &hardware)
-            .unwrap();
+        crate::management::commissioning::stage_sections(
+            &mut graph, id, &settings, &hardware, None,
+        )
+        .unwrap();
         let manifest = graph.manifest(fresh().unwrap()).unwrap();
         let candidate = graph.assemble(&manifest).unwrap();
         let profiles = candidate.resolve_radio_profiles().unwrap();
@@ -708,6 +710,88 @@ mod factory_profile_tests {
                 .port_keys()
                 .any(|(key, port)| port == id && key.as_str().starts_with("hilltop-repeater-"))
         );
+
+        let scope = Scope::Port(id);
+        let general = graph.slot(scope, Kind::Radio).unwrap();
+        let mut station = graph.section_fields(general).unwrap();
+        station.remove("duplex_mode");
+        station.insert(
+            "parrot".into(),
+            json!({"enabled":false,"unlinked_only":true}),
+        );
+        graph.replace(general, station.clone()).unwrap();
+
+        let signal = graph.slot(scope, Kind::RxSignaling).unwrap();
+        let mut rx = graph.section_fields(signal).unwrap();
+        rx.insert("vad".into(), json!({"enabled":true}));
+        graph.replace(signal, rx.clone()).unwrap();
+
+        let audio = graph.slot(scope, Kind::TxAudio).unwrap();
+        let mut tx = graph.section_fields(audio).unwrap();
+        tx.insert("output_a_assignment".into(), json!("disabled"));
+        tx.insert("output_b_assignment".into(), json!("voice"));
+        tx.insert(
+            "processing".into(),
+            json!({"peak_limiter":{"enabled":false,"ceiling_dbfs":-7.0}}),
+        );
+        graph.replace(audio, tx.clone()).unwrap();
+
+        let tx_signaling = graph.slot(scope, Kind::TxSignaling).unwrap();
+        let mut signal_fields = graph.section_fields(tx_signaling).unwrap();
+        signal_fields.get_mut("ctcss").unwrap()["enabled"] = json!(false);
+        graph.replace(tx_signaling, signal_fields).unwrap();
+
+        let interface = graph.slot(scope, Kind::Interface).unwrap();
+        let mut binding = graph.section_fields(interface).unwrap();
+        binding.get_mut("audio").unwrap()["device_identifier"] = json!("1-3");
+        graph.replace(interface, binding.clone()).unwrap();
+
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let candidate = graph.assemble(&manifest).unwrap();
+        let profiles = candidate.resolve_radio_profiles().unwrap();
+        let initial = crate::management::commissioning::seed_existing(
+            &mut Settings::default(),
+            profiles.port(id).unwrap(),
+        );
+        assert_eq!(initial.settings.mode, Mode::Simplex);
+        assert_eq!(initial.settings.tone_output, ToneOutput::Shared);
+        let settings = Settings {
+            rx_gain_db: -1.0,
+            ..initial.settings.clone()
+        };
+        let mut hardware = hardware;
+        hardware.interface.get_mut("audio").unwrap()["output_a_gain_db"] = json!(-3.0);
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &settings,
+            &hardware,
+            Some(&initial),
+        )
+        .unwrap();
+        assert_eq!(graph.section_fields(general).unwrap(), station);
+        assert_eq!(graph.section_fields(signal).unwrap(), rx);
+        assert_eq!(graph.section_fields(audio).unwrap(), tx);
+        binding.get_mut("audio").unwrap()["output_a_gain_db"] = json!(-3.0);
+        assert_eq!(graph.section_fields(interface).unwrap(), binding);
+        let rx_audio = graph.slot(scope, Kind::RxAudio).unwrap();
+        assert_eq!(
+            graph.section_fields(rx_audio).unwrap()["input_gain_db"],
+            -1.0
+        );
+
+        let mut settings = settings;
+        settings.set_tone_families(settings.receive_tone_family(), ToneFamily::Ctcss);
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &settings,
+            &hardware,
+            Some(&initial),
+        )
+        .unwrap();
+        tx.insert("output_b_assignment".into(), json!("composite"));
+        assert_eq!(graph.section_fields(audio).unwrap(), tx);
     }
 
     #[test]
@@ -837,12 +921,12 @@ mod factory_profile_tests {
                 },
             ] {
                 assert_eq!(
-                    stage_sections(&mut graph, id, &invalid, &hardware),
+                    stage_sections(&mut graph, id, &invalid, &hardware, None),
                     Err(Fault::Invalid)
                 );
                 assert!(graph.ports.is_empty());
             }
-            stage_sections(&mut graph, id, &settings, &hardware).unwrap();
+            stage_sections(&mut graph, id, &settings, &hardware, None).unwrap();
 
             let manifest = graph.manifest(fresh().unwrap()).unwrap();
             let candidate = graph.assemble(&manifest).unwrap();

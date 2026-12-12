@@ -1602,11 +1602,19 @@ impl ProvisionalRadio {
             .get_mut("audio")
             .and_then(Value::as_object_mut)
         {
-            for (field, level) in [
+            for (index, (field, level)) in [
                 ("input_gain_db", self.settings.capture_gain),
                 ("output_a_gain_db", self.settings.tx_a_gain),
                 ("output_b_gain_db", self.settings.tx_b_gain),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if self.id != self.profile.id
+                    && level == self.original_mixers[index].map(|level| level.max(16))
+                {
+                    continue;
+                }
                 if let Some(level) = level {
                     audio.insert(
                         field.into(),

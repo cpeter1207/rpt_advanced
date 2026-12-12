@@ -4,7 +4,10 @@ use super::*;
 use crate::commissioning::{
     self as radio, Command, Input, PortHardware, Reading, Selection, Settings,
 };
-use rpt_advanced_core::config::resources::{PortKey, profiles::radio::RadioPortProfile};
+use rpt_advanced_core::config::resources::{
+    PortKey,
+    profiles::radio::{OutputRoute, RadioPortProfile},
+};
 use rptadv_peer_support::https::BrowserPrincipal;
 use serde_json::Map;
 
@@ -27,6 +30,7 @@ struct Lease {
     port: Id,
     hardware: PortHardware,
     reading: Reading,
+    initial_settings: Option<ExistingSettings>,
     revision: String,
     until: Instant,
     version: u64,
@@ -128,8 +132,11 @@ fn section(
     fields: Value,
     existing: bool,
 ) -> Result<(), Fault> {
-    let binding = graph.ensure_section(scope, kind)?;
     let values = object(fields);
+    if existing && values.is_empty() {
+        return Ok(());
+    }
+    let binding = graph.ensure_section(scope, kind)?;
     if existing {
         let mut fields = graph.section_fields(binding)?;
         overlay(&mut fields, values);
@@ -137,6 +144,25 @@ fn section(
     } else {
         graph.replace(binding, values)
     }
+}
+
+fn changed_fields(next: &mut Value, initial: &Value) {
+    let (Some(next), Some(initial)) = (next.as_object_mut(), initial.as_object()) else {
+        return;
+    };
+    next.retain(|name, value| {
+        let Some(prior) = initial.get(name) else {
+            return true;
+        };
+        if value == prior {
+            return false;
+        }
+        if value.is_object() && prior.is_object() {
+            changed_fields(value, prior);
+            return value.as_object().is_some_and(|fields| !fields.is_empty());
+        }
+        true
+    });
 }
 
 fn slug(name: &str, id: Id) -> PortKey {
@@ -183,11 +209,17 @@ fn transmit_routes(
     })
 }
 
-fn seed_existing(settings: &mut Settings, profile: &RadioPortProfile) {
+pub(super) struct ExistingSettings {
+    pub(super) settings: Settings,
+    transmit_routes: [OutputRoute; 2],
+}
+
+pub(super) fn seed_existing(
+    settings: &mut Settings,
+    profile: &RadioPortProfile,
+) -> ExistingSettings {
     use radio::{CosSource, CtcssSource, Mode, ToneFamily, ToneOutput};
-    use rpt_advanced_core::config::resources::profiles::radio::{
-        DigitalCode, OutputRoute, SignalSource,
-    };
+    use rpt_advanced_core::config::resources::profiles::radio::{DigitalCode, SignalSource};
     let digital = |value: DigitalCode| {
         format!(
             "{:03o}{}",
@@ -256,6 +288,57 @@ fn seed_existing(settings: &mut Settings, profile: &RadioPortProfile) {
         family(rx.ctcss.enabled, rx.dcs.enabled),
         family(tx.ctcss.enabled, tx.dcs.enabled),
     );
+    ExistingSettings {
+        settings: settings.clone(),
+        transmit_routes: profile.tx_audio.routes,
+    }
+}
+
+fn radio_settings(settings: &Settings, hardware: &PortHardware, radioless: bool) -> [Value; 4] {
+    use radio::{CosSource, CtcssSource, ToneFamily};
+
+    let cos_source = if settings.cos_source == CosSource::Dsp {
+        "dsp"
+    } else {
+        "radio_interface_gpio"
+    };
+    let mut squelch = json!({
+        "enabled":true,"source":cos_source,"inverted":settings.cos_inverted,
+        "level":settings.squelch_level,
+    });
+    if settings.cos_source == CosSource::Hardware {
+        pin(&mut squelch, settings.cos_pin.as_deref());
+    }
+    let rx = settings.receive_tone_family();
+    let tx = settings.transmit_tone_family();
+    let external = rx == ToneFamily::Ctcss && settings.rx_ctcss_source == CtcssSource::External;
+    let mut rx_ctcss = json!({"enabled":rx == ToneFamily::Ctcss,
+        "frequency_hz":settings.rx_ctcss_hz,"gain_db":settings.ctcss_gain_db,
+        "source":if external {"radio_interface_gpio"} else {"dsp"}});
+    if external {
+        rx_ctcss["inverted"] = json!(settings.rx_ctcss_inverted);
+    } else if rx == ToneFamily::Ctcss {
+        rx_ctcss["tones_hz"] = json!([settings.rx_ctcss_hz]);
+    }
+
+    let ptt_available = !radioless && hardware.selected.capabilities.ptt;
+    let mut ptt = json!({"source":if ptt_available {"radio_interface_gpio"} else {"none"},
+        "inverted":settings.ptt_inverted});
+    if ptt_available {
+        pin(&mut ptt, settings.ptt_pin.as_deref());
+    }
+    [
+        json!({"enabled":true,"input_gain_db":settings.rx_gain_db,
+            "deemphasis":{"enabled":settings.deemphasis}}),
+        json!({"squelch":squelch,"ctcss":rx_ctcss,"vad":{"enabled":false},
+            "dcs":{"enabled":rx == ToneFamily::Dcs,"source":"dsp","code":settings.rx_dcs_code},
+            "dtmf":{"gain_db":settings.dtmf_gain_db}}),
+        json!({"ptt":ptt,"ctcss":{"enabled":tx == ToneFamily::Ctcss,"source":"dsp",
+                "frequency_hz":settings.tx_ctcss_hz,"level_dbfs":settings.tx_signaling_level_dbfs},
+            "dcs":{"enabled":tx == ToneFamily::Dcs,"source":"dsp","code":settings.tx_dcs_code,
+                "level_dbfs":settings.tx_signaling_level_dbfs}}),
+        json!({"enabled":true,"preemphasis":{"enabled":settings.tx_preemphasis}}),
+    ]
 }
 
 pub(super) fn stage_sections(
@@ -263,12 +346,26 @@ pub(super) fn stage_sections(
     id: Id,
     settings: &Settings,
     hardware: &PortHardware,
+    saved: Option<&ExistingSettings>,
 ) -> Result<(), Fault> {
+    use radio::{CtcssSource, Mode, ToneFamily};
+
+    let initial = saved.map(|saved| &saved.settings);
     let radioless = hardware
         .selected
         .selected_preset
         .is_some_and(radio::PresetId::radioless);
+    let changes_radio_mode = initial.is_none_or(|prior| {
+        prior.mode != settings.mode
+            || prior.cos_source != settings.cos_source
+            || prior.receive_tone_family() != settings.receive_tone_family()
+            || prior.transmit_tone_family() != settings.transmit_tone_family()
+            || prior.tone_output != settings.tone_output
+            || prior.deemphasis != settings.deemphasis
+            || prior.tx_preemphasis != settings.tx_preemphasis
+    });
     if radioless
+        && changes_radio_mode
         && (settings.mode != radio::Mode::Simplex
             || settings.cos_source != radio::CosSource::Hardware
             || settings.receive_tone_family() != radio::ToneFamily::None
@@ -282,10 +379,11 @@ pub(super) fn stage_sections(
     let name = settings.name.trim();
     let name = if name.is_empty() { "Radio setup" } else { name };
     let previous = graph.slot(Scope::Port(id), Kind::Metadata);
-    let existing = previous.is_some();
+    let existing = initial.is_some();
     let binding = match previous {
-        Some(binding) => binding,
-        None => graph.create_port(slug(name, id), Some(id))?,
+        Some(binding) if existing => binding,
+        None if !existing => graph.create_port(slug(name, id), Some(id))?,
+        _ => return Err(Fault::Conflict),
     };
     let scope = binding.scope;
     let profile = match settings.mode {
@@ -294,162 +392,185 @@ pub(super) fn stage_sections(
         }
         radio::Mode::Repeater => factory_defaults::PortProfile::Repeater,
     };
-    let mut metadata = object(json!({
+    let mut metadata = json!({
         "name":name,
         "callsign":settings.callsign.trim().to_ascii_uppercase(),
-        "inherit_from":"site",
-        "enabled":true,
-    }));
-    let catalog = if existing {
-        metadata.remove("enabled");
-        metadata.remove("inherit_from");
-        let mut saved = graph.section_fields(binding)?;
-        saved.extend(metadata);
-        metadata = saved;
-        factory_defaults::Catalog::load().ok_or(Fault::Unavailable)?
+    });
+    if let Some(initial) = initial {
+        if initial.name != settings.name || initial.callsign != settings.callsign {
+            changed_fields(
+                &mut metadata,
+                &json!({"name":initial.name,"callsign":initial.callsign}),
+            );
+            let mut saved = graph.section_fields(binding)?;
+            saved.extend(object(metadata));
+            graph.replace(binding, saved)?;
+        }
+        if initial.mode != settings.mode {
+            let mut changes = json!({});
+            let full_duplex = settings.mode == Mode::Repeater;
+            if (initial.mode == Mode::Repeater) != full_duplex {
+                changes["duplex_mode"] = json!(if full_duplex { "full" } else { "half" });
+            }
+            if settings.mode == Mode::SimplexRepeater {
+                changes["parrot"] = json!({"enabled":true,"unlinked_only":true});
+            } else if initial.mode == Mode::SimplexRepeater {
+                changes["parrot"] = json!({"enabled":false,"unlinked_only":false});
+            }
+            section(graph, scope, Kind::Radio, changes, true)?;
+        }
     } else {
-        graph.seed_port(
+        metadata["inherit_from"] = json!("site");
+        metadata["enabled"] = json!(true);
+        let metadata = object(metadata);
+        let catalog = graph.seed_port(
             scope,
             profile,
             factory_defaults::has_station_callsign(&metadata, None),
-        )?
-    };
-    if existing {
-        let general = graph.ensure_section(scope, Kind::Radio)?;
-        let saved = graph.section_fields(general)?;
-        let mut changes =
-            json!({"duplex_mode":if settings.mode == radio::Mode::Repeater {"full"} else {"half"}});
-        if settings.mode == radio::Mode::SimplexRepeater {
-            changes["parrot"] = json!({"enabled":true,"unlinked_only":true});
-        } else if saved
-            .get("parrot")
-            .and_then(|row| row.get("unlinked_only"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            changes["parrot"] = json!({"enabled":false,"unlinked_only":false});
+        )?;
+        if settings.mode == Mode::SimplexRepeater {
+            let mut general = profile
+                .sections(&catalog)
+                .find_map(|(kind, fields)| (kind == Kind::Radio).then_some(fields))
+                .unwrap_or_default();
+            general.insert("duplex_mode".into(), json!("half"));
+            general.insert(
+                "parrot".into(),
+                json!({"enabled":true,"unlinked_only":true}),
+            );
+            section(graph, scope, Kind::Radio, Value::Object(general), false)?;
         }
-        section(graph, scope, Kind::Radio, changes, true)?;
-    } else if settings.mode == radio::Mode::SimplexRepeater {
-        let mut general = profile
-            .sections(&catalog)
-            .find_map(|(kind, fields)| (kind == Kind::Radio).then_some(fields))
-            .unwrap_or_default();
-        general.insert("duplex_mode".into(), json!("half"));
-        general.insert(
-            "parrot".into(),
-            json!({"enabled":true,"unlinked_only":true}),
-        );
-        section(graph, scope, Kind::Radio, Value::Object(general), false)?;
+        graph.replace(binding, metadata)?;
     }
-    graph.replace(binding, metadata)?;
+
+    let mut interface = hardware.interface.clone();
+    if existing {
+        interface.retain(|name, value| {
+            if name != "audio" {
+                return name == "serial";
+            }
+            let Some(audio) = value.as_object_mut() else {
+                return false;
+            };
+            audio.retain(|field, _| {
+                matches!(
+                    field.as_str(),
+                    "input_gain_db" | "output_a_gain_db" | "output_b_gain_db"
+                )
+            });
+            !audio.is_empty()
+        });
+    }
     section(
         graph,
         scope,
         Kind::Interface,
-        Value::Object(hardware.interface.clone()),
-        existing,
-    )?;
-    section(
-        graph,
-        scope,
-        Kind::RxAudio,
-        json!({"enabled":true,"input_gain_db":settings.rx_gain_db,
-        "deemphasis":{"enabled":settings.deemphasis}}),
+        Value::Object(interface),
         existing,
     )?;
 
-    let squelch_source = if settings.cos_source == radio::CosSource::Dsp {
-        "dsp"
-    } else {
-        "radio_interface_gpio"
-    };
-    let mut squelch = json!({
-        "enabled": true, "source": squelch_source, "inverted": settings.cos_inverted,
-        "level": settings.squelch_level,
+    let rx = settings.receive_tone_family();
+    let tx = settings.transmit_tone_family();
+    let external = rx == ToneFamily::Ctcss && settings.rx_ctcss_source == CtcssSource::External;
+    let new_external = initial.is_none_or(|prior| {
+        prior.receive_tone_family() != rx || prior.rx_ctcss_source != settings.rx_ctcss_source
     });
-    if squelch_source != "dsp" {
-        pin(&mut squelch, settings.cos_pin.as_deref());
-    }
-    let rx_ctcss_enabled = settings.receive_tone_family() == radio::ToneFamily::Ctcss;
-    let rx_dcs = settings.receive_tone_family() == radio::ToneFamily::Dcs;
-    let tx_ctcss = settings.transmit_tone_family() == radio::ToneFamily::Ctcss;
-    let tx_dcs = settings.transmit_tone_family() == radio::ToneFamily::Dcs;
-    let external = rx_ctcss_enabled && settings.rx_ctcss_source == radio::CtcssSource::External;
-    if external && !hardware.selected.capabilities.external_ctcss {
+    if external && new_external && !hardware.selected.capabilities.external_ctcss {
         return Err(Fault::Invalid);
     }
-    let mut rx_ctcss = json!({"enabled":rx_ctcss_enabled,
-        "frequency_hz":settings.rx_ctcss_hz,"gain_db":settings.ctcss_gain_db,
-        "source": if external {"radio_interface_gpio"} else {"dsp"}});
-    if external {
-        rx_ctcss["inverted"] = json!(settings.rx_ctcss_inverted);
-    } else if rx_ctcss_enabled {
-        rx_ctcss["tones_hz"] = json!([settings.rx_ctcss_hz]);
-    }
-    section(
-        graph,
-        scope,
-        Kind::RxSignaling,
-        json!({"squelch":squelch,"ctcss":rx_ctcss,"vad":{"enabled":false},
-        "dcs":{"enabled":rx_dcs,"source":"dsp","code":settings.rx_dcs_code},
-        "dtmf":{"gain_db":settings.dtmf_gain_db}}),
-        existing,
-    )?;
+    let signaling = tx != ToneFamily::None;
+    let [
+        mut rx_audio,
+        mut rx_signaling,
+        mut tx_signaling,
+        mut tx_audio,
+    ] = radio_settings(settings, hardware, radioless);
+    if let Some(initial) = initial {
+        let [
+            prior_rx_audio,
+            prior_rx_signaling,
+            prior_tx_signaling,
+            prior_tx_audio,
+        ] = radio_settings(initial, hardware, radioless);
+        changed_fields(&mut rx_audio, &prior_rx_audio);
+        changed_fields(&mut rx_signaling, &prior_rx_signaling);
+        changed_fields(&mut tx_signaling, &prior_tx_signaling);
+        changed_fields(&mut tx_audio, &prior_tx_audio);
 
-    let mut ptt = (!existing)
-        .then(|| {
-            profile
-                .sections(&catalog)
-                .find(|(kind, _)| *kind == Kind::TxSignaling)
-                .and_then(|(_, section)| section.get("ptt").cloned())
-        })
-        .flatten()
-        .unwrap_or_else(|| json!({}));
-    ptt["source"] = json!(if !radioless && hardware.selected.capabilities.ptt {
-        "radio_interface_gpio"
+        if settings.cos_source == radio::CosSource::Hardware
+            && initial.cos_pin.is_some()
+            && settings.cos_pin.is_none()
+        {
+            rx_signaling["squelch"]["pin"] = json!([]);
+        }
+        if initial.ptt_pin.is_some() && settings.ptt_pin.is_none() {
+            tx_signaling["ptt"]["pin"] = json!([]);
+        }
+        // The shared wizard slider belongs to the selected encoder, not the other family's saved level.
+        for (family, key) in [(ToneFamily::Ctcss, "ctcss"), (ToneFamily::Dcs, "dcs")] {
+            if tx != family {
+                if let Some(fields) = tx_signaling.get_mut(key).and_then(Value::as_object_mut) {
+                    fields.remove("level_dbfs");
+                    if fields.is_empty() {
+                        tx_signaling
+                            .as_object_mut()
+                            .expect("TX signaling object")
+                            .remove(key);
+                    }
+                }
+            } else if tx != initial.transmit_tone_family() {
+                tx_signaling[key]["level_dbfs"] = json!(settings.tx_signaling_level_dbfs);
+            }
+        }
     } else {
-        "none"
-    });
-    ptt["inverted"] = json!(settings.ptt_inverted);
-    if !radioless && hardware.selected.capabilities.ptt {
-        pin(&mut ptt, settings.ptt_pin.as_deref());
+        let binding = graph.slot(scope, Kind::TxSignaling).ok_or(Fault::Storage)?;
+        let defaults = graph.section_fields(binding)?;
+        if let Some(Value::Object(ptt)) = defaults.get("ptt") {
+            let mut fields = ptt.clone();
+            overlay(&mut fields, object(tx_signaling["ptt"].clone()));
+            tx_signaling["ptt"] = Value::Object(fields);
+        }
+        // Slope from the 3 kHz reference. Leave 0.6 kHz for signaling when it is enabled.
+        let peak_khz = if signaling { 4.4_f64 } else { 5.0_f64 };
+        let ceiling = if radioless {
+            -1.0
+        } else {
+            -10.5 + 20.0 * (peak_khz / 3.0).log10()
+        };
+        tx_audio["processing"] = json!({"peak_limiter":{"enabled":true,"ceiling_dbfs":ceiling}});
     }
-    section(
-        graph,
-        scope,
-        Kind::TxSignaling,
-        json!({"ptt":ptt,
-        "ctcss":{"enabled":tx_ctcss,"source":"dsp","frequency_hz":settings.tx_ctcss_hz,
-                  "level_dbfs":settings.tx_signaling_level_dbfs},
-        "dcs":{"enabled":tx_dcs,"source":"dsp","code":settings.tx_dcs_code,
-                "level_dbfs":settings.tx_signaling_level_dbfs}}),
-        existing,
-    )?;
-
-    let signaling = tx_ctcss || tx_dcs;
-    let playback_channels = hardware
-        .selected
-        .audio
-        .as_ref()
-        .map(|pair| pair.playback_channels);
-    let (output_a, output_b) = transmit_routes(playback_channels, settings.tone_output, signaling)?;
-    // Slope from the 3 kHz reference. Leave 0.6 kHz for signaling when it is enabled.
-    let peak_khz = if signaling { 4.4_f64 } else { 5.0_f64 };
-    let ceiling = if radioless {
-        -1.0
-    } else {
-        -10.5 + 20.0 * (peak_khz / 3.0).log10()
-    };
-    section(
-        graph,
-        scope,
-        Kind::TxAudio,
-        json!({"enabled":true,"output_a_assignment":output_a,
-        "output_b_assignment":output_b,"preemphasis":{"enabled":settings.tx_preemphasis},
-        "processing":{"peak_limiter":{"enabled":true,"ceiling_dbfs":ceiling}}}),
-        existing,
-    )?;
+    if initial.is_none_or(|prior| prior.tone_output != settings.tone_output) {
+        let playback_channels = hardware
+            .selected
+            .audio
+            .as_ref()
+            .map(|pair| pair.playback_channels);
+        let (a, b) = transmit_routes(playback_channels, settings.tone_output, signaling)?;
+        tx_audio["output_a_assignment"] = json!(a);
+        tx_audio["output_b_assignment"] = json!(b);
+    } else if signaling
+        && settings.tone_output == radio::ToneOutput::Shared
+        && let Some(saved) =
+            saved.filter(|saved| saved.settings.transmit_tone_family() == ToneFamily::None)
+    {
+        // Shared signaling follows whichever physical lanes currently carry voice.
+        for (key, route) in ["output_a_assignment", "output_b_assignment"]
+            .into_iter()
+            .zip(saved.transmit_routes)
+        {
+            if route == OutputRoute::Voice {
+                tx_audio[key] = json!(OutputRoute::Composite.as_str());
+            }
+        }
+    }
+    for (kind, fields) in [
+        (Kind::RxAudio, rx_audio),
+        (Kind::RxSignaling, rx_signaling),
+        (Kind::TxSignaling, tx_signaling),
+        (Kind::TxAudio, tx_audio),
+    ] {
+        section(graph, scope, kind, fields, existing)?;
+    }
     Ok(())
 }
 
@@ -494,6 +615,7 @@ impl<R: Runtime> Backend<R> {
         revision: &str,
         settings: &Settings,
         hardware: &PortHardware,
+        initial: Option<&ExistingSettings>,
     ) -> Result<RadioPortProfile, Fault> {
         let guard = self.store.files.try_edit().map_err(lock_error)?;
         let store = Transaction::new(&guard, self.store.limits);
@@ -502,7 +624,7 @@ impl<R: Runtime> Backend<R> {
             return Err(Fault::Conflict);
         }
         let mut graph = Graph::selected(&selection.desired);
-        stage_sections(&mut graph, id, settings, hardware)?;
+        stage_sections(&mut graph, id, settings, hardware, initial)?;
         if graph
             .members(
                 Scope::Site(selection.desired.manifest().registry().site_id()),
@@ -518,12 +640,38 @@ impl<R: Runtime> Backend<R> {
         let draft = graph.assemble(&manifest)?;
         let zone = crate::schedule_zone::capture();
         let prepared = PreparedConfiguration::prepare(&draft, zone.as_deref(), &self.inputs)?;
-        prepared
+        let mut profile = prepared
             .runtime()
             .radio
             .port(id)
             .cloned()
-            .ok_or(Fault::Invalid)
+            .ok_or(Fault::Invalid)?;
+        if initial.is_some() {
+            // The temporary owner uses the observed PCM endpoint. Keep the saved selector and wiring.
+            use rpt_advanced_core::config::resources::profiles::radio::{
+                DeviceSelection, SignalSource,
+            };
+            let audio = &mut profile.settings.interface.audio;
+            audio.selection = DeviceSelection::Exact;
+            audio
+                .device_identifier
+                .clone_from(&hardware.selected.device_identifier);
+            audio.usb_serial = hardware.selected.serial.clone().unwrap_or_default();
+            if let Some(pair) = &hardware.selected.audio {
+                audio.input_device_channels = pair.capture_channels;
+                audio.output_device_channels = pair.playback_channels;
+            }
+            if hardware
+                .selected
+                .selected_preset
+                .is_some_and(radio::PresetId::radioless)
+            {
+                let ptt = &mut profile.settings.signals.tx.ptt;
+                ptt.source = SignalSource::NoActuator;
+                ptt.pins.clear();
+            }
+        }
+        Ok(profile)
     }
 
     fn commissioning_links(&self, id: Id) -> Value {
@@ -759,6 +907,7 @@ impl<R: Runtime> Backend<R> {
                     &lease.revision,
                     &settings,
                     &lease.hardware,
+                    lease.initial_settings.as_ref(),
                 )?)
             } else {
                 None
@@ -826,6 +975,7 @@ impl<R: Runtime> Backend<R> {
                 &lease.revision,
                 &lease.reading.settings,
                 &lease.hardware,
+                lease.initial_settings.as_ref(),
             )?;
             lease.reading = self.runtime.commissioning_open(
                 id,
@@ -856,6 +1006,7 @@ impl<R: Runtime> Backend<R> {
                             &lease.revision,
                             &next,
                             &lease.hardware,
+                            lease.initial_settings.as_ref(),
                         )?)
                     };
                     (Input::Settings(next), profile)
@@ -974,10 +1125,14 @@ impl<R: Runtime> Backend<R> {
         if let Some(preset) = hardware.selected.selected_preset {
             preset.seed(&mut settings);
         }
-        if let Some(saved) = existing {
-            seed_existing(&mut settings, saved);
-        }
-        let profile = self.compile_commissioning(port, &snapshot.revision, &settings, &hardware)?;
+        let initial_settings = existing.map(|saved| seed_existing(&mut settings, saved));
+        let profile = self.compile_commissioning(
+            port,
+            &snapshot.revision,
+            &settings,
+            &hardware,
+            initial_settings.as_ref(),
+        )?;
         let reading = self.runtime.commissioning_open(
             id,
             &hardware,
@@ -990,6 +1145,7 @@ impl<R: Runtime> Backend<R> {
             port,
             hardware,
             reading,
+            initial_settings,
             revision: snapshot.revision.clone(),
             until: Instant::now() + LIFETIME,
             version: 0,
@@ -1080,7 +1236,13 @@ impl<R: Runtime> Backend<R> {
             graph.replace(binding, fields)?;
         }
         let port = lease.port;
-        stage_sections(&mut graph, port, &lease.reading.settings, &lease.hardware)?;
+        stage_sections(
+            &mut graph,
+            port,
+            &lease.reading.settings,
+            &lease.hardware,
+            lease.initial_settings.as_ref(),
+        )?;
         let revision = fresh()?;
         let manifest = graph.manifest(revision)?;
         let progress = self.save_progress.track();
