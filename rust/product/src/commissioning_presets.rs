@@ -319,6 +319,42 @@ mod tests {
     }
 
     #[test]
+    fn aioc_choices_require_compatible_usb_identity() {
+        let mut identity = cm119("  All-in-One-Cable  ");
+        assert_eq!(recommend(&identity), Some(PresetId::Aioc));
+        identity.vendor_id = 0x1209;
+        identity.product_id = 0x7388;
+        identity.product = None;
+        assert_eq!(recommend(&identity), Some(PresetId::Aioc));
+        let applicable = choices(Some(PresetId::Aioc));
+        assert_eq!(
+            applicable
+                .iter()
+                .map(|preset| preset.id)
+                .collect::<Vec<_>>(),
+            [PresetId::Aioc, PresetId::StandardUsb]
+        );
+        assert!(!applicable[0].prefer_hardware_cos);
+        identity.product_id = 0x7389;
+        identity.product = Some("SHARI".into());
+        assert_eq!(recommend(&identity), None);
+    }
+
+    #[test]
+    fn wiring_hints_keep_audio_and_serial_keying_distinct() {
+        for (product, instruction) in [
+            ("SignaLink USB", "audio-triggered PTT"),
+            ("RIGblaster Advantage", "serial RTS PTT"),
+        ] {
+            let identity = cm119(product);
+            assert_eq!(recommend(&identity), None);
+            assert!(separate_control(&identity).unwrap().contains(instruction));
+        }
+        assert_eq!(separate_control(&cm119("Unknown")), None);
+        assert_eq!(PresetId::Nhrc.wiring(), "nhrc");
+    }
+
+    #[test]
     fn documented_defaults_do_not_enable_optional_hardware_qualification() {
         let mut shari = Settings::default();
         PresetId::Shari.seed(&mut shari);
