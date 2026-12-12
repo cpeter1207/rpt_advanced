@@ -35,6 +35,7 @@ pub(super) fn radio(p: &RadioPortProfile) -> Result<abi::rptadv_radio_session_co
     };
     let rx = &p.signals.rx;
     let tx = &p.signals.tx;
+    r.tx_settle_grace_ms = u64::from(tx.settle_grace_ms);
     let sq = &rx.squelch;
     r.receive.noise_filter_profile = u32::from(sq.noise_filter == NoiseFilter::Alternate);
     r.receive.squelch_open_level = (999 - sq.level) * 32767 / 1000;

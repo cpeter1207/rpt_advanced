@@ -131,7 +131,7 @@ def test_standalone_requires_current_radio_adapters() -> None:
     control = (ROOT / "debian/control").read_text(encoding="utf-8")
     standalone = package_stanza("rpt-advanced")
     for development, runtime, minimum in (
-        ("librptadvradio-dev", "librptadvradio5", "0.1.0~alpha15"),
+        ("librptadvradio-dev", "librptadvradio5", "0.1.0~alpha16"),
         (
             "librptadv-portaudio-alsa-adapter-dev",
             "librptadv-portaudio-alsa-adapter2",

@@ -271,6 +271,14 @@ Transmit signaling options:
 | `transmit_receive_blanking_ms` | `0` | Blank receive qualification while transmitting (0–32767 ms). |
 | `transmit_off_delay_ms` | `0` | Ignore receiver activity for this interval after transmit release (0–32767 ms). |
 
+In the web console, use **Radio & Audio → TX signaling → Push-to-talk →
+Settle grace period (ms)**. The controller JSON setting is
+`signaling.ptt.timing.settle_grace_ms`, and radio-port values inherit from
+site defaults. The default is `10000` ms. Program audio skips TX settle
+when physical PTT reasserts after an unkey interval shorter than the grace
+period. The first key-up and intervals at or beyond the grace period use the
+full delay. Set the grace period to `0` to apply the delay on every key-up.
+
 For different receive and transmit CTCSS tones, enter the two lists in matching
 order. The first receive tone selects the first transmit tone, and so on.
 

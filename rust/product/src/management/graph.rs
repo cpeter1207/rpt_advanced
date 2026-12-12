@@ -959,6 +959,7 @@ mod factory_profile_tests {
             assert_eq!(effective.general.duplex_mode, duplex);
             assert_eq!(effective.signals.tx.hang_ms, hang_ms);
             assert_eq!(effective.signals.tx.settle_ms, settle_ms);
+            assert_eq!(effective.signals.tx.settle_grace_ms, 10000);
             assert_eq!(effective.signals.tx.ptt.source, SignalSource::NoActuator);
             let usb = matches!(profile, PortProfile::UsbSimplex | PortProfile::UsbRepeater);
             assert_eq!(

@@ -852,6 +852,57 @@ fn unavailable_serial_acquisition_falls_back_to_domain_correct_inherited_squelch
 }
 
 #[test]
+fn tx_settle_grace_defaults_inherits_overrides_and_warns_on_invalid_values() {
+    use rpt_advanced_core::config::resources::ResourceWarning;
+
+    for (site, local, expected, authored, invalid) in [
+        (None, None, 10000, Value::Null, false),
+        (Some(12000), None, 12000, Value::Null, false),
+        (Some(12000), Some(json!(0)), 0, json!(0), false),
+        (
+            Some(12000),
+            Some(json!(2147483647)),
+            2147483647,
+            json!(2147483647),
+            false,
+        ),
+        (Some(12000), Some(json!(-1)), 12000, Value::Null, true),
+        (None, Some(json!(2147483648_u32)), 10000, Value::Null, true),
+    ] {
+        let mut timing = json!({"settle_ms":750});
+        if let Some(grace) = local {
+            timing["settle_grace_ms"] = grace;
+        }
+        with_port(
+            &[
+                (
+                    true,
+                    Kind::TxSignaling,
+                    Some(json!({"ptt":{"timing":timing}})),
+                ),
+                (
+                    false,
+                    Kind::TxSignaling,
+                    site.map(|grace| json!({"ptt":{"timing":{"settle_grace_ms":grace}}})),
+                ),
+            ],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let effective = &profiles.port(id(2)).unwrap().signals.tx;
+                assert_eq!(effective.settle_grace_ms, expected);
+                assert_eq!(effective.settle_ms, 750);
+                let configuration = &profiles.local(id(3)).unwrap().configuration;
+                assert_eq!(configuration["ptt"]["timing"]["settle_grace_ms"], authored);
+                assert_eq!(
+                    profiles.warnings().first().map(|w| &w.warning),
+                    invalid.then_some(&ResourceWarning::InvalidValue("settle_grace_ms"))
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn emphasis_accepts_the_maximum_corner_and_inherits_after_an_invalid_override() {
     use rpt_advanced_core::config::resources::ResourceWarning;
 

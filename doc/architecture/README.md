@@ -137,6 +137,9 @@ adapter DSOs provide playout buffering, clock-rate recovery, and edge conversion
 The native radio transmit callback returns PTT and CTCSS enable separately; its
 activity policy remains in the controller, as specified by
 [ADR 0042](decisions/0042-activity-scoped-ctcss-encode.md).
+The shared radio playout owner measures the TX settle grace from applied
+physical PTT at the native frame clock. Both controller hosts pass the
+resolved policy through the sized radio session configuration.
 Before either incoming or outgoing peer media starts, the product binds it to
 its node's existing radio lease. The Asterisk host forwards this control-only
 operation through the acknowledged `RadioPlusAdvanced` link-attachment option;

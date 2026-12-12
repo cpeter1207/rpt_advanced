@@ -54,15 +54,22 @@ impl RadioPreparationApi {
             let handle = owned(status, raw, field)?;
             // SAFETY: the unique handle and retained callbacks belong to the same provider.
             let resolved = unsafe { ResolvedRadio::from_prepared(handle, self.product.resolved) };
-            Ok(PreparedStation {
+            let prepared = PreparedStation {
                 resolved,
                 product: self.product.clone(),
                 id: p.id,
                 controller: super::ControllerRadioPolicy::from_profile(p),
-            })
+            };
+            if prepared.read_radio(|_, radio| radio.tx_settle_grace_ms)?
+                != u64::from(p.signals.tx.settle_grace_ms)
+            {
+                return Err(PreparationError::Incompatible);
+            }
+            Ok(prepared)
         })
     }
 }
+
 impl PreparedStation {
     /// Borrow this exact provider and prepared owner through the synchronous host call.
     pub(crate) fn binding_request(
@@ -125,14 +132,28 @@ impl PreparedStation {
             })
             .map_err(|_| PreparationError::Incompatible)
     }
+    /// Read a typed radio request only after the provider confirms the current sized record.
+    fn read_radio<T>(
+        &self,
+        mut read: impl FnMut(&abi::UrpNativeStationConfig, &abi::rptadv_radio_session_config) -> T,
+    ) -> Result<T> {
+        let mut result = None;
+        self.visit(|station| {
+            let radio = station.radio;
+            // SAFETY: the provider lends the size field even when it omits the tail.
+            if !radio.is_null()
+                && unsafe { ptr::addr_of!((*radio).struct_size).read() }
+                    >= size_of::<abi::rptadv_radio_session_config>() as u32
+            {
+                // SAFETY: the admitted size covers the complete ABI record for this visit.
+                result = Some(read(station, unsafe { &*radio }));
+            }
+        })?;
+        result.ok_or(PreparationError::Incompatible)
+    }
     /// Copy physical identity and timing from the accepted SDK object.
     pub fn inspect(&self) -> Result<StationInspection> {
-        let mut result = None;
-        self.visit(|s| {
-            // SAFETY: nested radio and byte spans are supplied by the matched SDK for this visit only.
-            let Some(r) = (unsafe { s.radio.as_ref() }) else {
-                return;
-            };
+        self.read_radio(|s, r| {
             let bytes = |data: *const u8, n: u32| -> Option<String> {
                 if n == 0 || data.is_null() {
                     return None;
@@ -142,15 +163,14 @@ impl PreparedStation {
                     .ok()
                     .map(str::to_owned)
             };
-            result = Some(StationInspection {
+            StationInspection {
                 device_identifier: bytes(s.device_identifier, s.device_identifier_length),
                 usb_serial: bytes(s.usb_serial, s.usb_serial_length),
                 receive_on_delay_blocks: r.qualification.rx_on_delay_blocks,
                 settle_ms: r.transmit.tx_settle_time_ms,
                 full_duplex: r.qualification.radio_duplex != 0,
-            });
-        })?;
-        result.ok_or(PreparationError::Incompatible)
+            }
+        })
     }
     /// Create an independent negotiated-rate graph from the retained station's selected peer profile.
     pub fn prepare_peer(&self, rate: u32, frames: u32) -> Result<PreparedPeer> {
@@ -176,7 +196,7 @@ mod tests {
     use rpt_advanced_core::config::resources::candidate::ResourceKind;
     use serde_json::json;
 
-    unsafe extern "C" fn visit<const WITH_RADIO: bool>(
+    unsafe extern "C" fn visit<const RADIO_SIZE: u32, const GRACE_MS: u64>(
         _: *const c_void,
         sink: abi::UrpNativeConfigurationSink,
         context: *mut c_void,
@@ -184,10 +204,12 @@ mod tests {
         // SAFETY: these native request records have only scalar and nullable pointer fields.
         let mut request: abi::UrpNativeStationConfig = unsafe { std::mem::zeroed() };
         let mut radio: abi::rptadv_radio_session_config = unsafe { std::mem::zeroed() };
+        radio.struct_size = RADIO_SIZE;
         radio.qualification.radio_duplex = 1;
         radio.qualification.rx_on_delay_blocks = 2;
         radio.transmit.tx_settle_time_ms = 73;
-        if WITH_RADIO {
+        radio.tx_settle_grace_ms = GRACE_MS;
+        if RADIO_SIZE != 0 {
             request.radio = &radio;
         }
         request.device_identifier_length = 4;
@@ -198,18 +220,34 @@ mod tests {
     }
 
     #[test]
-    fn station_inspection_requires_radio_but_can_omit_a_device_identifier() {
+    fn station_preparation_requires_provider_readback_of_the_tx_settle_grace() {
+        const FULL: u32 = size_of::<abi::rptadv_radio_session_config>() as u32;
+        const LEGACY: u32 =
+            std::mem::offset_of!(abi::rptadv_radio_session_config, tx_settle_grace_ms) as u32;
         let config = station::prepare(
             &[(LOCAL, "1000", json!({}))],
-            &[(
-                LOCAL,
-                ResourceKind::Interface,
-                "",
-                json!({"audio":{"device_identifier":"usb"}}),
-            )],
+            &[
+                (
+                    LOCAL,
+                    ResourceKind::Interface,
+                    "",
+                    json!({"audio":{"device_identifier":"usb"}}),
+                ),
+                (
+                    LOCAL,
+                    ResourceKind::TxSignaling,
+                    "",
+                    json!({"ptt":{"timing":{"settle_grace_ms":12000}}}),
+                ),
+            ],
         );
         let profile = config.runtime().radio.port(LOCAL.parse().unwrap()).unwrap();
-        for (with_radio, inspect) in [(false, visit::<false> as _), (true, visit::<true> as _)] {
+        for (inspect, accepted) in [
+            (visit::<0, 12000> as _, false),
+            (visit::<LEGACY, 12000> as _, false),
+            (visit::<FULL, 10000> as _, false),
+            (visit::<FULL, 12000> as _, true),
+        ] {
             // SAFETY: the fixture overrides only the synchronous, read-only visit.
             let api = unsafe {
                 RadioPreparationApi::fixture_descriptors(|table, _| {
@@ -217,11 +255,10 @@ mod tests {
                 })
             }
             .unwrap();
-            let prepared = api.prepare_station(profile, "6").unwrap();
-            let result = prepared.inspect();
-            if with_radio {
+            let prepared = api.prepare_station(profile, "6");
+            if accepted {
                 assert_eq!(
-                    result,
+                    prepared.unwrap().inspect(),
                     Ok(StationInspection {
                         device_identifier: None,
                         usb_serial: Some("serial-fixture".into()),
@@ -231,7 +268,7 @@ mod tests {
                     })
                 );
             } else {
-                assert_eq!(result, Err(PreparationError::Incompatible));
+                assert!(matches!(prepared, Err(PreparationError::Incompatible)));
             }
         }
     }
