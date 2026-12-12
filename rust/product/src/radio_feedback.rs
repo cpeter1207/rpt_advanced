@@ -280,6 +280,19 @@ mod tests {
             // SAFETY: the initialized fixture lends a complete released prefix.
             unsafe { PhysicalTransmit::read_commissioning(wire, 20, allow_cached_gpio) }
         };
+        // SAFETY: the provider can report that no feedback record is available yet.
+        assert_eq!(
+            unsafe { PhysicalTransmit::read_commissioning(ptr::null(), 20, true) },
+            (None, false)
+        );
+        wire.flags &= !abi::URP_RADIO_FEEDBACK_SERVICE_VALID;
+        let (rendered_only, idle) = read(&wire, true);
+        assert_eq!(rendered_only.unwrap().rendered, Some(false));
+        assert!(
+            !idle,
+            "an idle render does not confirm completed GPIO service"
+        );
+        wire.flags |= abi::URP_RADIO_FEEDBACK_SERVICE_VALID;
         let (observed, idle) = read(&wire, true);
         assert!(idle);
         assert_eq!(observed.unwrap().serviced, None);

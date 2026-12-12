@@ -633,6 +633,7 @@ mod factory_profile_tests {
                 kind: Kind::Metadata,
             })
             .unwrap();
+        assert!(graph.section_fields(metadata).unwrap().is_empty());
         graph
             .replace(
                 metadata,

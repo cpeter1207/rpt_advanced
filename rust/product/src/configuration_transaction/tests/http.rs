@@ -240,12 +240,23 @@ impl Runtime for RuntimeFixture {
         &self,
         selection: &commissioning_fixture::Selection,
     ) -> Result<commissioning_fixture::PortHardware, Fault> {
-        let hardware = Self::commissioning_hardware();
+        let mut hardware = Self::commissioning_hardware();
         match selection {
             commissioning_fixture::Selection::Discovered {
                 interface_id,
                 preset: None,
             } if *interface_id == hardware.selected.id => Ok(hardware),
+            commissioning_fixture::Selection::Discovered {
+                interface_id,
+                preset: Some(commissioning_fixture::PresetId::AllScanRadioless),
+            } if *interface_id == hardware.selected.id => {
+                let selected = &mut hardware.selected;
+                selected.selected_preset = Some(commissioning_fixture::PresetId::AllScanRadioless);
+                selected.capabilities.dsp_squelch = false;
+                selected.capabilities.ptt = false;
+                selected.capabilities.cos = true;
+                Ok(hardware)
+            }
             commissioning_fixture::Selection::Existing { .. } => Ok(hardware),
             _ => Err(Fault::Missing),
         }

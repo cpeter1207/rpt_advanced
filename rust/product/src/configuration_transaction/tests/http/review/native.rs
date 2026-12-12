@@ -3569,6 +3569,8 @@ mod phone_positive;
 pub(super) use phone_positive::positive_phone;
 #[path = "native_managed_asl.rs"]
 pub(super) mod managed_asl;
+#[path = "native_managed_commissioning.rs"]
+pub(super) mod managed_commissioning;
 #[path = "native_managed_echo.rs"]
 pub(super) mod managed_echo;
 #[path = "native_operator_dtmf.rs"]

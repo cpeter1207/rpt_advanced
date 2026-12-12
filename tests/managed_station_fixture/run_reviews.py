@@ -20,6 +20,7 @@ CASES = (
     MANAGED_CASE,
     "standalone-private-pending",
     "standalone-operator-dtmf",
+    "standalone-managed-commissioning",
     "standalone-managed-asl-activation",
     "standalone-managed-asl-originate",
     "standalone-managed-asl-permanent",

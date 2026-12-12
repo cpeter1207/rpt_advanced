@@ -3874,6 +3874,7 @@ pub(super) fn run(
         "maintenance-lease" => scenario.serve(inputs(), maintenance::read),
         "native-maintenance-session" => native::run(&mut scenario, case),
         "standalone-operator-dtmf" => native::operator_dtmf::run(&scenario),
+        "standalone-managed-commissioning" => native::managed_commissioning::run(&scenario),
         "poll" => scenario.serve(inputs(), |c, rt| poll(c, fixture, rt)),
         "asterisk-managed" | "asterisk-private-pending" => {
             native::asterisk(&scenario, case == "asterisk-private-pending")

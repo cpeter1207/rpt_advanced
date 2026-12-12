@@ -7,18 +7,26 @@ use crate::{
     services::HostServices,
 };
 use rpt_advanced_core::config::resources::candidate::ResourceKind;
+use std::sync::atomic::AtomicPtr;
 
 #[derive(Default)]
 struct Driver {
     staged: AtomicU32,
+    keyed_stages: AtomicU32,
+    callbacks: AtomicPtr<Callbacks>,
     hold_quiescence: AtomicBool,
 }
 
 unsafe extern "C" fn stage(context: *mut c_void, _: *mut c_void, _: *const c_void) -> i32 {
     // SAFETY: the fixture keeps its driver alive through every native station operation.
-    unsafe { &*context.cast::<Driver>() }
-        .staged
-        .fetch_add(1, Ordering::AcqRel);
+    let driver = unsafe { &*context.cast::<Driver>() };
+    driver.staged.fetch_add(1, Ordering::AcqRel);
+    // SAFETY: a test publishing this pointer retains the callback owner throughout staging.
+    if let Some(callbacks) = unsafe { driver.callbacks.load(Ordering::Acquire).as_ref() }
+        && callbacks.drive.active(callbacks.now()) == Some(TestDrive::CtcssReference)
+    {
+        driver.keyed_stages.fetch_add(1, Ordering::AcqRel);
+    }
     0
 }
 
@@ -208,6 +216,59 @@ fn commissioning_native_stop_clears_the_reference_and_receive_probe() {
     assert!(!owner.temporary);
     assert_eq!(owner.callbacks.probe_request.load(Ordering::Acquire), 0);
     assert!(driver.staged.load(Ordering::Acquire) >= 4);
+    host.close_commissioning().unwrap();
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn commissioning_native_updates_keyed_ctcss_and_dekeys_on_device_mismatch() {
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let driver = Driver::default();
+    let (mut host, session, mut profile) = begin(&driver);
+    provider_idle(&host);
+    let started = host
+        .input_commissioning(session, Input::Test(TestSignal::Signaling), None)
+        .unwrap();
+    assert_eq!(render(&host), (1, 1, true));
+    let settings = Settings {
+        tx_signaling_level_dbfs: -17.5,
+        ..started.settings
+    };
+    profile.settings.signals.tx.ctcss.level_dbfs = settings.tx_signaling_level_dbfs;
+    let owner = host.commissioning.as_ref().unwrap();
+    driver.callbacks.store(
+        ptr::from_ref(owner.callbacks.as_ref()).cast_mut(),
+        Ordering::Release,
+    );
+    let updated = host
+        .input_commissioning(
+            session,
+            Input::Settings(settings.clone()),
+            Some(profile.clone()),
+        )
+        .unwrap();
+    driver.callbacks.store(ptr::null_mut(), Ordering::Release);
+    assert_eq!(driver.keyed_stages.load(Ordering::Acquire), 1);
+    assert_eq!(updated.settings, settings);
+    assert_eq!(render(&host), (1, 1, true));
+    let owner = host.commissioning.as_ref().unwrap();
+    assert_eq!(owner.profile, profile);
+    assert!(owner.temporary);
+
+    let mut wrong_device = profile.clone();
+    wrong_device.settings.interface.audio.device_identifier = "another-device".into();
+    let settings = Settings {
+        rx_gain_db: -1.0,
+        ..settings
+    };
+    assert!(matches!(
+        host.input_commissioning(session, Input::Settings(settings), Some(wrong_device)),
+        Err(RuntimeError::Rejected)
+    ));
+    assert_eq!(render(&host), (0, 0, false));
+    assert_eq!(host.commissioning.as_ref().unwrap().profile, profile);
     host.close_commissioning().unwrap();
     assert!(host.fixture_stop(20));
 }

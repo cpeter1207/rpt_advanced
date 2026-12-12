@@ -3,10 +3,10 @@ use super::*;
 use crate::management::access::{Access, AccessProvisioning};
 use std::{io::Read, os::unix::net::UnixListener};
 
-const ACCOUNT: &str = "aa1d1fa8-0dd6-408e-a6a9-497c4c6de40a";
+pub(super) const ACCOUNT: &str = "aa1d1fa8-0dd6-408e-a6a9-497c4c6de40a";
 const COLLECTION: &str = "/api/v1/commissioning/";
 
-fn broker(listener: UnixListener, stopping: &AtomicBool) {
+pub(super) fn broker(listener: UnixListener, stopping: &AtomicBool) {
     while !stopping.load(Ordering::Acquire) {
         let Ok((mut connection, _)) = listener.accept() else {
             thread::sleep(Duration::from_millis(1));
@@ -97,6 +97,60 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             let rejected = send("POST", COLLECTION, None, Some(selection));
             assert_eq!(rejected.code, status, "{}", rejected.body);
         }
+
+        let monitor = send(
+            "POST",
+            COLLECTION,
+            None,
+            Some(json!({
+                "interface_id":selector, "preset":"all_scan_radioless",
+            })),
+        );
+        assert_eq!(monitor.code, 201, "{}", monitor.body);
+        assert_eq!(monitor.body["settings"]["mode"], "simplex");
+        assert_eq!(monitor.body["settings"]["cos_source"], "hardware");
+        let monitor_path = &monitor.headers["location"];
+        let monitor_etag = &monitor.headers["etag"];
+        for command in [
+            json!({"action":"measure", "kind":"noise"}),
+            json!({"action":"measure", "kind":"squelch"}),
+            json!({"action":"settings", "settings":{"rx_tone_family":"ctcss"}}),
+            json!({"action":"settings", "settings":{"tx_tone_family":"dcs"}}),
+            json!({"action":"settings", "settings":{"mode":"simplex_repeater"}}),
+        ] {
+            let rejected = send("POST", monitor_path, Some(monitor_etag), Some(command));
+            assert_eq!(rejected.code, 422, "{}", rejected.body);
+        }
+        let microphone = send(
+            "POST",
+            monitor_path,
+            Some(monitor_etag),
+            Some(json!({
+                "action":"measure", "kind":"voice",
+            })),
+        );
+        assert_eq!(microphone.code, 200, "{}", microphone.body);
+        assert_eq!(microphone.body["result"]["kind"], "voice");
+        assert_eq!(
+            send(
+                "DELETE",
+                monitor_path,
+                Some(&microphone.headers["etag"]),
+                None
+            )
+            .code,
+            204
+        );
+        assert_eq!(
+            runtime
+                .commissioning_measurements
+                .lock()
+                .unwrap()
+                .drain(..)
+                .collect::<Vec<_>>(),
+            [(commissioning_fixture::Measurement::Voice, false)],
+        );
+
         let opened = send(
             "POST",
             COLLECTION,
