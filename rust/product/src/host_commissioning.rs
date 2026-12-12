@@ -7,7 +7,9 @@ use crate::{
         MeasurementState, Observations, PortHardware, Reading, ResultStatus, Selection, Settings,
         TestSignal, ToneFamily,
     },
-    commissioning_calibration::{ctcss_gain_delta, fit_dtmf, voice_gain_delta},
+    commissioning_calibration::{
+        ctcss_gain_delta, fit_dtmf, fit_voice_gain, shifted_speech_levels,
+    },
     commissioning_hardware, commissioning_presets, commissioning_sa818,
     lifecycle::Engine,
     radio_feedback::{FRESH_MS, PhysicalTransmit},
@@ -199,6 +201,22 @@ struct ReceiveProbe {
 }
 
 impl ReceiveProbe {
+    fn new(events: Producer<(u64, ProbeEvent)>, pcm: Producer<ProbePcm>) -> Self {
+        Self {
+            epochs: 0,
+            keyed: None,
+            voiced: false,
+            sent_speech: false,
+            speech: SpeechCapture::new(),
+            detector: DtmfDetector::new(false).ok(),
+            adjusted: vec![0.0; MAXIMUM_FRAMES].into_boxed_slice(),
+            events,
+            pcm,
+            count: 0,
+            peak: 0.0,
+        }
+    }
+
     fn observe(&mut self, request: u64, keyed: bool, samples: &[f32], dtmf_gain: f32, now: u64) {
         if self.epochs != request {
             self.epochs = request;
@@ -212,6 +230,7 @@ impl ReceiveProbe {
                 detector.process(false, &mut [], |_| {});
             }
         }
+        let previous_keyed = self.keyed;
         if request != 0
             && self.keyed != Some(keyed)
             && self
@@ -223,14 +242,17 @@ impl ReceiveProbe {
         }
         match request & 3 {
             VOICE_CAPTURE if !self.sent_speech => {
-                if keyed {
+                if keyed && (self.voiced || previous_keyed == Some(false)) {
                     self.voiced = true;
                     self.speech.observe(samples);
                 }
-                if self.voiced && (!keyed || self.speech.is_full()) {
-                    self.sent_speech = true;
+                if self.voiced && !keyed {
                     if let Some(levels) = self.speech.levels() {
+                        self.sent_speech = true;
                         let _ = self.events.push((request, ProbeEvent::Speech(levels)));
+                    } else {
+                        self.voiced = false;
+                        self.speech.clear();
                     }
                 }
             }
@@ -470,6 +492,7 @@ struct Check {
     clipped: bool,
     adjusted: bool,
     idle_cos: Option<bool>,
+    fallback_cos: bool,
     ctcss_lock_at: Option<u64>,
     ctcss_peak: Option<f64>,
     passed: bool,
@@ -498,10 +521,47 @@ impl Check {
             clipped: false,
             adjusted: false,
             idle_cos: None,
+            fallback_cos: false,
             ctcss_lock_at: None,
             ctcss_peak: None,
             passed: false,
         }
+    }
+
+    fn supports_carrier_fallback(&self, now: u64) -> bool {
+        !self.passed
+            && match self.kind {
+                Measurement::Noise => self.noise_peak.is_some() || now >= self.expires,
+                Measurement::Squelch => now >= self.expires,
+                _ => false,
+            }
+    }
+
+    fn observe_carrier(&mut self, keyed: bool, at: u64) {
+        self.carrier = Some((keyed, at));
+        if self.kind == Measurement::Voice && !keyed {
+            self.transitions = 1;
+        }
+    }
+
+    fn prepare_voice_gain(&mut self, now: u64, current_gain: f64) -> Option<f64> {
+        let levels = self.speech?;
+        self.adjusted = true;
+        if self.clipped || self.original_clips.is_none() || now >= self.expires {
+            return None;
+        }
+        let gain = fit_voice_gain(levels, current_gain)?;
+        if gain == current_gain {
+            self.passed = true;
+        }
+        Some(gain)
+    }
+
+    fn apply_voice_gain(&mut self, delta: f64) {
+        self.speech = self
+            .speech
+            .map(|levels| shifted_speech_levels(levels, delta));
+        self.passed = true;
     }
 
     fn observe_dsp_squelch(&mut self, open: Option<bool>, now: u64) -> bool {
@@ -540,10 +600,13 @@ impl Check {
                 1 => KeyRadio,
                 _ => UnkeyRadio,
             },
+            Measurement::Voice if self.transitions == 0 => WaitForIdle,
             Measurement::Voice => match self.carrier {
                 None => WaitForIdle,
                 Some((false, _)) => KeyRadio,
-                Some((true, began)) if now.saturating_sub(began) < 3_000 => RecordVoice,
+                Some((true, began)) if now.saturating_sub(began) < SpeechCapture::DURATION_MS => {
+                    RecordVoice
+                }
                 Some((true, _)) => UnkeyRadio,
             },
             Measurement::Dtmf | Measurement::DtmfFull => match self.carrier {
@@ -614,6 +677,9 @@ fn tune_receive(profile: &mut RadioPortProfile, kind: Measurement, cos_inverted:
                 rx.squelch.binding.inverted = false;
                 rx.squelch.binding.pins.clear();
                 p.rx_audio.deemphasis.enabled = true;
+            } else if kind == Measurement::Voice {
+                // The probe uses the ordinary receive gain with optional dynamics bypassed.
+                p.processing.local = None;
             }
             rx.ctcss.enabled = false;
             rx.dcs.enabled = false;
@@ -733,7 +799,7 @@ impl ProvisionalRadio {
                 .filter(|check| check.token == token)
             {
                 match observation {
-                    ProbeEvent::Carrier { keyed, at } => check.carrier = Some((keyed, at)),
+                    ProbeEvent::Carrier { keyed, at } => check.observe_carrier(keyed, at),
                     ProbeEvent::Speech(levels) => check.speech = Some(levels),
                     ProbeEvent::Noise(peak) => check.noise_peak = Some(peak),
                     ProbeEvent::DtmfComplete => check.dtmf_complete = true,
@@ -841,6 +907,12 @@ impl ProvisionalRadio {
                 observations.deemphasized_peak_dbfs = check.noise_peak.and_then(level_dbfs);
                 observations.adc_clipped = check.original_clips.map(|_| check.clipped);
             }
+            if let Some(levels) = check.speech {
+                observations.voice_peak_dbfs = levels.peak_dbfs;
+                observations.voice_rms_dbfs = levels.rms_dbfs;
+                observations.voice_lufs = levels.lufs;
+                observations.adc_clipped = check.original_clips.map(|_| check.clipped);
+            }
             check.passed |= now < check.expires
                 && now.saturating_sub(check.started) >= FRESH_MS
                 && match check.kind {
@@ -911,20 +983,7 @@ impl ProvisionalRadio {
                         }
                         check.transitions == 3 && check.original_clips.is_some() && !check.clipped
                     }
-                    Measurement::Voice => {
-                        if let Some(levels) = check.speech {
-                            observations.voice_peak_dbfs = levels.peak_dbfs;
-                            observations.voice_rms_dbfs = levels.rms_dbfs;
-                            observations.voice_lufs = levels.lufs;
-                            !check.clipped
-                                && voice_gain_delta(levels).is_some_and(|delta| {
-                                    levels.peak_dbfs.is_some_and(|peak| peak <= -10.5)
-                                        && delta.abs() <= 0.1
-                                })
-                        } else {
-                            false
-                        }
-                    }
+                    Measurement::Voice => false,
                     Measurement::Dtmf => {
                         !check.clipped
                             && check.dtmf_complete
@@ -944,7 +1003,7 @@ impl ProvisionalRadio {
             let state = if check.passed {
                 MeasurementState::Passed
             } else if now >= check.expires
-                || check.speech.is_some()
+                || (check.speech.is_some() && check.adjusted)
                 || check.noise_peak.is_some()
                 || check.dtmf_complete
             {
@@ -955,7 +1014,8 @@ impl ProvisionalRadio {
             ResultStatus {
                 kind: check.kind,
                 state,
-                prompt: (state == MeasurementState::Running).then(|| check.prompt(now)),
+                prompt: (state == MeasurementState::Running && check.speech.is_none())
+                    .then(|| check.prompt(now)),
                 received: check.digits.iter().map(char::to_string).collect(),
             }
         });
@@ -1030,7 +1090,11 @@ impl ProvisionalRadio {
     fn calibration(&mut self, now: u64) -> Option<(Settings, RadioPortProfile)> {
         let check = self.measurement.as_mut()?;
         if check.adjusted
-            || (check.clipped && !matches!(check.kind, Measurement::Cos | Measurement::Squelch))
+            || (check.clipped
+                && !matches!(
+                    check.kind,
+                    Measurement::Cos | Measurement::Squelch | Measurement::Voice
+                ))
         {
             return None;
         }
@@ -1038,8 +1102,7 @@ impl ProvisionalRadio {
         let mut profile = self.profile.clone();
         match check.kind {
             Measurement::Voice => {
-                let delta = voice_gain_delta(check.speech?)?;
-                settings.rx_gain_db = (settings.rx_gain_db + delta).clamp(-30.0, 30.0);
+                settings.rx_gain_db = check.prepare_voice_gain(now, settings.rx_gain_db)?;
                 profile.settings.rx_audio.input_gain_db = settings.rx_gain_db;
             }
             Measurement::Ctcss if settings.rx_ctcss_source == setup::CtcssSource::Dsp => {
@@ -1065,6 +1128,15 @@ impl ProvisionalRadio {
             Measurement::Cos if check.passed => {
                 let inverted = settings.cos_inverted ^ check.idle_cos?;
                 self.hardware_cos_inversion = Some(inverted);
+                if check.fallback_cos {
+                    settings.cos_source = CosSource::Hardware;
+                    settings.cos_pin = None;
+                    settings.deemphasis = false;
+                    let binding = &mut profile.settings.signals.rx.squelch.binding;
+                    binding.source = SignalSource::SoundChipGpio;
+                    binding.pins.clear();
+                    profile.settings.rx_audio.deemphasis.enabled = false;
+                }
                 if settings.cos_source != CosSource::Dsp {
                     settings.cos_inverted = inverted;
                     profile.settings.signals.rx.squelch.binding.inverted = inverted;
@@ -1556,19 +1628,7 @@ impl Host {
             ptt_idle_ms: AtomicU64::new(0),
             cached_gpio_service: profile.interface.audio.backend == AudioBackend::SoundChip
                 && profile.signals.tx.ptt.source == SignalSource::SoundChipGpio,
-            probe: UnsafeCell::new(ReceiveProbe {
-                epochs: 0,
-                keyed: None,
-                voiced: false,
-                sent_speech: false,
-                speech: SpeechCapture::new(),
-                detector: DtmfDetector::new(false).ok(),
-                adjusted: vec![0.0; MAXIMUM_FRAMES].into_boxed_slice(),
-                events: events_send,
-                pcm: pcm_send,
-                count: 0,
-                peak: 0.0,
-            }),
+            probe: UnsafeCell::new(ReceiveProbe::new(events_send, pcm_send)),
             probe_request: AtomicU64::new(0),
             probe_after: AtomicU64::new(0),
             probe_until: AtomicU64::new(0),
@@ -1711,19 +1771,21 @@ impl Host {
                 detector_multiplier(settings.dtmf_gain_db),
                 Ordering::Release,
             );
+            let voice_gain_delta = settings.rx_gain_db - owner.settings.rx_gain_db;
             owner.settings = settings;
             owner.profile = profile;
-            if kind == Measurement::Dtmf {
-                let check = owner.measurement.as_mut().expect("active probe");
+            let check = owner.measurement.as_mut().expect("active probe");
+            if kind == Measurement::Voice {
+                check.apply_voice_gain(voice_gain_delta);
+            } else if kind == Measurement::Dtmf {
                 check.passed = true;
                 check.digits = vec!['1', 'A', 'D', '*'];
             }
-        } else if kind == Measurement::Squelch
-            && owner
-                .measurement
-                .as_ref()
-                .is_some_and(|check| !check.passed && now >= check.expires)
-            && self.restore_commissioning_profile().is_err()
+        } else if owner.measurement.as_ref().is_some_and(|check| match kind {
+            Measurement::Squelch => !check.passed && now >= check.expires,
+            Measurement::Cos => check.passed || now >= check.expires,
+            _ => false,
+        }) && self.restore_commissioning_profile().is_err()
         {
             self.commissioning.as_mut().expect("retained owner").closing = true;
         }
@@ -1806,6 +1868,12 @@ impl Host {
                 if kind == Measurement::Cos && !owner.hardware.selected.capabilities.cos {
                     return Err(RuntimeError::Unavailable);
                 }
+                let fallback_cos = kind == Measurement::Cos
+                    && owner.settings.cos_source == CosSource::Dsp
+                    && owner
+                        .measurement
+                        .as_ref()
+                        .is_some_and(|check| check.supports_carrier_fallback(now));
                 let baseline = owner.profile.clone();
                 let mut profile = baseline.clone();
                 tune_receive(&mut profile, kind, owner.settings.cos_inverted);
@@ -1837,7 +1905,9 @@ impl Host {
                     .radio
                     .physical_status_raw()
                     .map(|status| status.input_clip_sample_count);
-                owner.measurement = Some(Check::new(kind, started, expires, token, original_clips));
+                let mut check = Check::new(kind, started, expires, token, original_clips);
+                check.fallback_cos = fallback_cos;
+                owner.measurement = Some(check);
                 owner
                     .callbacks
                     .probe_after
@@ -2114,16 +2184,121 @@ mod tests {
     }
 
     #[test]
+    fn commissioning_hardware_fallback_requires_an_inconclusive_receiver_check() {
+        let mut check = Check::new(Measurement::Noise, 0, 1_000, 4, Some(0));
+        assert!(!check.supports_carrier_fallback(999));
+        assert!(check.supports_carrier_fallback(1_000));
+        check.noise_peak = Some(0.5);
+        assert!(check.supports_carrier_fallback(900));
+        check.passed = true;
+        assert!(!check.supports_carrier_fallback(1_000));
+
+        let mut check = Check::new(Measurement::Squelch, 0, 1_000, 8, Some(0));
+        assert!(!check.supports_carrier_fallback(999));
+        assert!(check.supports_carrier_fallback(1_000));
+        check.passed = true;
+        assert!(!check.supports_carrier_fallback(1_000));
+    }
+
+    #[test]
     fn voice_guidance_waits_for_receiver_pcm_and_requests_release_after_three_seconds() {
         use MeasurementPrompt::*;
 
         let mut check = Check::new(Measurement::Voice, 0, 12_000, 5, Some(0));
         assert_eq!(check.prompt(0), WaitForIdle);
-        check.carrier = Some((false, 100));
+        check.observe_carrier(true, 50);
+        assert_eq!(check.prompt(50), WaitForIdle);
+        check.observe_carrier(false, 100);
         assert_eq!(check.prompt(100), KeyRadio);
-        check.carrier = Some((true, 200));
+        check.observe_carrier(true, 200);
         assert_eq!(check.prompt(3_199), RecordVoice);
         assert_eq!(check.prompt(3_200), UnkeyRadio);
+    }
+
+    #[test]
+    fn voice_capture_waits_for_a_new_carrier_and_reports_only_after_release() {
+        let (events, mut received) = RingBuffer::new(16);
+        let (pcm, _) = RingBuffer::new(1);
+        let mut probe = ReceiveProbe::new(events, pcm);
+        let samples: [f32; 480] = std::array::from_fn(|sample| {
+            (std::f32::consts::TAU * sample as f32 / 48.0).sin() * 0.1
+        });
+        let token = VOICE_CAPTURE | 4;
+        for frame in 0..300 {
+            probe.observe(token, true, &samples, 1.0, frame * 10);
+        }
+        probe.observe(token, false, &samples, 1.0, 3_000);
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Carrier { keyed: true, .. }
+        ));
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Carrier { keyed: false, .. }
+        ));
+        assert!(received.pop().is_err());
+
+        probe.observe(token, true, &samples, 1.0, 3_010);
+        probe.observe(token, false, &samples, 1.0, 3_020);
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Carrier { keyed: true, .. }
+        ));
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Carrier { keyed: false, .. }
+        ));
+        assert!(received.pop().is_err());
+
+        for frame in 0..320 {
+            probe.observe(token, true, &samples, 1.0, 3_040 + frame * 10);
+        }
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Carrier { keyed: true, .. }
+        ));
+        assert!(received.pop().is_err());
+        probe.observe(token, false, &samples, 1.0, 6_240);
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Carrier { keyed: false, .. }
+        ));
+        assert!(matches!(received.pop().unwrap().1, ProbeEvent::Speech(_)));
+    }
+
+    #[test]
+    fn clean_voice_calibration_passes_after_the_retained_gain_is_updated() {
+        let levels = SpeechLevels {
+            peak_dbfs: Some(-18.0),
+            rms_dbfs: Some(-28.0),
+            lufs: Some(-27.0),
+        };
+        let mut check = Check::new(Measurement::Voice, 0, 12_000, 5, Some(0));
+        assert_eq!(check.prepare_voice_gain(3_000, 0.0), None);
+        check.speech = Some(levels);
+        assert_eq!(check.prepare_voice_gain(3_200, 0.0), Some(4.0));
+        assert!(!check.passed);
+        check.apply_voice_gain(4.0);
+        assert!(check.passed);
+        let corrected = check.speech.unwrap();
+        assert_eq!(corrected.peak_dbfs, Some(-14.0));
+        assert_eq!(corrected.rms_dbfs, Some(-24.0));
+        assert_eq!(corrected.lufs, Some(-23.0));
+
+        for (clips, clipped, expired) in [
+            (None, false, false),
+            (Some(0), true, false),
+            (Some(0), false, true),
+        ] {
+            let mut check = Check::new(Measurement::Voice, 0, 12_000, 5, clips);
+            check.speech = Some(levels);
+            check.clipped = clipped;
+            assert_eq!(
+                check.prepare_voice_gain(if expired { 12_000 } else { 3_200 }, 0.0),
+                None
+            );
+            assert!(!check.passed);
+        }
     }
 
     #[test]

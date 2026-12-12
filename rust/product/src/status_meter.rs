@@ -288,19 +288,22 @@ pub(crate) struct SpeechLevels {
 /// BS.1770 integrated mono speech without retaining PCM. The callback
 /// accumulates 100 ms energy blocks and the controller reads the gated result.
 pub(crate) struct SpeechCapture {
-    weighted_blocks: [f64; 120],
+    weighted_blocks: [f64; SPEECH_BLOCKS],
     weight: KWeight,
     frames: usize,
     peak: f64,
     square_sum: f64,
 }
 
+const SPEECH_BLOCKS: usize = 30;
+
 impl SpeechCapture {
     const BLOCK: usize = NATIVE_RATE as usize / 10;
+    pub(crate) const DURATION_MS: u64 = SPEECH_BLOCKS as u64 * 100;
 
     pub(crate) fn new() -> Self {
         Self {
-            weighted_blocks: [0.0; 120],
+            weighted_blocks: [0.0; SPEECH_BLOCKS],
             weight: KWeight::new(NATIVE_RATE),
             frames: 0,
             peak: 0.0,
@@ -328,12 +331,9 @@ impl SpeechCapture {
         }
     }
 
-    pub(crate) fn is_full(&self) -> bool {
-        self.frames == self.weighted_blocks.len() * Self::BLOCK
-    }
-
     pub(crate) fn levels(&self) -> Option<SpeechLevels> {
-        if self.frames < 4 * Self::BLOCK {
+        // Allow for PTT and callback block alignment around the three-second prompt.
+        if self.frames < (SPEECH_BLOCKS - 2) * Self::BLOCK {
             return None;
         }
         let windows = self.weighted_blocks[..self.frames / Self::BLOCK]
