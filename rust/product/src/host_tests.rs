@@ -27,7 +27,7 @@ use rpt_advanced_core::{
 use std::{ffi::c_void, path::Path, ptr, sync::Barrier, time::Duration};
 
 unsafe extern "C" fn reaper() {}
-fn media() -> NativeMediaPreparer {
+pub(super) fn media() -> NativeMediaPreparer {
     unsafe {
         NativeMediaPreparer::from_descriptors(
             rptadv_file_adapter::rptadv_file_adapter_descriptor().cast(),

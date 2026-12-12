@@ -792,6 +792,25 @@ mod factory_profile_tests {
         .unwrap();
         tx.insert("output_b_assignment".into(), json!("composite"));
         assert_eq!(graph.section_fields(audio).unwrap(), tx);
+
+        settings.mode = Mode::SimplexRepeater;
+        settings.tone_output = ToneOutput::A;
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &settings,
+            &hardware,
+            Some(&initial),
+        )
+        .unwrap();
+        station.insert(
+            "parrot".into(),
+            json!({"enabled":true,"unlinked_only":true}),
+        );
+        assert_eq!(graph.section_fields(general).unwrap(), station);
+        tx.insert("output_a_assignment".into(), json!("tone"));
+        tx.insert("output_b_assignment".into(), json!("voice"));
+        assert_eq!(graph.section_fields(audio).unwrap(), tx);
     }
 
     #[test]

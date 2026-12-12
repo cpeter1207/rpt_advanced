@@ -2805,6 +2805,172 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commissioning_persists_only_adjusted_mixers_on_a_saved_port() {
+        use crate::{
+            fixture::{self, station},
+            host::tests::{clock, media},
+            services::HostServices,
+        };
+        use rpt_advanced_core::config::resources::candidate::ResourceKind;
+        use std::sync::Mutex;
+
+        unsafe extern "C" fn mixer_control(
+            context: *mut c_void,
+            radio: *mut c_void,
+            request: *mut abi::rptadv_radio_control_v1,
+            sink: abi::rptadv_text_sink_v1,
+            sink_context: *mut c_void,
+        ) -> i32 {
+            // SAFETY: the fixture retains the request and mixer state throughout the call.
+            let control = unsafe { &mut *request };
+            if control.operation != 2 {
+                // SAFETY: the original fixture handles all other operations for this same radio.
+                return unsafe {
+                    ((*fixture::host_descriptor()).radio_control.unwrap())(
+                        context,
+                        radio,
+                        request,
+                        sink,
+                        sink_context,
+                    )
+                };
+            }
+            let Some(index) = MIXERS.iter().position(|pin| *pin == control.command.target) else {
+                return -1;
+            };
+            // SAFETY: the context points to the mixer's live Mutex<[i64; 3]>.
+            let mut levels = unsafe { &*context.cast::<Mutex<[i64; 3]>>() }
+                .lock()
+                .unwrap();
+            match control.command.command {
+                abi::URP_AST_COMMAND_GET_MIXER => control.command.value = levels[index],
+                abi::URP_AST_COMMAND_SET_MIXER => levels[index] = control.command.value,
+                _ => return -1,
+            }
+            0
+        }
+
+        let _serial = fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let initial_levels = [5_i64, 500, 620];
+        let levels = Mutex::new(initial_levels);
+        // SAFETY: the fixture descriptor is static and the replacement mixer state lives through the host.
+        let mut services = unsafe { fixture::host_descriptor().read() };
+        services.context = ptr::from_ref(&levels).cast_mut().cast();
+        services.radio_control = Some(mixer_control);
+        let services = unsafe { HostServices::open(Box::leak(Box::new(services))) }.unwrap();
+        let saved_port = station::LOCAL.parse().unwrap();
+        let configuration = station::prepare(
+            &[(station::LOCAL, "radio", json!({}))],
+            &[(
+                station::LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            )],
+        );
+        let baseline = configuration
+            .runtime()
+            .radio
+            .port(saved_port)
+            .unwrap()
+            .clone();
+        let mut host =
+            Host::fixture_start(configuration, media(), services, Instant::now(), clock()).unwrap();
+        let revision = host.radio_preparation.revision.clone().unwrap();
+        let session = "5c9bc062-0a2f-4aec-b769-669d05dacc84".parse().unwrap();
+        let hardware = hardware(
+            Interface {
+                id: "usb".into(),
+                label: "Fixture mixer".into(),
+                available: true,
+                device_identifier: "usb".into(),
+                serial: None,
+                location: None,
+                audio: Some(setup::AudioPair {
+                    alsa_card: 0,
+                    capture_index: 0,
+                    playback_index: 0,
+                    capture_channels: 1,
+                    playback_channels: 2,
+                }),
+                capabilities: Capabilities {
+                    capture_gain: true,
+                    tx_a_gain: true,
+                    tx_b_gain: true,
+                    ..Capabilities::default()
+                },
+                control_pins: Vec::new(),
+                usb_identity: None,
+                presets: Vec::new(),
+                recommended_preset: None,
+                selected_preset: None,
+                control_note: None,
+            },
+            true,
+            None,
+        );
+
+        let reading = host
+            .open_commissioning(
+                session,
+                hardware.clone(),
+                Settings::default(),
+                baseline.clone(),
+                revision.clone(),
+            )
+            .unwrap();
+        assert_eq!(reading.settings.capture_gain, Some(16));
+        assert_eq!(reading.settings.tx_a_gain, Some(500));
+        assert_eq!(reading.settings.tx_b_gain, Some(620));
+        assert_eq!(*levels.lock().unwrap(), [16, 500, 620]);
+        let owner = host.commissioning.as_mut().unwrap();
+        owner.persist_mixers();
+        assert_eq!(owner.hardware.interface, hardware.interface);
+
+        owner
+            .apply_output_gains(Settings {
+                tx_a_gain: Some(250),
+                ..reading.settings
+            })
+            .unwrap();
+        assert_eq!(*levels.lock().unwrap(), [16, 250, 620]);
+        owner.persist_mixers();
+        let mut expected = hardware.interface.clone();
+        expected.get_mut("audio").unwrap()["output_a_gain_db"] = json!(20.0 * 0.5_f64.log10());
+        assert_eq!(owner.hardware.interface, expected);
+        host.close_commissioning().unwrap();
+        assert_eq!(*levels.lock().unwrap(), initial_levels);
+
+        let mut new_profile = baseline;
+        new_profile.id = session;
+        host.open_commissioning(
+            session,
+            hardware,
+            Settings::default(),
+            new_profile,
+            revision,
+        )
+        .unwrap();
+        let owner = host.commissioning.as_mut().unwrap();
+        owner.persist_mixers();
+        let audio = &owner.hardware.interface["audio"];
+        assert_eq!(
+            audio["input_gain_db"],
+            json!(20.0 * (16.0_f64 / 500.0).log10())
+        );
+        assert_eq!(audio["output_a_gain_db"], 0.0);
+        assert_eq!(
+            audio["output_b_gain_db"],
+            json!(20.0 * (620.0_f64 / 500.0).log10())
+        );
+        host.close_commissioning().unwrap();
+        assert_eq!(*levels.lock().unwrap(), initial_levels);
+        assert!(host.fixture_stop(20));
+    }
+
+    #[test]
     fn commissioning_dtmf_has_time_for_keypad_and_release_after_a_late_start() {
         let keyed_at = 4_000;
         let capture_ready = keyed_at + DTMF_KEYPAD_MS + DTMF_IDLE_SETTLE_MS;
