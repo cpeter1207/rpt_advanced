@@ -49,6 +49,18 @@ impl Lease {
         validator(path, &self.revision, &json!(self.version))
     }
 
+    fn channel_matches_mode(&self, channel: &crate::commissioning_sa818::Channel) -> bool {
+        self.reading.settings.mode != radio::Mode::Simplex || channel.offset_hz == 0
+    }
+
+    fn sa818_ready(&self) -> bool {
+        !self.sa818_program_uncertain
+            && self
+                .sa818_channel
+                .as_ref()
+                .is_none_or(|channel| self.channel_matches_mode(channel))
+    }
+
     fn status(&self) -> &'static str {
         match self.save {
             Save::Idle => "idle",
@@ -525,9 +537,7 @@ impl<R: Runtime> Backend<R> {
         {
             return Err(Fault::Conflict);
         }
-        if lease.sa818_program_uncertain
-            && matches!(command, Command::Test { .. } | Command::Save {})
-        {
+        if matches!(command, Command::Test { .. }) && !lease.sa818_ready() {
             return Err(Fault::Conflict);
         }
         if let Command::ReadSa818 { device } | Command::UseSa818 { device } = &command {
@@ -549,6 +559,9 @@ impl<R: Runtime> Backend<R> {
                 if channel.device != *device || lease.sa818_program_uncertain {
                     return Err(Fault::Conflict);
                 }
+                if !lease.channel_matches_mode(channel) {
+                    return Err(Fault::Invalid);
+                }
                 if lease.sa818_channel.as_ref() != Some(channel) {
                     lease.hardware.sa818_restore = None;
                     lease.sa818_channel = Some(channel.clone());
@@ -562,7 +575,11 @@ impl<R: Runtime> Backend<R> {
             ));
         }
         if let Command::ProgramSa818 { channel } = command {
-            if !lease.open || !lease.sa818_devices.contains(&channel.device) || !channel.valid() {
+            if !lease.open
+                || !lease.sa818_devices.contains(&channel.device)
+                || !channel.valid()
+                || !lease.channel_matches_mode(&channel)
+            {
                 return Err(Fault::Invalid);
             }
             let mut settings = lease.reading.settings.clone();
@@ -812,6 +829,9 @@ impl<R: Runtime> Backend<R> {
     ) -> Result<WriteReceipt<R::Prepared>, Fault> {
         let mut book = self.commissioning.lock().expect("commissioning sessions");
         let lease = book.0.get_mut(&id).ok_or(Fault::Gone)?;
+        if !lease.sa818_ready() {
+            return Err(Fault::Conflict);
+        }
         if lease.reading.settings.name.trim().is_empty()
             || lease.reading.settings.callsign.trim().is_empty()
         {

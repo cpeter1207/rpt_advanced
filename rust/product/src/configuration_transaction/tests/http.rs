@@ -21,7 +21,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc,
     },
     thread,
@@ -46,6 +46,7 @@ enum OperationTransition {
 pub(crate) struct RuntimeFixture {
     commissioning_enabled: AtomicBool,
     commissioning_sa818_unavailable: AtomicBool,
+    commissioning_sa818_offset_hz: AtomicI32,
     commissioning: Mutex<
         Option<(
             ResourceId,
@@ -301,7 +302,7 @@ impl Runtime for RuntimeFixture {
         Ok(crate::commissioning_sa818::Channel {
             device: device.to_owned(),
             rx_hz: 446_100_000,
-            offset_hz: 0,
+            offset_hz: self.commissioning_sa818_offset_hz.load(Ordering::Acquire),
             bandwidth: crate::commissioning_sa818::Bandwidth::Wide,
             squelch: 4,
             rx_tone: "0000".into(),
@@ -324,6 +325,8 @@ impl Runtime for RuntimeFixture {
         if self.commissioning_sa818_unavailable.load(Ordering::Acquire) {
             return Err(Fault::Unavailable);
         }
+        self.commissioning_sa818_offset_hz
+            .store(channel.offset_hz, Ordering::Release);
         Ok(reading)
     }
 

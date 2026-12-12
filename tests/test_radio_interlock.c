@@ -155,6 +155,39 @@ static void transmit(struct rptadv_radio_session *session, const struct rptadv_g
     assert(gpio->port_publish(endpoint, &action) == 0);
 }
 
+/** Every settled block emits the selected CTCSS until its request is removed. */
+static void transmit_ctcss_hold(struct rptadv_radio_session *session) {
+    struct rptadv_radio_transmit_input input = {
+        .external_ptt_request = 1, .physical_ptt_applied = 1, .render_admitted = 1};
+    struct rptadv_radio_profile_transmit_result result = {.struct_size = sizeof(result)};
+    float pcm[2 * MAX_FRAMES];
+    float previous = 0.0f;
+    unsigned int cycles = 0;
+    /* Seven seconds of exact 20 ms physical callback spans, exceeding a heartbeat. */
+    for (unsigned int block = 0; block < 350; ++block) {
+        assert(radio->session_transmit_profiled(session, pcm, MAX_FRAMES, &input, &result) == 0);
+        assert(result.outputs.logical_ptt == 1);
+        assert(result.result.selected_ctcss_tenths_hz == 1148);
+        double sum = 0;
+        for (size_t frame = 0; frame < MAX_FRAMES; ++frame) {
+            const float sample = pcm[2 * frame];
+            sum += sample * sample;
+            if (previous < 0.0f && sample >= 0.0f)
+                ++cycles;
+            previous = sample;
+            assert(pcm[2 * frame + 1] == 0.0f);
+        }
+        const double mean_square = sum / MAX_FRAMES;
+        assert(mean_square > 0.06 * 0.06 && mean_square < 0.08 * 0.08);
+    }
+    assert(cycles == 803 || cycles == 804);
+    input.external_ptt_request = 0;
+    input.ctcss_inhibit = 1;
+    assert(radio->session_transmit_profiled(session, pcm, MAX_FRAMES, &input, &result) == 0);
+    for (size_t sample = 0; sample < 2 * MAX_FRAMES; ++sample)
+        assert(pcm[sample] == 0.0f);
+}
+
 /** External decode is independent of DSP encode and closes immediately on loss. */
 static void receive(struct rptadv_radio_session *session, const struct rptadv_gpio_port *endpoint,
                     uint32_t expected, uint32_t frames) {
@@ -224,6 +257,7 @@ int main(void) {
     struct rptadv_gpio_port_snapshot observed = {.struct_size = sizeof(observed)};
     assert(gpio->port_snapshot(port(ctx, 1), &observed) == 0);
     assert(observed.requested_outputs == 1 && observed.confirmed_valid == 0);
+    transmit_ctcss_hold(sessions[1]);
 
     /* A physical watchdog acts even with software service paused. */
     hw.health &= ~8U;

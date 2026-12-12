@@ -278,10 +278,50 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(retried.code, 200, "{}", retried.body);
         assert_eq!(retried.body["sa818_channel"], program["channel"]);
         assert_eq!(retried.body["sa818_program_uncertain"], false);
-        let rekeyed = send(
+        let simplex = send(
             "POST",
             session,
             Some(&retried.headers["etag"]),
+            Some(json!({"action":"settings","settings":{"mode":"simplex"}})),
+        );
+        assert_eq!(simplex.code, 200, "{}", simplex.body);
+        assert_eq!(simplex.body["sa818_channel"]["offset_hz"], -5_000_000);
+        for command in [
+            json!({"action":"test","signal":"reference"}),
+            json!({"action":"save"}),
+        ] {
+            let blocked = send(
+                "POST",
+                session,
+                Some(&simplex.headers["etag"]),
+                Some(command),
+            );
+            assert_eq!(blocked.code, 409, "{}", blocked.body);
+        }
+        let split = send(
+            "POST",
+            session,
+            Some(&simplex.headers["etag"]),
+            Some(json!({"action":"read_sa818","device":FIXTURE_SA818_DEVICE})),
+        );
+        assert_eq!(split.code, 200, "{}", split.body);
+        assert_eq!(split.body["sa818_readback"]["offset_hz"], -5_000_000);
+        let split_etag = &split.headers["etag"];
+        for command in [
+            json!({"action":"use_sa818","device":FIXTURE_SA818_DEVICE}),
+            program.clone(),
+        ] {
+            let rejected = send("POST", session, Some(split_etag), Some(command));
+            assert_eq!(rejected.code, 422, "{}", rejected.body);
+        }
+        program["channel"]["offset_hz"] = json!(0);
+        let corrected = send("POST", session, Some(split_etag), Some(program));
+        assert_eq!(corrected.code, 200, "{}", corrected.body);
+        assert_eq!(corrected.body["sa818_channel"]["offset_hz"], 0);
+        let rekeyed = send(
+            "POST",
+            session,
+            Some(&corrected.headers["etag"]),
             Some(json!({"action":"test","signal":"reference"})),
         );
         assert_eq!(rekeyed.code, 200, "{}", rekeyed.body);

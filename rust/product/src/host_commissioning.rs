@@ -48,6 +48,7 @@ const SQUELCH_SAMPLE_MS: u64 = 750;
 const SQUELCH_STABLE_MS: u64 = 180;
 const GUIDED_RECEIVE_MS: u64 = 24_000;
 const CTCSS_SETTLE_MS: u64 = 500;
+const CTCSS_LEVEL_WINDOW_MS: u64 = 300;
 const CTCSS_LOCK_MS: u64 = 300;
 const CTCSS_MAX_GAIN_STEPS: u8 = 6;
 const CTCSS_TARGET_CODES: std::ops::RangeInclusive<f64> = 2_300.0..=2_500.0;
@@ -566,8 +567,10 @@ struct Check {
 
 #[derive(Default)]
 struct CtcssProbe {
+    carrier_active: bool,
     carrier_since: Option<u64>,
     lock_since: Option<u64>,
+    level_window: Option<(u64, f64)>,
     peak: Option<f64>,
     trial_gain_db: Option<f64>,
     gain_steps: u8,
@@ -672,21 +675,36 @@ impl Check {
         }
         match carrier {
             Some(true) if self.transitions == 1 => {
-                let since = *self.ctcss.carrier_since.get_or_insert(at);
-                if !external {
-                    self.ctcss.peak = peak_codes.filter(|peak| {
-                        at.saturating_sub(since) >= CTCSS_SETTLE_MS
-                            && peak.is_finite()
-                            && *peak >= 0.0
-                    });
+                if self.ctcss.carrier_since.is_none() {
+                    self.ctcss.carrier_since = Some(at);
+                    self.ctcss.peak = None;
+                }
+                if !external
+                    && self
+                        .ctcss
+                        .carrier_since
+                        .is_some_and(|since| at.saturating_sub(since) >= CTCSS_SETTLE_MS)
+                {
+                    if let Some(peak) = peak_codes.filter(|peak| peak.is_finite() && *peak >= 0.0) {
+                        // The native center slicer discharges between tone crests.
+                        let window = self.ctcss.level_window.get_or_insert((at, peak));
+                        window.1 = window.1.max(peak);
+                        if at.saturating_sub(window.0) >= CTCSS_LEVEL_WINDOW_MS {
+                            self.ctcss.peak = Some(window.1);
+                            self.ctcss.level_window = None;
+                        }
+                    } else {
+                        self.ctcss.peak = None;
+                        self.ctcss.level_window = None;
+                    }
                 }
                 let in_range = self
                     .ctcss
                     .peak
                     .is_some_and(|peak| CTCSS_TARGET_CODES.contains(&peak));
-                if detected == Some(true) && (external || in_range) {
+                if detected == Some(true) {
                     let lock_since = *self.ctcss.lock_since.get_or_insert(at);
-                    if at.saturating_sub(lock_since) >= CTCSS_LOCK_MS {
+                    if (external || in_range) && at.saturating_sub(lock_since) >= CTCSS_LOCK_MS {
                         self.transitions = 2;
                     }
                 } else {
@@ -696,6 +714,7 @@ impl Check {
             Some(false) | None => {
                 self.ctcss.carrier_since = None;
                 self.ctcss.lock_since = None;
+                self.ctcss.level_window = None;
                 if carrier == Some(false) && detected == Some(false) {
                     match self.transitions {
                         0 => self.transitions = 1,
@@ -714,7 +733,8 @@ impl Check {
             || self.ctcss.carrier_since.is_none()
             || self.clipped
             || self.ctcss.gain_steps >= CTCSS_MAX_GAIN_STEPS
-            || now.saturating_add(CTCSS_SETTLE_MS + CTCSS_LOCK_MS) >= self.expires
+            || now.saturating_add(CTCSS_SETTLE_MS + CTCSS_LEVEL_WINDOW_MS + CTCSS_LOCK_MS)
+                >= self.expires
         {
             return None;
         }
@@ -733,7 +753,26 @@ impl Check {
         self.ctcss.gain_steps += 1;
         self.ctcss.carrier_since = Some(now);
         self.ctcss.lock_since = None;
+        self.ctcss.level_window = None;
         self.ctcss.peak = None;
+    }
+
+    fn result_prompt(
+        &mut self,
+        now: u64,
+        state: MeasurementState,
+        carrier: Option<bool>,
+    ) -> Option<MeasurementPrompt> {
+        if self.kind == Measurement::Ctcss {
+            self.ctcss.carrier_active = carrier.unwrap_or(self.ctcss.carrier_active);
+            if state == MeasurementState::NeedsVerification && self.ctcss.carrier_active {
+                return Some(MeasurementPrompt::UnkeyRadio);
+            }
+        }
+        (state == MeasurementState::Running
+            && self.speech.is_none()
+            && !(self.kind == Measurement::Dtmf && self.dtmf_complete.is_some()))
+        .then(|| self.prompt(now))
     }
 
     fn prompt(&self, now: u64) -> MeasurementPrompt {
@@ -1195,7 +1234,10 @@ impl ProvisionalRadio {
                     }
                 };
             if check.kind == Measurement::Ctcss {
-                observations.ctcss_decoder_peak_codes = check.ctcss.peak;
+                observations.ctcss_decoder_peak_codes = check.ctcss.peak.or(observations
+                    .ctcss_decoder_peak_codes
+                    .filter(|_| carrier == Some(true)));
+                observations.adc_clipped = check.original_clips.map(|_| check.clipped);
                 if check.passed
                     && let Some(gain) = check.ctcss.trial_gain_db.take()
                 {
@@ -1227,10 +1269,7 @@ impl ProvisionalRadio {
             ResultStatus {
                 kind: check.kind,
                 state,
-                prompt: (state == MeasurementState::Running
-                    && check.speech.is_none()
-                    && !(check.kind == Measurement::Dtmf && check.dtmf_complete.is_some()))
-                .then(|| check.prompt(now)),
+                prompt: check.result_prompt(now, state, carrier),
                 received: check.digits.iter().map(char::to_string).collect(),
             }
         });
@@ -2549,36 +2588,75 @@ mod tests {
         assert_eq!(check.next_ctcss_gain(800, 0.0), None);
 
         assert!(!check.observe_ctcss(Some(true), Some(false), Some(33.0), false, 1_300));
-        assert_eq!(check.next_ctcss_gain(1_300, 0.0), Some(12.0));
-        check.apply_ctcss_gain(12.0, 1_300);
         assert_eq!(check.next_ctcss_gain(1_300, 0.0), None);
-        assert!(!check.observe_ctcss(Some(true), Some(true), Some(577.0), false, 1_800));
-        assert_eq!(check.next_ctcss_gain(1_800, 0.0), Some(24.0));
-        check.apply_ctcss_gain(24.0, 1_800);
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(33.0), false, 1_600));
+        assert_eq!(check.next_ctcss_gain(1_600, 0.0), Some(12.0));
+        check.apply_ctcss_gain(12.0, 1_600);
+        assert_eq!(check.next_ctcss_gain(1_600, 0.0), None);
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(577.0), false, 2_100));
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(577.0), false, 2_400));
+        assert_eq!(check.next_ctcss_gain(2_400, 0.0), Some(24.0));
+        check.apply_ctcss_gain(24.0, 2_400);
 
-        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 2_300));
-        assert_eq!(check.next_ctcss_gain(2_300, 0.0), None);
-        assert_eq!(check.prompt(2_300), HoldCarrier);
-        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 2_600));
-        assert_eq!(check.prompt(2_600), UnkeyRadio);
-        assert!(!check.observe_ctcss(Some(true), Some(false), Some(2_387.0), false, 2_700));
-        assert!(!check.observe_ctcss(None, Some(false), None, false, 2_800));
-        assert!(check.observe_ctcss(Some(false), Some(false), None, false, 2_900));
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 2_900));
+        assert_eq!(check.next_ctcss_gain(2_900, 0.0), None);
+        assert_eq!(check.prompt(2_900), HoldCarrier);
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 3_200));
+        assert_eq!(check.prompt(3_200), UnkeyRadio);
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(2_387.0), false, 3_300));
+        assert!(!check.observe_ctcss(None, Some(false), None, false, 3_400));
+        assert!(check.observe_ctcss(Some(false), Some(false), None, false, 3_500));
+    }
+
+    #[test]
+    fn ctcss_uses_window_peak_despite_normal_center_slicer_decay_between_frames() {
+        let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 5, Some(0));
+        assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 500));
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_240.0), false, 600));
+        // The released decoder reports these extrema on continuous 67 Hz with DSP carrier.
+        for (at, peak) in [
+            (1_100, 2_240.0),
+            (1_200, 2_445.0),
+            (1_300, 2_240.0),
+            (1_400, 2_240.0),
+        ] {
+            assert!(!check.observe_ctcss(Some(true), Some(true), Some(peak), false, at));
+            assert_eq!(check.next_ctcss_gain(at, 30.0), None);
+        }
+        assert_eq!(check.ctcss.peak, Some(2_445.0));
+        assert_eq!(check.prompt(1_400), MeasurementPrompt::UnkeyRadio);
+        assert!(check.observe_ctcss(Some(false), Some(false), None, false, 1_500));
+    }
+
+    #[test]
+    fn terminal_ctcss_failure_requests_release_until_carrier_actually_closes() {
+        let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 5, Some(0));
+        let failure = MeasurementState::NeedsVerification;
+        assert_eq!(
+            check.result_prompt(24_000, failure, Some(true)),
+            Some(MeasurementPrompt::UnkeyRadio)
+        );
+        assert_eq!(
+            check.result_prompt(24_500, failure, None),
+            Some(MeasurementPrompt::UnkeyRadio)
+        );
+        assert_eq!(check.result_prompt(25_000, failure, Some(false)), None);
     }
 
     #[test]
     fn ctcss_rejects_clipping_and_stops_adjusting_at_gain_limit_or_expiry() {
-        let mut check = Check::new(Measurement::Ctcss, 0, 2_000, 5, Some(0));
+        let mut check = Check::new(Measurement::Ctcss, 0, 4_000, 5, Some(0));
         assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 500));
         assert!(!check.observe_ctcss(Some(true), Some(false), Some(40.0), false, 600));
         assert!(!check.observe_ctcss(Some(true), Some(false), Some(40.0), false, 1_100));
-        assert_eq!(check.next_ctcss_gain(1_100, 30.0), None);
-        assert_eq!(check.next_ctcss_gain(2_000, 0.0), None);
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(40.0), false, 1_400));
+        assert_eq!(check.next_ctcss_gain(1_400, 30.0), None);
+        assert_eq!(check.next_ctcss_gain(4_000, 0.0), None);
         check.clipped = true;
-        assert_eq!(check.next_ctcss_gain(1_100, 0.0), None);
-        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 1_200));
+        assert_eq!(check.next_ctcss_gain(1_400, 0.0), None);
         assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 1_500));
-        assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 1_800));
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 1_800));
+        assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 2_100));
     }
 
     #[test]
