@@ -105,9 +105,7 @@ impl ProductRuntime {
         };
         let (started, service_request) = complete_start(status, || {
             host.open_asl();
-            if std::env::var_os("RPT_ADVANCED_SERVICE_ACTIONS").as_deref()
-                == Some(std::ffi::OsStr::new("1"))
-            {
+            if crate::foreground::service_actions_enabled() {
                 providers.service_request_reader()
             } else {
                 None
@@ -413,7 +411,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn supervisor_drains_a_retained_start_failure_and_honors_active_service_exit() {
+    fn supervisor_drains_after_start_failure_service_request_or_radio_recovery() {
         use crate::foreground::ForegroundError;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -434,11 +432,18 @@ mod tests {
 
         let stop = AtomicBool::new(false);
         let reload = AtomicBool::new(false);
-        for started in [false, true] {
+        for (started, request, recover, stopping, stop_during_scan) in [
+            (false, true, false, false, false),
+            (true, true, true, false, false),
+            (true, false, true, false, false),
+            (true, false, true, true, false),
+            (true, false, true, false, true),
+        ] {
             STOPS.store(0, Ordering::Relaxed);
             POLLS.store(0, Ordering::Relaxed);
+            stop.store(stopping, Ordering::Relaxed);
             let runtime = ProductRuntime {
-                service_request: Some(request_restart),
+                service_request: request.then_some(request_restart),
                 reload: reject,
                 reload_poll: reject,
                 stop: stop_after_retry,
@@ -446,9 +451,21 @@ mod tests {
                 providers: None,
                 product_stopped: false,
             };
-            let result = crate::foreground::supervise(runtime, started, &stop, &reload);
+            let result = crate::foreground::supervise(runtime, started, &stop, &reload, || {
+                if stop_during_scan {
+                    stop.store(true, Ordering::Release);
+                }
+                recover
+            });
             if started {
-                assert_eq!(result.unwrap(), 75.into());
+                let expected = if stopping || stop_during_scan {
+                    std::process::ExitCode::SUCCESS
+                } else if request {
+                    75.into()
+                } else {
+                    std::process::ExitCode::FAILURE
+                };
+                assert_eq!(result.unwrap(), expected);
             } else {
                 assert!(matches!(
                     result,
@@ -456,7 +473,10 @@ mod tests {
                 ));
             }
             assert_eq!(STOPS.load(Ordering::Relaxed), 2);
-            assert_eq!(POLLS.load(Ordering::Relaxed), usize::from(started));
+            assert_eq!(
+                POLLS.load(Ordering::Relaxed),
+                usize::from(started && request)
+            );
         }
     }
 

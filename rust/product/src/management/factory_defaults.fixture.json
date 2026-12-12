@@ -1,0 +1,349 @@
+{
+  "site": {
+    "radio": {
+      "duplex_mode": "half",
+      "parrot": {
+        "enabled": false
+      }
+    },
+    "rx-audio": {
+      "enabled": true,
+      "input_gain_db": 0,
+      "output_gain_db": 0,
+      "deemphasis": {
+        "enabled": true,
+        "corner_hz": 300
+      },
+      "processing": {
+        "input_gain_db": 0,
+        "output_gain_db": 0,
+        "equalizer": {
+          "low": {
+            "gain_db": 0
+          },
+          "mid": {
+            "gain_db": 0
+          },
+          "high": {
+            "gain_db": 0
+          }
+        },
+        "agc": {
+          "target_lufs": -23
+        },
+        "compressor": {
+          "defaults": {
+            "threshold_dbfs": -24,
+            "makeup_gain_db": 5
+          }
+        },
+        "multiband_limiter": {
+          "defaults": {
+            "threshold_dbfs": -10.5
+          }
+        },
+        "peak_limiter": {
+          "enabled": true,
+          "ceiling_dbfs": -10.5
+        },
+        "bandpass": {
+          "enabled": true,
+          "highpass_hz": 50,
+          "lowpass_hz": 6000
+        },
+        "ctcss_filter": {
+          "mode": "notch"
+        }
+      }
+    },
+    "rx-signaling": {
+      "squelch": {
+        "enabled": true
+      },
+      "vad": {
+        "enabled": false
+      },
+      "ctcss": {
+        "enabled": false,
+        "gain_db": 0
+      },
+      "dcs": {
+        "enabled": false
+      }
+    },
+    "tx-audio": {
+      "enabled": true,
+      "preemphasis": {
+        "enabled": true,
+        "corner_hz": 500
+      },
+      "processing": {
+        "input_gain_db": 0,
+        "output_gain_db": 0,
+        "equalizer": {
+          "low": {
+            "gain_db": 0
+          },
+          "mid": {
+            "gain_db": 0
+          },
+          "high": {
+            "gain_db": 0
+          }
+        },
+        "agc": {
+          "target_lufs": -23
+        },
+        "compressor": {
+          "defaults": {
+            "threshold_dbfs": -24,
+            "makeup_gain_db": 5
+          }
+        },
+        "multiband_limiter": {
+          "defaults": {
+            "threshold_dbfs": -10.5
+          }
+        },
+        "peak_limiter": {
+          "enabled": true,
+          "ceiling_dbfs": -10.5
+        },
+        "bandpass": {
+          "enabled": true,
+          "highpass_hz": 300,
+          "lowpass_hz": 3000
+        }
+      }
+    },
+    "tx-signaling": {
+      "ptt": {
+        "source": "none",
+        "timing": {
+          "settle_ms": 0,
+          "hang_ms": 0,
+          "timeout_ms": 180000
+        }
+      },
+      "ctcss": {
+        "enabled": false,
+        "timing": {
+          "hang_ms": 0
+        }
+      },
+      "dcs": {
+        "enabled": false
+      }
+    },
+    "peer-audio": {
+      "enabled": true,
+      "input_gain_db": 0,
+      "output_gain_db": 0,
+      "agc": {
+        "enabled": true,
+        "target_lufs": -23
+      },
+      "compressor": {
+        "enabled": false,
+        "defaults": {
+          "threshold_dbfs": -24,
+          "makeup_gain_db": 5
+        }
+      },
+      "peak_limiter": {
+        "enabled": true,
+        "ceiling_dbfs": -10.5
+      },
+      "equalizer": {
+        "low": {
+          "gain_db": 0
+        },
+        "mid": {
+          "gain_db": 0
+        },
+        "high": {
+          "gain_db": 0
+        }
+      },
+      "multiband_limiter": {
+        "defaults": {
+          "threshold_dbfs": -10.5
+        }
+      }
+    },
+    "telemetry-settings": {
+      "duck_db": -20,
+      "activity_indicator": {
+        "mode": "disabled",
+        "frequency_hz": 880,
+        "timing": {
+          "interval_ms": 1000
+        }
+      },
+      "timing": {
+        "courtesy_delay_ms": 0,
+        "clock_format": 12
+      },
+      "speech": {
+        "timing": {
+          "speed": "medium"
+        },
+        "level_db": -6
+      },
+      "morse": {
+        "frequency_hz": 800,
+        "level_db": -24
+      }
+    }
+  },
+  "port": {
+    "simplex": {
+      "radio": {
+        "duplex_mode": "half"
+      },
+      "tx-signaling": {
+        "ptt": {
+          "source": "none",
+          "timing": {
+            "settle_ms": 0,
+            "hang_ms": 0
+          }
+        }
+      }
+    },
+    "repeater": {
+      "radio": {
+        "duplex_mode": "full"
+      },
+      "rx-signaling": {
+        "vad": {
+          "enabled": true
+        }
+      },
+      "tx-signaling": {
+        "ptt": {
+          "source": "none",
+          "timing": {
+            "settle_ms": 0,
+            "hang_ms": 5000
+          }
+        }
+      }
+    },
+    "sa818-simplex": {
+      "radio": {
+        "duplex_mode": "half"
+      },
+      "tx-signaling": {
+        "ptt": {
+          "source": "none",
+          "timing": {
+            "settle_ms": 750,
+            "hang_ms": 0
+          }
+        }
+      }
+    },
+    "usb-simplex": {
+      "radio": {
+        "duplex_mode": "half"
+      },
+      "tx-signaling": {
+        "ptt": {
+          "source": "none",
+          "timing": {
+            "settle_ms": 0,
+            "hang_ms": 0
+          }
+        },
+        "ctcss": {
+          "source": "dsp",
+          "enabled": false
+        }
+      },
+      "rx-signaling": {
+        "squelch": {
+          "source": "radio_interface_gpio",
+          "inverted": true
+        },
+        "ctcss": {
+          "source": "radio_interface_gpio",
+          "inverted": true,
+          "enabled": false
+        },
+        "vad": {
+          "enabled": false
+        }
+      },
+      "rx-audio": {
+        "deemphasis": {
+          "enabled": false
+        }
+      },
+      "tx-audio": {
+        "preemphasis": {
+          "enabled": false
+        }
+      }
+    },
+    "usb-repeater": {
+      "radio": {
+        "duplex_mode": "full"
+      },
+      "rx-signaling": {
+        "vad": {
+          "enabled": false
+        },
+        "squelch": {
+          "source": "radio_interface_gpio",
+          "inverted": true
+        },
+        "ctcss": {
+          "source": "radio_interface_gpio",
+          "inverted": true,
+          "enabled": false
+        }
+      },
+      "tx-signaling": {
+        "ptt": {
+          "source": "none",
+          "timing": {
+            "settle_ms": 0,
+            "hang_ms": 5000
+          }
+        },
+        "ctcss": {
+          "source": "dsp",
+          "enabled": false
+        }
+      },
+      "rx-audio": {
+        "deemphasis": {
+          "enabled": false
+        }
+      },
+      "tx-audio": {
+        "preemphasis": {
+          "enabled": false
+        }
+      }
+    }
+  },
+  "new_identifier_interval_ms": 300000,
+  "courtesy_tones": {
+    "receiver": "660Hz+880Hz / 150ms",
+    "link": "440Hz+660Hz / 150ms",
+    "phone": "700Hz+1100Hz / 150ms",
+    "webrtc": "900Hz+903Hz / 200ms"
+  },
+  "station_identifier": {
+    "identifier": {
+      "content": "{ factory-station-callsign-morse }{ $node-callsign }"
+    },
+    "morse_message": {
+      "morse": {
+        "text": "{ $node-callsign }"
+      }
+    }
+  }
+}

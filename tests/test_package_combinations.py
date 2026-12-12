@@ -141,6 +141,18 @@ def test_codec_packages_require_the_provenance_release() -> None:
     )
 
 
+def test_factory_catalog_has_a_compatible_separate_provider() -> None:
+    stanzas = package_stanzas()
+    product = depends(stanzas["librptadv-product3"])
+    assert "rpt-advanced-defaults (>= 1.0.0-1)" in product
+    assert "rpt-advanced-defaults (<< 2~)" in product
+    assert "rpt-advanced-defaults" not in stanzas
+    assert all(
+        "factory-defaults-v1.json" not in path.read_text()
+        for path in (ROOT / "debian").glob("*.install")
+    )
+
+
 def test_jitter_runtime_and_development_manifests() -> None:
     stanzas = package_stanzas()
     runtime = stanzas["librptadv-jitter-adapter1"]
@@ -235,6 +247,7 @@ if __name__ == "__main__":
         test_standalone_build_profile_excludes_asterisk_adapter_packages,
         test_resolver_runtime_and_development_manifests,
         test_jitter_runtime_and_development_manifests,
+        test_factory_catalog_has_a_compatible_separate_provider,
         test_site_packages_are_optional_and_separately_installable,
     )
     for test in tests:

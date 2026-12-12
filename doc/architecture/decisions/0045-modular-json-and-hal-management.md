@@ -128,11 +128,15 @@ full readback. Recovery first proves the visible selector durable before working
 Explicit bootstrap can resume only with its expected protected UUID marker.
 
 Explicit initialization of a new store stages the portable site sections from
-`rust/product/src/management/factory_defaults.json` in that same first
-publication. Recovery reproduces the seed using the resource IDs from the
-selected manifest. The initial site has zero ports. Account and equipment
-bindings come from later configuration. Accepted installations keep their
-configuration and existing fallback behavior through an upgrade.
+`/usr/share/rpt-advanced/factory-defaults-v1.json` in that same first
+publication. The file belongs to the independent `rpt-advanced-defaults`
+package. It is read only during provisioning or defaults-related authoring,
+never to replace accepted configuration or govern loaded runtime behavior.
+Recovery proves the original seed against the selected immutable manifest and
+objects, not against the currently installed catalog. The initial site has
+zero ports. Account and equipment bindings come from later configuration.
+Accepted installations keep their configuration and existing fallback behavior
+through an upgrade.
 
 The optional `configuration.factory_profile` selector on the port collection's
 POST applies the simplex, repeater, or SA818 simplex radio settings in the port

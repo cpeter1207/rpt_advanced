@@ -713,7 +713,18 @@ fn incoming_echo_uses_its_validated_qso_and_protocol_qualified_link_key() {
     let asl_connection = connection(&host, "2000");
     assert_ne!(echo_connection, asl_connection);
 
-    let live = host.live_domain(&owners, clock()).unwrap();
+    // A connected transport can be observed before its ingress is published.
+    // Retain the first complete live sample for the identity and meter checks.
+    let mut live = None;
+    pump_until(&mut host, |host| {
+        let sample = host.live_domain(&owners, clock()).unwrap();
+        if sample.ports[&port].peers.len() < 2 {
+            return false;
+        }
+        live = Some(sample);
+        true
+    });
+    let live = live.unwrap();
     let peers = &live.ports[&port];
     assert_eq!(peers.peers.len(), 2);
     assert_eq!(peers.link_meters.len(), 2);
