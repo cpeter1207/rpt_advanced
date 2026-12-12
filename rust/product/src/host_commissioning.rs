@@ -744,7 +744,9 @@ impl Check {
             .filter(|peak| !CTCSS_TARGET_CODES.contains(peak))?;
         let current = self.ctcss.trial_gain_db.unwrap_or(draft_gain_db);
         // A sub-code signal can read zero until the decoder gain is raised.
-        let gain = (current + ctcss_gain_delta(peak.max(1.0))?).clamp(-30.0, 30.0);
+        let limits = setup::CTCSS_GAIN_DB_RANGE;
+        let gain =
+            (current + ctcss_gain_delta(peak.max(1.0))?).clamp(*limits.start(), *limits.end());
         (gain != current).then_some(gain)
     }
 
@@ -2629,6 +2631,39 @@ mod tests {
     }
 
     #[test]
+    fn ctcss_fits_weak_100_hz_tone_above_voice_and_dtmf_gain_limits() {
+        let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 5, Some(0));
+        assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 500));
+        for at in [600, 1_100, 1_400] {
+            assert!(!check.observe_ctcss(Some(true), Some(true), Some(1_657.0), false, at));
+        }
+        let gain = check.next_ctcss_gain(1_400, 30.0).unwrap();
+        // The released decoder reaches 2,387 codes with this correction.
+        assert!((gain - 33.218).abs() < 0.001);
+        check.apply_ctcss_gain(gain, 1_400);
+        for at in [1_900, 2_200] {
+            assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, at));
+        }
+        assert_eq!(check.prompt(2_200), MeasurementPrompt::UnkeyRadio);
+        assert!(check.observe_ctcss(Some(false), Some(false), None, false, 2_300));
+
+        let settings = Settings::default();
+        let edit = |key: &str, value| Map::from_iter([(key.into(), json!(value))]);
+        assert_eq!(
+            settings
+                .update(edit("ctcss_gain_db", gain))
+                .unwrap()
+                .ctcss_gain_db,
+            gain
+        );
+        let cap = *setup::CTCSS_GAIN_DB_RANGE.end();
+        assert!(settings.update(edit("ctcss_gain_db", cap)).is_ok());
+        assert!(settings.update(edit("ctcss_gain_db", cap + 0.1)).is_err());
+        assert!(settings.update(edit("rx_gain_db", gain)).is_err());
+        assert!(settings.update(edit("dtmf_gain_db", gain)).is_err());
+    }
+
+    #[test]
     fn terminal_ctcss_failure_requests_release_until_carrier_actually_closes() {
         let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 5, Some(0));
         let failure = MeasurementState::NeedsVerification;
@@ -2650,7 +2685,8 @@ mod tests {
         assert!(!check.observe_ctcss(Some(true), Some(false), Some(40.0), false, 600));
         assert!(!check.observe_ctcss(Some(true), Some(false), Some(40.0), false, 1_100));
         assert!(!check.observe_ctcss(Some(true), Some(false), Some(40.0), false, 1_400));
-        assert_eq!(check.next_ctcss_gain(1_400, 30.0), None);
+        let cap = *setup::CTCSS_GAIN_DB_RANGE.end();
+        assert_eq!(check.next_ctcss_gain(1_400, cap), None);
         assert_eq!(check.next_ctcss_gain(4_000, 0.0), None);
         check.clipped = true;
         assert_eq!(check.next_ctcss_gain(1_400, 0.0), None);

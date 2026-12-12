@@ -14,6 +14,9 @@ pub const TEST_SECONDS: u64 = 12;
 /// Maximum gap between authorized renewals of reference or signaling transmission.
 pub const REFERENCE_HEARTBEAT_SECONDS: u64 = 6;
 
+/// Decoder-only gain available to CTCSS calibration and commissioning settings.
+pub(crate) const CTCSS_GAIN_DB_RANGE: std::ops::RangeInclusive<f64> = -30.0..=42.0;
+
 /// Capabilities the host can verify for the selected test interface.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Capabilities {
@@ -356,9 +359,10 @@ impl Settings {
                 .into_iter()
                 .flatten()
                 .all(|value| (16..=999).contains(&value))
-            && [self.rx_gain_db, self.dtmf_gain_db, self.ctcss_gain_db]
+            && [self.rx_gain_db, self.dtmf_gain_db]
                 .into_iter()
                 .all(|value| (-30.0..=30.0).contains(&value))
+            && CTCSS_GAIN_DB_RANGE.contains(&self.ctcss_gain_db)
             && (-90.0..=0.0).contains(&self.tx_signaling_level_dbfs)
             && [self.rx_ctcss_hz, self.tx_ctcss_hz]
                 .into_iter()
