@@ -881,6 +881,10 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
              "required":["action","kind"],"additionalProperties":false},
             {"type":"object","properties":{"action":{"const":"test"},"signal":{"enum":["carrier","reference","signaling","verify"]}},
              "required":["action","signal"],"additionalProperties":false},
+            {"type":"object","properties":{
+                 "action":{"enum":["read_sa818","use_sa818"]},
+                 "device":{"type":"string","minLength":1,"maxLength":512}},
+             "required":["action","device"],"additionalProperties":false},
             {"type":"object","properties":{"action":{"const":"program_sa818"},"channel":{
                 "type":"object","properties":{"device":{"type":"string","minLength":1,"maxLength":512},
                     "rx_hz":{"type":"integer","minimum":134000000,"maximum":480000000,"multipleOf":100},

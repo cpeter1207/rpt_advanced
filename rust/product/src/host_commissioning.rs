@@ -3,14 +3,16 @@ use super::{Host, MAXIMUM_FRAMES, maintenance, native::RadioTicket};
 use crate::{
     abi,
     commissioning::{
-        self as setup, Capabilities, CosSource, Input, Interface, Measurement, MeasurementPrompt,
-        MeasurementState, Observations, PortHardware, Reading, ResultStatus, Selection, Settings,
-        TestSignal, ToneFamily,
+        self as setup, Capabilities, CosSource, DtmfDeemphasis, Input, Interface, Measurement,
+        MeasurementPrompt, MeasurementState, Observations, PortHardware, Reading, ReceiverNoise,
+        ResultStatus, Selection, Settings, TestSignal, ToneFamily,
     },
     commissioning_calibration::{
-        ctcss_gain_delta, fit_dtmf, fit_voice_gain, shifted_speech_levels,
+        calibrate_dtmf, ctcss_gain_delta, fit_voice_gain, shifted_speech_levels,
     },
-    commissioning_hardware, commissioning_presets, commissioning_sa818,
+    commissioning_hardware,
+    commissioning_noise::{DEEMPHASIS_CORNER_HZ, NoiseSpectrum},
+    commissioning_presets, commissioning_sa818,
     lifecycle::Engine,
     radio_feedback::{FRESH_MS, PhysicalTransmit},
     services::{Radio, StationBinding, StationFinish, StationStage},
@@ -159,6 +161,7 @@ impl Drive {
 
 const VOICE_CAPTURE: u64 = 1;
 const DTMF_CAPTURE: u64 = 2;
+const DTMF_IDLE_SETTLE_MS: u64 = 750;
 const NOISE_CAPTURE: u64 = 3;
 const CAPTURE_SAMPLES: usize = 12 * 48_000;
 const NOISE_SAMPLES: usize = 2 * 48_000;
@@ -179,11 +182,17 @@ struct ProbePcm {
 
 #[derive(Clone, Copy)]
 enum ProbeEvent {
-    Carrier { keyed: bool, at: u64 },
+    Carrier {
+        keyed: bool,
+        at: u64,
+    },
     Speech(SpeechLevels),
     Digit(char),
-    DtmfComplete,
-    Noise(f32),
+    DtmfComplete(bool),
+    Noise {
+        peak: f32,
+        spectrum: Option<ReceiverNoise>,
+    },
 }
 
 struct ReceiveProbe {
@@ -194,10 +203,12 @@ struct ReceiveProbe {
     speech: SpeechCapture,
     detector: Option<DtmfDetector>,
     adjusted: Box<[f32]>,
+    dtmf_released_at: Option<u64>,
     events: Producer<(u64, ProbeEvent)>,
     pcm: Producer<ProbePcm>,
     count: usize,
     peak: f32,
+    noise: NoiseSpectrum,
 }
 
 impl ReceiveProbe {
@@ -210,10 +221,12 @@ impl ReceiveProbe {
             speech: SpeechCapture::new(),
             detector: DtmfDetector::new(false).ok(),
             adjusted: vec![0.0; MAXIMUM_FRAMES].into_boxed_slice(),
+            dtmf_released_at: None,
             events,
             pcm,
             count: 0,
             peak: 0.0,
+            noise: NoiseSpectrum::new(),
         }
     }
 
@@ -223,9 +236,11 @@ impl ReceiveProbe {
             self.keyed = None;
             self.voiced = false;
             self.sent_speech = false;
+            self.dtmf_released_at = None;
             self.speech.clear();
             self.count = 0;
             self.peak = 0.0;
+            self.noise.clear();
             if let Some(detector) = &mut self.detector {
                 detector.process(false, &mut [], |_| {});
             }
@@ -256,7 +271,7 @@ impl ReceiveProbe {
                     }
                 }
             }
-            DTMF_CAPTURE => {
+            DTMF_CAPTURE if self.voiced || previous_keyed == Some(false) => {
                 if let Some(detector) = &mut self.detector {
                     let pcm = &mut self.adjusted[..samples.len()];
                     for (target, sample) in pcm.iter_mut().zip(samples) {
@@ -266,45 +281,82 @@ impl ReceiveProbe {
                         let _ = self.events.push((request, ProbeEvent::Digit(digit)));
                     });
                 }
-                if keyed && !self.sent_speech {
-                    self.voiced = true;
-                    let limit = samples.len().min(CAPTURE_SAMPLES - self.count);
-                    for input in samples[..limit].chunks(PROBE_PACKET) {
-                        let mut samples = [0.0; PROBE_PACKET];
-                        samples[..input.len()].copy_from_slice(input);
-                        if self
-                            .pcm
-                            .push(ProbePcm {
-                                token: request,
-                                samples,
-                                len: input.len(),
-                            })
-                            .is_err()
-                        {
-                            self.sent_speech = true;
-                            break;
-                        }
-                        self.count += input.len();
-                    }
-                }
-                if self.voiced && !self.sent_speech && (!keyed || self.count == CAPTURE_SAMPLES) {
-                    self.sent_speech = true;
-                    let _ = self.events.push((request, ProbeEvent::DtmfComplete));
+                if !self.sent_speech {
+                    self.capture_dtmf(request, keyed, samples, now);
                 }
             }
             NOISE_CAPTURE if !self.sent_speech && keyed => {
                 let take = samples.len().min(NOISE_SAMPLES - self.count);
                 for sample in &samples[..take] {
                     self.peak = self.peak.max(sample.abs());
+                    self.noise.observe(*sample);
                 }
                 self.count += take;
                 if self.count == NOISE_SAMPLES {
                     self.sent_speech = true;
-                    let _ = self.events.push((request, ProbeEvent::Noise(self.peak)));
+                    let _ = self.events.push((
+                        request,
+                        ProbeEvent::Noise {
+                            peak: self.peak,
+                            spectrum: self.noise.classify(),
+                        },
+                    ));
                 }
             }
             _ => {}
         }
+    }
+
+    fn capture_dtmf(&mut self, request: u64, keyed: bool, samples: &[f32], now: u64) {
+        if keyed {
+            self.voiced = true;
+            self.dtmf_released_at = None;
+            if samples.len() > CAPTURE_SAMPLES - self.count {
+                self.finish_dtmf(request, false);
+                return;
+            }
+            for input in samples.chunks(PROBE_PACKET) {
+                if !self.push_dtmf_pcm(request, input) {
+                    return;
+                }
+                self.count += input.len();
+            }
+        } else if self.voiced {
+            if let Some(released) = self.dtmf_released_at {
+                if now.saturating_sub(released) >= DTMF_IDLE_SETTLE_MS {
+                    self.finish_dtmf(request, true);
+                }
+            } else {
+                // A zero-frame packet preserves the detector's carrier-loss reset in replay.
+                self.dtmf_released_at = Some(now);
+                self.push_dtmf_pcm(request, &[]);
+            }
+        }
+    }
+
+    fn push_dtmf_pcm(&mut self, request: u64, input: &[f32]) -> bool {
+        let mut samples = [0.0; PROBE_PACKET];
+        samples[..input.len()].copy_from_slice(input);
+        if self
+            .pcm
+            .push(ProbePcm {
+                token: request,
+                samples,
+                len: input.len(),
+            })
+            .is_err()
+        {
+            self.finish_dtmf(request, false);
+            return false;
+        }
+        true
+    }
+
+    fn finish_dtmf(&mut self, request: u64, complete: bool) {
+        self.sent_speech = true;
+        let _ = self
+            .events
+            .push((request, ProbeEvent::DtmfComplete(complete)));
     }
 }
 
@@ -469,6 +521,11 @@ pub(super) struct ProvisionalRadio {
     close_started: Option<Instant>,
     restoration_failed: bool,
     hardware_cos_inversion: Option<bool>,
+    receiver_noise: Option<ReceiverNoise>,
+    dtmf_deemphasis: Option<DtmfDeemphasis>,
+    dtmf_deemphasis_changed: bool,
+    sa818_monitor: Option<commissioning_sa818::Channel>,
+    sa818_dsp_verified: bool,
 }
 
 struct Check {
@@ -481,8 +538,10 @@ struct Check {
     speech: Option<SpeechLevels>,
     digits: Vec<char>,
     pcm: Vec<f32>,
-    dtmf_complete: bool,
+    dtmf_carrier_ends: Vec<usize>,
+    dtmf_complete: Option<bool>,
     noise_peak: Option<f32>,
+    noise_spectrum: Option<ReceiverNoise>,
     noise_retries: u8,
     idle_discriminator_noise: Option<i32>,
     tested_squelch_level: Option<u16>,
@@ -511,8 +570,10 @@ impl Check {
             speech: None,
             digits: Vec::new(),
             pcm: Vec::new(),
-            dtmf_complete: false,
+            dtmf_carrier_ends: Vec::new(),
+            dtmf_complete: None,
             noise_peak: None,
+            noise_spectrum: None,
             noise_retries: 0,
             idle_discriminator_noise: None,
             tested_squelch_level: None,
@@ -539,7 +600,11 @@ impl Check {
 
     fn observe_carrier(&mut self, keyed: bool, at: u64) {
         self.carrier = Some((keyed, at));
-        if self.kind == Measurement::Voice && !keyed {
+        if matches!(
+            self.kind,
+            Measurement::Voice | Measurement::Dtmf | Measurement::DtmfFull
+        ) && !keyed
+        {
             self.transitions = 1;
         }
     }
@@ -609,6 +674,7 @@ impl Check {
                 }
                 Some((true, _)) => UnkeyRadio,
             },
+            Measurement::Dtmf | Measurement::DtmfFull if self.transitions == 0 => WaitForIdle,
             Measurement::Dtmf | Measurement::DtmfFull => match self.carrier {
                 None => WaitForIdle,
                 Some((false, _)) => KeyRadio,
@@ -649,6 +715,7 @@ fn tune_receive(profile: &mut RadioPortProfile, kind: Measurement, cos_inverted:
         Measurement::Noise => {
             p.rx_audio.enabled = true;
             p.rx_audio.deemphasis.enabled = true;
+            p.rx_audio.deemphasis.corner_hz = DEEMPHASIS_CORNER_HZ;
             p.rx_audio.input_gain_db = 0.0;
             p.rx_audio.output_gain_db = 0.0;
             p.processing.local = None;
@@ -677,6 +744,10 @@ fn tune_receive(profile: &mut RadioPortProfile, kind: Measurement, cos_inverted:
                 rx.squelch.binding.inverted = false;
                 rx.squelch.binding.pins.clear();
                 p.rx_audio.deemphasis.enabled = true;
+            } else if kind == Measurement::Dtmf {
+                // Replay exactly one known de-emphasis stage against the same PCM.
+                p.rx_audio.deemphasis.enabled = false;
+                p.processing.local = None;
             } else if kind == Measurement::Voice {
                 // The probe uses the ordinary receive gain with optional dynamics bypassed.
                 p.processing.local = None;
@@ -731,12 +802,41 @@ impl ProvisionalRadio {
         self.callbacks.drive.stop();
     }
 
+    fn open_sa818_squelch(
+        &mut self,
+        channel: commissioning_sa818::Channel,
+    ) -> Result<(), RuntimeError> {
+        if channel.squelch == 0 || self.sa818_monitor.as_ref() == Some(&channel) {
+            return Ok(());
+        }
+        self.restore_sa818_squelch()?;
+        let monitor = channel.monitor();
+        // A lost acknowledgement can still follow a successful write.
+        self.sa818_monitor = Some(channel);
+        commissioning_sa818::retune(&monitor)
+    }
+
+    fn restore_sa818_squelch(&mut self) -> Result<(), RuntimeError> {
+        if let Some(channel) = &self.sa818_monitor {
+            commissioning_sa818::retune(channel)?;
+            self.sa818_monitor = None;
+        }
+        self.sa818_dsp_verified = false;
+        Ok(())
+    }
+
     fn poll_close(&mut self) -> Result<bool, RuntimeError> {
         self.stop();
         self.closing = true;
         self.callbacks.probe_request.store(0, Ordering::Release);
         // The SDK commands require a running station, so restore before quiescing.
         let started = *self.close_started.get_or_insert_with(Instant::now);
+        if self.finishing && self.sa818_dsp_verified && self.settings.cos_source == CosSource::Dsp {
+            self.hardware.sa818_restore.clone_from(&self.sa818_monitor);
+        }
+        if self.restore_sa818_squelch().is_err() {
+            self.restoration_failed = true;
+        }
         if !self.restoration_failed {
             for (index, target) in MIXERS.into_iter().enumerate() {
                 if self.changed_mixers[index]
@@ -801,10 +901,15 @@ impl ProvisionalRadio {
                 match observation {
                     ProbeEvent::Carrier { keyed, at } => check.observe_carrier(keyed, at),
                     ProbeEvent::Speech(levels) => check.speech = Some(levels),
-                    ProbeEvent::Noise(peak) => check.noise_peak = Some(peak),
-                    ProbeEvent::DtmfComplete => check.dtmf_complete = true,
+                    ProbeEvent::Noise { peak, spectrum } => {
+                        check.noise_peak = Some(peak);
+                        check.noise_spectrum = spectrum;
+                    }
+                    ProbeEvent::DtmfComplete(complete) => check.dtmf_complete = Some(complete),
                     ProbeEvent::Digit(digit) => {
-                        let keep = check.digits.len() < 16
+                        let keep = !check.passed
+                            && !check.adjusted
+                            && check.digits.len() < 16
                             && (check.kind != Measurement::DtmfFull
                                 || !check.digits.contains(&digit));
                         if keep {
@@ -821,7 +926,11 @@ impl ProvisionalRadio {
                 .filter(|check| check.token == packet.token)
                 && check.pcm.len() + packet.len <= CAPTURE_SAMPLES
             {
-                check.pcm.extend_from_slice(&packet.samples[..packet.len]);
+                if packet.len == 0 {
+                    check.dtmf_carrier_ends.push(check.pcm.len());
+                } else {
+                    check.pcm.extend_from_slice(&packet.samples[..packet.len]);
+                }
             }
         }
         let last_rx = self.callbacks.receive_ms.load(Ordering::Acquire);
@@ -833,6 +942,9 @@ impl ProvisionalRadio {
         let mut observations = Observations {
             ptt_requested: Some(self.callbacks.drive.active(now).is_some()),
             physical_ptt: independent.and_then(|value| value.observed),
+            receiver_noise: self.receiver_noise,
+            dtmf_deemphasis: self.dtmf_deemphasis,
+            dtmf_deemphasis_changed: self.dtmf_deemphasis_changed,
             ..Observations::default()
         };
         if let Some(physical) = physical {
@@ -906,6 +1018,17 @@ impl ProvisionalRadio {
                 observations.raw_peak_dbfs = level_dbfs(check.raw_peak);
                 observations.deemphasized_peak_dbfs = check.noise_peak.and_then(level_dbfs);
                 observations.adc_clipped = check.original_clips.map(|_| check.clipped);
+                if !check.clipped {
+                    self.receiver_noise = check.noise_spectrum;
+                    observations.receiver_noise = self.receiver_noise;
+                }
+            } else if check.kind == Measurement::Noise
+                && now >= check.expires
+                && physical.is_some()
+                && check.raw_peak < 0.001
+            {
+                self.receiver_noise = Some(ReceiverNoise::Silence);
+                observations.receiver_noise = self.receiver_noise;
             }
             if let Some(levels) = check.speech {
                 observations.voice_peak_dbfs = levels.peak_dbfs;
@@ -917,9 +1040,10 @@ impl ProvisionalRadio {
                 && now.saturating_sub(check.started) >= FRESH_MS
                 && match check.kind {
                     Measurement::Noise => {
-                        check
-                            .noise_peak
-                            .is_some_and(|peak| peak > 0.0 && peak < 1.0)
+                        check.noise_spectrum != Some(ReceiverNoise::Silence)
+                            && check
+                                .noise_peak
+                                .is_some_and(|peak| peak > 0.0 && peak < 1.0)
                             && check.raw_peak > 0.0
                             && check.raw_peak < 1.0
                             && check.original_clips.is_some()
@@ -983,12 +1107,7 @@ impl ProvisionalRadio {
                         }
                         check.transitions == 3 && check.original_clips.is_some() && !check.clipped
                     }
-                    Measurement::Voice => false,
-                    Measurement::Dtmf => {
-                        !check.clipped
-                            && check.dtmf_complete
-                            && check.digits.as_slice() == ['1', 'A', 'D', '*']
-                    }
+                    Measurement::Voice | Measurement::Dtmf => false,
                     Measurement::DtmfFull => {
                         !check.clipped
                             && check.carrier.is_some_and(|(keyed, _)| !keyed)
@@ -1002,10 +1121,17 @@ impl ProvisionalRadio {
             }
             let state = if check.passed {
                 MeasurementState::Passed
+            } else if check.kind == Measurement::Squelch
+                && now >= check.expires
+                && self.receiver_noise == Some(ReceiverNoise::Filtered)
+            {
+                MeasurementState::NotApplicable
             } else if now >= check.expires
                 || (check.speech.is_some() && check.adjusted)
                 || check.noise_peak.is_some()
-                || check.dtmf_complete
+                || (check.kind == Measurement::Dtmf
+                    && check.dtmf_complete.is_some()
+                    && (check.adjusted || check.clipped))
             {
                 MeasurementState::NeedsVerification
             } else {
@@ -1014,8 +1140,10 @@ impl ProvisionalRadio {
             ResultStatus {
                 kind: check.kind,
                 state,
-                prompt: (state == MeasurementState::Running && check.speech.is_none())
-                    .then(|| check.prompt(now)),
+                prompt: (state == MeasurementState::Running
+                    && check.speech.is_none()
+                    && !(check.kind == Measurement::Dtmf && check.dtmf_complete.is_some()))
+                .then(|| check.prompt(now)),
                 received: check.digits.iter().map(char::to_string).collect(),
             }
         });
@@ -1077,6 +1205,7 @@ impl ProvisionalRadio {
         check.token = token;
         check.noise_retries += 1;
         check.noise_peak = None;
+        check.noise_spectrum = None;
         check.raw_peak = 0.0;
         check.original_clips = None;
         check.clipped = false;
@@ -1115,15 +1244,33 @@ impl ProvisionalRadio {
                 check.ctcss_peak = None;
                 check.ctcss_lock_at = None;
             }
-            Measurement::Dtmf if check.dtmf_complete || now >= check.expires => {
+            Measurement::Dtmf if check.dtmf_complete.is_some() => {
                 check.adjusted = true;
-                settings.dtmf_gain_db =
-                    fit_dtmf(&check.pcm, &['1', 'A', 'D', '*'], settings.dtmf_gain_db)?;
-                profile.settings.signals.rx.dtmf_gain_db = settings.dtmf_gain_db;
-                if settings == self.settings {
-                    check.passed = true;
-                    check.digits = vec!['1', 'A', 'D', '*'];
+                self.dtmf_deemphasis = Some(DtmfDeemphasis::Inconclusive);
+                if check.dtmf_complete != Some(true) {
+                    return None;
                 }
+                let fitted = calibrate_dtmf(
+                    &check.pcm,
+                    &check.dtmf_carrier_ends,
+                    &['1', 'A', 'D', '*'],
+                    settings.dtmf_gain_db,
+                    settings.deemphasis,
+                    profile.settings.rx_audio.deemphasis.corner_hz,
+                )?;
+                if let Some(enabled) = fitted.deemphasis {
+                    self.dtmf_deemphasis = Some(if enabled {
+                        DtmfDeemphasis::Enabled
+                    } else {
+                        DtmfDeemphasis::AlreadyDeemphasized
+                    });
+                    self.dtmf_deemphasis_changed = enabled != settings.deemphasis;
+                    settings.deemphasis = enabled;
+                    profile.settings.rx_audio.deemphasis.enabled = enabled;
+                }
+                settings.dtmf_gain_db = fitted.gain_db;
+                profile.settings.signals.rx.dtmf_gain_db = settings.dtmf_gain_db;
+                return Some((settings, profile));
             }
             Measurement::Cos if check.passed => {
                 let inverted = settings.cos_inverted ^ check.idle_cos?;
@@ -1131,11 +1278,13 @@ impl ProvisionalRadio {
                 if check.fallback_cos {
                     settings.cos_source = CosSource::Hardware;
                     settings.cos_pin = None;
-                    settings.deemphasis = false;
+                    if self.receiver_noise == Some(ReceiverNoise::Filtered) {
+                        settings.deemphasis = false;
+                        profile.settings.rx_audio.deemphasis.enabled = false;
+                    }
                     let binding = &mut profile.settings.signals.rx.squelch.binding;
                     binding.source = SignalSource::SoundChipGpio;
                     binding.pins.clear();
-                    profile.settings.rx_audio.deemphasis.enabled = false;
                 }
                 if settings.cos_source != CosSource::Dsp {
                     settings.cos_inverted = inverted;
@@ -1159,8 +1308,10 @@ impl ProvisionalRadio {
                 profile.settings.rx_audio.deemphasis.enabled = true;
             }
             Measurement::Squelch if now >= check.expires => {
-                settings.deemphasis = false;
-                profile.settings.rx_audio.deemphasis.enabled = false;
+                if self.receiver_noise == Some(ReceiverNoise::Filtered) {
+                    settings.deemphasis = false;
+                    profile.settings.rx_audio.deemphasis.enabled = false;
+                }
                 if let Some(inverted) = self.hardware_cos_inversion {
                     settings.cos_source = CosSource::Hardware;
                     settings.cos_inverted = inverted;
@@ -1200,6 +1351,18 @@ impl ProvisionalRadio {
                 self.original_mixers[index] = Some(self.mixer(target)?);
             }
         }
+        self.settings.capture_gain = self
+            .settings
+            .capture_gain
+            .or(self.original_mixers[0].map(|level| level.max(16)));
+        self.settings.tx_a_gain = self
+            .settings
+            .tx_a_gain
+            .or(self.original_mixers[1].map(|level| level.max(16)));
+        self.settings.tx_b_gain = self
+            .settings
+            .tx_b_gain
+            .or(self.original_mixers[2].map(|level| level.max(16)));
         Ok(())
     }
 
@@ -1367,6 +1530,12 @@ fn hardware(
         fields.insert("gpio".into(), json!({"wiring_profile": wiring}));
         interface.selected_preset = Some(preset);
         interface.capabilities.external_ctcss = preset.dedicated_ctcss();
+        if preset.radioless() {
+            interface.capabilities.ptt = false;
+            interface.capabilities.dsp_squelch = false;
+            interface.capabilities.dsp_ctcss = false;
+            interface.capabilities.dcs = false;
+        }
         if preset == setup::PresetId::DingotelSph {
             interface.control_pins.push("3".into());
         }
@@ -1374,6 +1543,7 @@ fn hardware(
     PortHardware {
         selected: interface,
         interface: fields,
+        sa818_restore: None,
     }
 }
 
@@ -1620,6 +1790,15 @@ impl Host {
             .map_err(|_| RuntimeError::Device)?;
         let (events_send, events) = RingBuffer::new(32);
         let (pcm_send, pcm) = RingBuffer::new(CAPTURE_SAMPLES / PROBE_PACKET + 32);
+        let reference_peak = if hardware
+            .selected
+            .selected_preset
+            .is_some_and(setup::PresetId::radioless)
+        {
+            0.063_095_73 // −24 dBFS for direct speaker playback.
+        } else {
+            REFERENCE_PEAK
+        };
         let callbacks = Box::new(Callbacks {
             epoch: Instant::now(),
             drive: Drive::new(self.runtime.configuration_gate()),
@@ -1635,7 +1814,7 @@ impl Host {
             dtmf_gain: AtomicU32::new(detector_multiplier(settings.dtmf_gain_db)),
             reference_phase: AtomicU32::new(0),
             reference: std::array::from_fn(|i| {
-                (std::f32::consts::TAU * i as f32 / 48.0).sin() * REFERENCE_PEAK
+                (std::f32::consts::TAU * i as f32 / 48.0).sin() * reference_peak
             }),
         });
         let mut owner = ProvisionalRadio {
@@ -1658,6 +1837,11 @@ impl Host {
             close_started: None,
             restoration_failed: false,
             hardware_cos_inversion: None,
+            receiver_noise: None,
+            dtmf_deemphasis: None,
+            dtmf_deemphasis_changed: false,
+            sa818_monitor: None,
+            sa818_dsp_verified: false,
         };
         let context = ptr::from_ref(owner.callbacks.as_ref())
             .cast::<c_void>()
@@ -1726,6 +1910,15 @@ impl Host {
             }
             return;
         }
+        if kind == Measurement::Squelch {
+            let check = owner.measurement.as_ref().expect("active probe");
+            if check.passed {
+                owner.sa818_dsp_verified = true;
+            } else if now >= check.expires && owner.restore_sa818_squelch().is_err() {
+                owner.closing = true;
+                return;
+            }
+        }
         let threshold = owner.measurement.as_ref().and_then(|check| {
             (kind == Measurement::Squelch
                 && check.tested_squelch_level.is_none()
@@ -1750,21 +1943,19 @@ impl Host {
             return;
         }
         if let Some((settings, profile)) = owner.calibration(now) {
-            if kind != Measurement::Dtmf {
-                let mut measurement_profile = profile.clone();
-                if !matches!(kind, Measurement::Squelch | Measurement::Cos) {
-                    tune_receive(&mut measurement_profile, kind, settings.cos_inverted);
-                }
-                if self
-                    .apply_commissioning_profile(
-                        &measurement_profile,
-                        measurement_profile != profile,
-                    )
-                    .is_err()
-                {
-                    self.commissioning.as_mut().expect("retained owner").closing = true;
-                    return;
-                }
+            let mut measurement_profile = profile.clone();
+            if !matches!(
+                kind,
+                Measurement::Squelch | Measurement::Cos | Measurement::Dtmf
+            ) {
+                tune_receive(&mut measurement_profile, kind, settings.cos_inverted);
+            }
+            if self
+                .apply_commissioning_profile(&measurement_profile, measurement_profile != profile)
+                .is_err()
+            {
+                self.commissioning.as_mut().expect("retained owner").closing = true;
+                return;
             }
             let owner = self.commissioning.as_mut().expect("retained owner");
             owner.callbacks.dtmf_gain.store(
@@ -1784,10 +1975,19 @@ impl Host {
         } else if owner.measurement.as_ref().is_some_and(|check| match kind {
             Measurement::Squelch => !check.passed && now >= check.expires,
             Measurement::Cos => check.passed || now >= check.expires,
+            Measurement::Dtmf => {
+                !check.passed && (check.adjusted || check.clipped || now >= check.expires)
+            }
             _ => false,
-        }) && self.restore_commissioning_profile().is_err()
-        {
-            self.commissioning.as_mut().expect("retained owner").closing = true;
+        }) {
+            if kind == Measurement::Dtmf {
+                owner
+                    .dtmf_deemphasis
+                    .get_or_insert(DtmfDeemphasis::Inconclusive);
+            }
+            if self.restore_commissioning_profile().is_err() {
+                self.commissioning.as_mut().expect("retained owner").closing = true;
+            }
         }
     }
 
@@ -1862,11 +2062,30 @@ impl Host {
                 owner.measurement = None;
                 self.restore_commissioning_profile()?;
             }
-            Input::Measure(kind) => {
+            Input::Measure(kind) | Input::Sa818Measure(kind, _) => {
                 owner.stop();
                 owner.callbacks.probe_request.store(0, Ordering::Release);
                 if kind == Measurement::Cos && !owner.hardware.selected.capabilities.cos {
                     return Err(RuntimeError::Unavailable);
+                }
+                if let Input::Sa818Measure(_, channel) = input {
+                    if !matches!(kind, Measurement::Noise | Measurement::Squelch)
+                        || !owner.hardware.selected.capabilities.dsp_squelch
+                    {
+                        return Err(RuntimeError::Rejected);
+                    }
+                    if let Err(error) = owner.open_sa818_squelch(channel) {
+                        owner.restore_sa818_squelch()?;
+                        return Err(error);
+                    }
+                } else if kind == Measurement::Cos {
+                    owner.restore_sa818_squelch()?;
+                }
+                if kind == Measurement::Noise {
+                    owner.receiver_noise = None;
+                } else if kind == Measurement::Dtmf {
+                    owner.dtmf_deemphasis = None;
+                    owner.dtmf_deemphasis_changed = false;
                 }
                 let fallback_cos = kind == Measurement::Cos
                     && owner.settings.cos_source == CosSource::Dsp
@@ -1991,8 +2210,16 @@ impl Host {
                 owner.measurement = None;
                 owner.callbacks.probe_request.store(0, Ordering::Release);
                 let tx = &owner.profile.settings.signals.tx;
-                if !owner.hardware.selected.capabilities.ptt
-                    || tx.ptt.source == SignalSource::NoActuator
+                let speaker = signal == TestSignal::Reference
+                    && tx.ptt.source == SignalSource::NoActuator
+                    && owner
+                        .hardware
+                        .selected
+                        .selected_preset
+                        .is_some_and(setup::PresetId::radioless);
+                if !speaker
+                    && (!owner.hardware.selected.capabilities.ptt
+                        || tx.ptt.source == SignalSource::NoActuator)
                 {
                     return Err(RuntimeError::Unavailable);
                 }
@@ -2019,9 +2246,11 @@ impl Host {
                     self.restore_commissioning_profile()?;
                 }
                 let owner = self.commissioning_owner(id)?;
+                owner.apply_mixer(1, owner.settings.tx_a_gain)?;
+                owner.apply_mixer(2, owner.settings.tx_b_gain)?;
                 let now = owner.callbacks.now();
                 let idle = owner.callbacks.ptt_idle_ms.load(Ordering::Acquire);
-                if idle == 0 || now.saturating_sub(idle - 1) > FRESH_MS {
+                if !speaker && (idle == 0 || now.saturating_sub(idle - 1) > FRESH_MS) {
                     return Err(RuntimeError::Unavailable);
                 }
                 owner.callbacks.drive.arm(now, drive, timeout)?;
@@ -2065,22 +2294,39 @@ impl Engine {
         self.run(|host| host.unassigned_sa818_devices())
             .unwrap_or_default()
     }
+    fn check_sa818(host: &mut Host, id: ResourceId, device: &str) -> Result<(), RuntimeError> {
+        let owner = host.commissioning_owner(id)?;
+        let now = owner.callbacks.now();
+        let idle = owner.callbacks.ptt_idle_ms.load(Ordering::Acquire);
+        if owner.callbacks.drive.active(now).is_some()
+            || idle == 0
+            || now.saturating_sub(idle - 1) > FRESH_MS
+        {
+            return Err(RuntimeError::Busy);
+        }
+        host.unassigned_sa818_devices()?
+            .iter()
+            .any(|candidate| candidate == device)
+            .then_some(())
+            .ok_or(RuntimeError::Unavailable)
+    }
+
+    pub(crate) fn commissioning_check_sa818_native(
+        self: &Arc<Self>,
+        id: ResourceId,
+        device: String,
+    ) -> Result<(), RuntimeError> {
+        self.run(move |host| Self::check_sa818(host, id, &device))
+    }
+
     pub(crate) fn commissioning_prepare_sa818_native(
         self: &Arc<Self>,
         id: ResourceId,
         device: String,
     ) -> Result<Reading, RuntimeError> {
         self.run(move |host| {
-            let owner = host.commissioning_owner(id)?;
-            let now = owner.callbacks.now();
-            let idle = owner.callbacks.ptt_idle_ms.load(Ordering::Acquire);
-            if owner.callbacks.drive.active(now).is_some()
-                || idle == 0
-                || now.saturating_sub(idle - 1) > FRESH_MS
-                || !host.unassigned_sa818_devices()?.contains(&device)
-            {
-                return Err(RuntimeError::Busy);
-            }
+            Self::check_sa818(host, id, &device)?;
+            host.commissioning_owner(id)?.restore_sa818_squelch()?;
             host.input_commissioning(id, Input::Stop, None)
         })
     }
@@ -2146,6 +2392,7 @@ impl Engine {
             }
             let mut owner = host.commissioning.take().expect("confirmed owner");
             if owner.restoration_failed {
+                owner.restore_sa818_squelch()?;
                 return Err(RuntimeError::Preparation);
             }
             owner.persist_mixers();
@@ -2213,6 +2460,37 @@ mod tests {
         check.observe_carrier(true, 200);
         assert_eq!(check.prompt(3_199), RecordVoice);
         assert_eq!(check.prompt(3_200), UnkeyRadio);
+    }
+
+    #[test]
+    fn dtmf_capture_keeps_pcm_after_a_short_carrier_dropout() {
+        let (events, mut received) = RingBuffer::new(16);
+        let (pcm, mut captured) = RingBuffer::new(16);
+        let mut probe = ReceiveProbe::new(events, pcm);
+        let token = DTMF_CAPTURE | 4;
+        let samples = [0.01; PROBE_PACKET];
+        probe.observe(token, false, &samples, 1.0, 0);
+        probe.observe(token, true, &samples, 1.0, 20);
+        probe.observe(token, false, &samples, 1.0, 30);
+        probe.observe(token, true, &samples, 1.0, 150);
+        probe.observe(token, false, &samples, 1.0, 160);
+        let settled = 160 + DTMF_IDLE_SETTLE_MS;
+        probe.observe(token, false, &samples, 1.0, settled - 1);
+
+        let lengths: Vec<_> = std::iter::from_fn(|| captured.pop().ok())
+            .map(|packet| packet.len)
+            .collect();
+        assert_eq!(lengths, [PROBE_PACKET, 0, PROBE_PACKET, 0]);
+        assert!(
+            std::iter::from_fn(|| received.pop().ok())
+                .all(|(_, event)| !matches!(event, ProbeEvent::DtmfComplete(_)))
+        );
+
+        probe.observe(token, false, &samples, 1.0, settled);
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::DtmfComplete(true)
+        ));
     }
 
     #[test]

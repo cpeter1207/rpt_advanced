@@ -261,6 +261,18 @@ impl Runtime for NativeRuntime {
         self.engine.commissioning_sa818_devices_native()
     }
 
+    fn commissioning_read_sa818(
+        &self,
+        id: ResourceId,
+        device: &str,
+    ) -> Result<crate::commissioning_sa818::Channel, Fault> {
+        self.await_commissioning_retirement(|| {
+            self.engine
+                .commissioning_check_sa818_native(id, device.to_owned())
+        })?;
+        crate::commissioning_sa818::read(device).map_err(fault)
+    }
+
     fn commissioning_program_sa818(
         &self,
         id: ResourceId,

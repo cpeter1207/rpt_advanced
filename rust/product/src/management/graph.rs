@@ -620,6 +620,7 @@ mod factory_profile_tests {
             .unwrap();
         let id = fresh().unwrap();
         let hardware = PortHardware {
+            sa818_restore: None,
             selected: Interface {
                 id: "usb:1-1".into(), label: "Fixture".into(), available: true,
                 device_identifier: "1-1".into(), serial: None, location: None, audio: None,
@@ -683,6 +684,178 @@ mod factory_profile_tests {
                 .port_keys()
                 .any(|(key, port)| port == id && key.as_str().starts_with("hilltop-repeater-"))
         );
+    }
+
+    #[test]
+    fn commissioning_radioless_persists_gpio_microphone_and_speaker_audio() {
+        use crate::commissioning::{
+            AudioPair, Capabilities, CosSource, Interface, Mode, PortHardware, PresetId, Settings,
+            ToneFamily, ToneOutput,
+        };
+        use crate::management::commissioning::stage_sections;
+        use rpt_advanced_core::config::resources::profiles::radio::{
+            AudioBackend, DuplexMode, OutputRoute, SignalSource,
+        };
+
+        for (preset, playback_channels, inverted, routes) in [
+            (
+                PresetId::AllScanRadioless,
+                1,
+                true,
+                [OutputRoute::Voice, OutputRoute::Voice],
+            ),
+            (
+                PresetId::ClearRls,
+                2,
+                false,
+                [OutputRoute::Voice, OutputRoute::Disabled],
+            ),
+        ] {
+            let site = fresh().unwrap();
+            let id = fresh().unwrap();
+            let mut graph = Graph {
+                site,
+                ports: Vec::new(),
+                members: Vec::new(),
+                rows: BTreeMap::new(),
+            };
+            let metadata = graph
+                .insert(Binding {
+                    id: site,
+                    scope: Scope::Site(site),
+                    kind: Kind::Metadata,
+                })
+                .unwrap();
+            graph
+                .replace(
+                    metadata,
+                    json!({"name":"Test site","inherit_from":null})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+
+            let topology = "1-2.3";
+            let hardware = PortHardware {
+                sa818_restore: None,
+                selected: Interface {
+                    id: format!("usb:{topology}"),
+                    label: preset.describe().name.into(),
+                    available: true,
+                    device_identifier: topology.into(),
+                    serial: None,
+                    location: Some(topology.into()),
+                    audio: Some(AudioPair {
+                        alsa_card: 1,
+                        capture_index: 3,
+                        playback_index: 4,
+                        capture_channels: 1,
+                        playback_channels,
+                    }),
+                    // Generic USB GPIO detection must not make this preset an RF actuator.
+                    capabilities: Capabilities {
+                        cos: true,
+                        ptt: true,
+                        ..Capabilities::default()
+                    },
+                    control_pins: Vec::new(),
+                    usb_identity: None,
+                    presets: vec![preset.describe()],
+                    recommended_preset: Some(preset),
+                    selected_preset: Some(preset),
+                    control_note: None,
+                },
+                interface: json!({
+                    "audio": {
+                        "backend":"radio_interface", "device_selection":"exact",
+                        "device_identifier":topology, "input_device_channels":1,
+                        "output_device_channels":playback_channels
+                    },
+                    "gpio": {"wiring_profile":preset.wiring()}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            };
+            let mut settings = Settings {
+                name: "Local console".into(),
+                ..Settings::default()
+            };
+            preset.seed(&mut settings);
+            settings.ptt_pin = Some("3".into());
+            for invalid in [
+                Settings {
+                    mode: Mode::Repeater,
+                    ..settings.clone()
+                },
+                Settings {
+                    cos_source: CosSource::Dsp,
+                    ..settings.clone()
+                },
+                Settings {
+                    deemphasis: true,
+                    ..settings.clone()
+                },
+                Settings {
+                    tx_preemphasis: true,
+                    ..settings.clone()
+                },
+                Settings {
+                    tone_output: ToneOutput::B,
+                    ..settings.clone()
+                },
+                Settings {
+                    tone_family: ToneFamily::Ctcss,
+                    rx_tone_enabled: true,
+                    tx_tone_enabled: true,
+                    ..settings.clone()
+                },
+            ] {
+                assert_eq!(
+                    stage_sections(&mut graph, id, &invalid, &hardware),
+                    Err(Fault::Invalid)
+                );
+                assert!(graph.ports.is_empty());
+            }
+            stage_sections(&mut graph, id, &settings, &hardware).unwrap();
+
+            let manifest = graph.manifest(fresh().unwrap()).unwrap();
+            let candidate = graph.assemble(&manifest).unwrap();
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let profile = profiles.port(id).unwrap();
+            for kind in [
+                Kind::Interface,
+                Kind::RxAudio,
+                Kind::RxSignaling,
+                Kind::TxAudio,
+                Kind::TxSignaling,
+            ] {
+                let binding = candidate.registry().binding(Scope::Port(id), kind).unwrap();
+                assert!(manifest.reference(binding.id).is_some(), "{kind:?}");
+            }
+            assert_eq!(profile.interface.audio.backend, AudioBackend::SoundChip);
+            assert_eq!(profile.interface.audio.device_identifier, topology);
+            assert_eq!(
+                profile.interface.audio.output_device_channels,
+                playback_channels
+            );
+            assert_eq!(profile.general.duplex_mode, DuplexMode::Half);
+            let rx = &profile.signals.rx;
+            let tx = &profile.signals.tx;
+            assert!(rx.squelch.enabled);
+            assert_eq!(rx.squelch.binding.source, SignalSource::SoundChipGpio);
+            assert_eq!(rx.squelch.binding.inverted, inverted);
+            assert!(rx.squelch.binding.pins.is_empty());
+            assert!(!rx.vad_enabled);
+            assert_eq!(tx.ptt.source, SignalSource::NoActuator);
+            assert!(tx.ptt.pins.is_empty());
+            assert!(!tx.ptt.inverted);
+            assert!(!rx.ctcss.enabled && !rx.dcs.enabled && !tx.ctcss.enabled && !tx.dcs.enabled);
+            assert!(profile.rx_audio.enabled && profile.tx_audio.enabled);
+            assert!(!profile.rx_audio.deemphasis.enabled && !profile.tx_audio.preemphasis.enabled);
+            assert_eq!(profile.tx_audio.routes, routes);
+        }
     }
 
     #[test]

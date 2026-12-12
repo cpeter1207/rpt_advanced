@@ -9,6 +9,10 @@ const TARGET_VOICE_LUFS: f64 = -23.0;
 const VOICE_AVERAGE_TOLERANCE: f64 = 6.0;
 const VOICE_PEAK_TOLERANCE: f64 = 1.0;
 const TARGET_CTCSS_CODES: f64 = 2_400.0;
+const DTMF_RATE: f64 = 48_000.0;
+const DTMF_WINDOW: usize = 1_920;
+const DTMF_FREQUENCIES: [f64; 8] = [697.0, 770.0, 852.0, 941.0, 1209.0, 1336.0, 1477.0, 1633.0];
+const DTMF_KEYS: &[u8; 16] = b"123A456B789C*0#D";
 
 fn voice_gain_delta(levels: SpeechLevels) -> Option<f64> {
     // Include the positive digital rail when native PCM uses signed 16-bit scaling.
@@ -58,8 +62,224 @@ fn dtmf_peak(samples: &[f32], expected: &[char]) -> Option<f64> {
     (peak > 0.0 && peak < 1.0).then_some(f64::from(peak))
 }
 
+pub(crate) struct DtmfCalibration {
+    /// A clear recommendation. None preserves the currently selected mode.
+    pub(crate) deemphasis: Option<bool>,
+    /// Detector-only gain fitted to the waveform in the resulting mode.
+    pub(crate) gain_db: f64,
+}
+
+/// Compare the same unfiltered DTMF capture with and without receiver de-emphasis.
+pub(crate) fn calibrate_dtmf(
+    samples: &[f32],
+    carrier_ends: &[usize],
+    expected: &[char],
+    current_gain: f64,
+    current_deemphasis: bool,
+    corner_hz: f64,
+) -> Option<DtmfCalibration> {
+    dtmf_peak(samples, expected)?;
+    let filtered = deemphasized_pcm(samples, carrier_ends, corner_hz);
+    let preferred = filtered
+        .as_deref()
+        .and_then(|filtered| prefer_deemphasis(samples, filtered, carrier_ends, expected));
+    let fit = |enabled, deemphasis| {
+        let input = if enabled {
+            filtered.as_deref()?
+        } else {
+            samples
+        };
+        let gain_db = fit_dtmf(input, carrier_ends, expected, current_gain)?;
+        Some(DtmfCalibration {
+            deemphasis,
+            gain_db,
+        })
+    };
+    if let Some(enabled) = preferred {
+        let result = fit(enabled, Some(enabled));
+        if result.is_some() || enabled == current_deemphasis {
+            return result;
+        }
+    }
+    fit(current_deemphasis, None)
+}
+
+fn deemphasized_pcm(samples: &[f32], carrier_ends: &[usize], corner_hz: f64) -> Option<Vec<f32>> {
+    if !(0.0..DTMF_RATE / 2.0).contains(&corner_hz) || corner_hz == 0.0 {
+        return None;
+    }
+    // Match the released USBRadioPlus one-pole biquad, normalized at 1 kHz.
+    let pole = (-std::f64::consts::TAU * corner_hz / DTMF_RATE).exp();
+    let reference = std::f64::consts::TAU * 1_000.0 / DTMF_RATE;
+    let numerator = (1.0 + pole * pole - 2.0 * pole * reference.cos()).sqrt() as f32;
+    let pole = pole as f32;
+    let mut output = Vec::with_capacity(samples.len());
+    let mut start = 0;
+    for end in carrier_ends.iter().copied().chain([samples.len()]) {
+        let mut state = 0.0;
+        for &sample in samples.get(start..end)? {
+            state = numerator * sample + pole * state;
+            output.push(state);
+        }
+        start = end;
+    }
+    Some(output)
+}
+
+#[derive(Clone, Copy)]
+struct DtmfTone {
+    offset: usize,
+    low_power: f64,
+    high_power: f64,
+}
+
+fn prefer_deemphasis(
+    samples: &[f32],
+    filtered: &[f32],
+    carrier_ends: &[usize],
+    expected: &[char],
+) -> Option<bool> {
+    let expected_keys = expected.iter().try_fold(0_u16, |mask, &digit| {
+        let index = DTMF_KEYS.iter().position(|&key| char::from(key) == digit)?;
+        Some(mask | 1 << index)
+    })?;
+    let count = expected_keys.count_ones();
+    if count < 3 {
+        return None;
+    }
+
+    let weights: [f64; DTMF_WINDOW] = std::array::from_fn(|i| {
+        0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / DTMF_WINDOW as f64).cos()
+    });
+    let coefficients = DTMF_FREQUENCIES
+        .map(|frequency| 2.0 * (std::f64::consts::TAU * frequency / DTMF_RATE).cos());
+    let mut tones: [Option<DtmfTone>; 16] = [None; 16];
+    let mut start = 0;
+    for end in carrier_ends.iter().copied().chain([samples.len()]) {
+        let hop = DTMF_WINDOW / 2;
+        for (window, block) in samples
+            .get(start..end)?
+            .windows(DTMF_WINDOW)
+            .step_by(hop)
+            .enumerate()
+        {
+            let (bands, mean_square) = dtmf_bands(block, &weights, &coefficients);
+            let (Some(row), Some(column)) =
+                (dominant_band(&bands[..4]), dominant_band(&bands[4..]))
+            else {
+                continue;
+            };
+            let index = row * 4 + column;
+            let low_power = bands[row];
+            let high_power = bands[4 + column];
+            if expected_keys & (1 << index) == 0 || low_power + high_power < 0.85 * mean_square {
+                continue;
+            }
+            if tones[index].is_none_or(|prior| {
+                low_power.min(high_power) > prior.low_power.min(prior.high_power)
+            }) {
+                tones[index] = Some(DtmfTone {
+                    offset: start + window * hop,
+                    low_power,
+                    high_power,
+                });
+            }
+        }
+        start = end;
+    }
+
+    let mut total_twist = 0.0;
+    let (mut before_min, mut before_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut after_min, mut after_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (index, tone) in tones.into_iter().enumerate() {
+        if expected_keys & (1 << index) == 0 {
+            continue;
+        }
+        let tone = tone?;
+        let (corrected, _) = dtmf_bands(
+            filtered.get(tone.offset..tone.offset + DTMF_WINDOW)?,
+            &weights,
+            &coefficients,
+        );
+        let before = 10.0 * (tone.high_power / tone.low_power).log10();
+        let after = 10.0 * (corrected[4 + index % 4] / corrected[index / 4]).log10();
+        if !before.is_finite() || !after.is_finite() {
+            return None;
+        }
+        total_twist += before;
+        before_min = before_min.min(before);
+        before_max = before_max.max(before);
+        after_min = after_min.min(after);
+        after_max = after_max.max(after);
+    }
+    // An encoder's common high-band twist cancels out of the spread. The
+    // receiver filter should remove a frequency-dependent spread to justify ON.
+    let before_spread = before_max - before_min;
+    let after_spread = after_max - after_min;
+    const CONSISTENT_TWIST_SPREAD_DB: f64 = 1.5;
+    const CLEAR_SPREAD_ADVANTAGE_DB: f64 = 1.5;
+    if before_max <= -1.5
+        || (before_spread <= CONSISTENT_TWIST_SPREAD_DB
+            && after_spread - before_spread >= CLEAR_SPREAD_ADVANTAGE_DB)
+    {
+        Some(false)
+    } else if total_twist / f64::from(count) >= 1.0
+        && after_spread <= CONSISTENT_TWIST_SPREAD_DB
+        && before_spread - after_spread >= CLEAR_SPREAD_ADVANTAGE_DB
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn dominant_band(bands: &[f64]) -> Option<usize> {
+    let (index, &peak) = bands
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+    (peak > 0.0
+        && bands
+            .iter()
+            .enumerate()
+            .all(|(other, power)| other == index || 4.0 * power <= peak))
+    .then_some(index)
+}
+
+fn dtmf_bands(
+    samples: &[f32],
+    weights: &[f64; DTMF_WINDOW],
+    coefficients: &[f64; 8],
+) -> ([f64; 8], f64) {
+    let mut previous = [0.0; 8];
+    let mut older = [0.0; 8];
+    let mut square_sum = 0.0;
+    for (&sample, &weight) in samples.iter().zip(weights) {
+        let sample = f64::from(sample);
+        let weighted = sample * weight;
+        square_sum += sample * weighted;
+        for bin in 0..8 {
+            let next = weighted + coefficients[bin] * previous[bin] - older[bin];
+            older[bin] = previous[bin];
+            previous[bin] = next;
+        }
+    }
+    let weight_sum = DTMF_WINDOW as f64 / 2.0;
+    let bands = std::array::from_fn(|bin| {
+        let power = previous[bin].powi(2) + older[bin].powi(2)
+            - coefficients[bin] * previous[bin] * older[bin];
+        2.0 * power.max(0.0) / weight_sum.powi(2)
+    });
+    (bands, square_sum / weight_sum)
+}
+
 /// Replay only the captured operator probe, using the same RF detector as normal service.
-pub(crate) fn fit_dtmf(samples: &[f32], expected: &[char], current_gain: f64) -> Option<f64> {
+pub(crate) fn fit_dtmf(
+    samples: &[f32],
+    carrier_ends: &[usize],
+    expected: &[char],
+    current_gain: f64,
+) -> Option<f64> {
     let peak = dtmf_peak(samples, expected)?;
     let upper = (20.0 * (0.9 / peak).log10()).min(30.0);
     let base = current_gain.min(upper).max(-30.0);
@@ -73,7 +293,7 @@ pub(crate) fn fit_dtmf(samples: &[f32], expected: &[char], current_gain: f64) ->
     let mut scratch = [0.0_f32; 960];
     let mut passing = None;
     for gain in levels {
-        if decodes_at_gain(samples, expected, gain, &mut scratch)? {
+        if decodes_at_gain(samples, carrier_ends, expected, gain, &mut scratch)? {
             passing = Some(gain);
             break;
         }
@@ -83,9 +303,21 @@ pub(crate) fn fit_dtmf(samples: &[f32], expected: &[char], current_gain: f64) ->
     for candidate in [gain, (gain + 3.0).min(upper), (gain - 3.0).max(-30.0)] {
         if candidate + 1.5 <= upper
             && candidate - 1.5 >= -30.0
-            && decodes_at_gain(samples, expected, candidate - 1.5, &mut scratch)?
-            && decodes_at_gain(samples, expected, candidate, &mut scratch)?
-            && decodes_at_gain(samples, expected, candidate + 1.5, &mut scratch)?
+            && decodes_at_gain(
+                samples,
+                carrier_ends,
+                expected,
+                candidate - 1.5,
+                &mut scratch,
+            )?
+            && decodes_at_gain(samples, carrier_ends, expected, candidate, &mut scratch)?
+            && decodes_at_gain(
+                samples,
+                carrier_ends,
+                expected,
+                candidate + 1.5,
+                &mut scratch,
+            )?
         {
             return Some(candidate);
         }
@@ -95,6 +327,7 @@ pub(crate) fn fit_dtmf(samples: &[f32], expected: &[char], current_gain: f64) ->
 
 fn decodes_at_gain(
     samples: &[f32],
+    carrier_ends: &[usize],
     expected: &[char],
     gain: f64,
     scratch: &mut [f32],
@@ -103,19 +336,26 @@ fn decodes_at_gain(
     let multiplier = 10.0_f64.powf(gain / 20.0) as f32;
     let mut next = expected.iter();
     let mut exact = true;
-    for input in samples.chunks(scratch.len()) {
-        let samples = &mut scratch[..input.len()];
-        samples
-            .iter_mut()
-            .zip(input)
-            .for_each(|(dst, sample)| *dst = sample * multiplier);
-        detector.process(true, samples, |digit| exact &= next.next() == Some(&digit));
+    let mut start = 0;
+    for end in carrier_ends.iter().copied().chain([samples.len()]) {
+        for input in samples.get(start..end)?.chunks(scratch.len()) {
+            let samples = &mut scratch[..input.len()];
+            samples
+                .iter_mut()
+                .zip(input)
+                .for_each(|(dst, sample)| *dst = sample * multiplier);
+            detector.process(true, samples, |digit| exact &= next.next() == Some(&digit));
+            if !exact {
+                return Some(false);
+            }
+        }
+        detector.process(false, &mut [], |digit| exact &= next.next() == Some(&digit));
         if !exact {
             return Some(false);
         }
+        start = end;
     }
-    detector.process(false, &mut [], |digit| exact &= next.next() == Some(&digit));
-    Some(exact && next.next().is_none())
+    Some(next.next().is_none())
 }
 
 #[cfg(test)]
@@ -171,9 +411,144 @@ mod tests {
 
     #[test]
     fn replay_refuses_to_fit_missing_clipped_or_nonfinite_samples() {
-        assert_eq!(fit_dtmf(&[0.0; 960], &['1'], 0.0), None);
-        assert_eq!(fit_dtmf(&[1.0; 960], &['1'], 0.0), None);
-        assert_eq!(fit_dtmf(&[f32::NAN; 960], &['1'], 0.0), None);
-        assert_eq!(fit_dtmf(&[0.5; 960], &[], 0.0), None);
+        assert_eq!(fit_dtmf(&[0.0; 960], &[], &['1'], 0.0), None);
+        assert_eq!(fit_dtmf(&[1.0; 960], &[], &['1'], 0.0), None);
+        assert_eq!(fit_dtmf(&[f32::NAN; 960], &[], &['1'], 0.0), None);
+        assert_eq!(fit_dtmf(&[0.5; 960], &[], &[], 0.0), None);
+    }
+
+    #[test]
+    fn dtmf_replay_completes_each_digit_on_its_captured_carrier_drop() {
+        let tone: Vec<_> = (0..4_800)
+            .map(|index| {
+                let phase = std::f32::consts::TAU * index as f32 / 48_000.0;
+                0.031 * ((phase * 697.0).sin() + (phase * 1209.0).sin())
+            })
+            .collect();
+        let samples = [tone.as_slice(), tone.as_slice()].concat();
+        assert_eq!(fit_dtmf(&samples, &[], &['1', '1'], 0.0), None);
+        assert!(fit_dtmf(&samples, &[tone.len()], &['1', '1'], 0.0).is_some());
+    }
+
+    const PROBE: [char; 4] = ['1', 'A', 'D', '*'];
+    const CORNER_HZ: f64 = 300.0;
+
+    fn calibration_sequence(emphasis: f64, level: f64, twist_db: f64) -> Vec<f32> {
+        let pole = (-std::f64::consts::TAU * CORNER_HZ / 48_000.0).exp();
+        let response = |hz: f64| {
+            let phase = std::f64::consts::TAU * hz / 48_000.0;
+            ((1.0 - pole).powi(2) + 4.0 * pole * (phase / 2.0).sin().powi(2)).sqrt()
+        };
+        let high_gain = 10.0_f64.powf(twist_db / 20.0);
+        let mut output = Vec::new();
+        for (low, high) in [
+            (697.0, 1209.0),
+            (697.0, 1633.0),
+            (941.0, 1633.0),
+            (941.0, 1209.0),
+        ] {
+            let scale = |hz| level * (response(hz) / response(1_000.0)).powf(emphasis);
+            output.extend((0..6_000).map(|i| {
+                let phase = std::f64::consts::TAU * f64::from(i) / 48_000.0;
+                (scale(low) * (phase * low).sin() + high_gain * scale(high) * (phase * high).sin())
+                    as f32
+            }));
+            output.resize(output.len() + 4_800, 0.0);
+        }
+        output
+    }
+
+    #[test]
+    fn dtmf_emphasis_selects_on_for_preemphasized_pcm_and_fits_the_gain() {
+        for twist_db in [0.0, 3.0] {
+            let samples = calibration_sequence(1.0, 0.001, twist_db);
+            let result = calibrate_dtmf(&samples, &[], &PROBE, 0.0, false, CORNER_HZ).unwrap();
+            assert_eq!(
+                result.deemphasis,
+                Some(true),
+                "{twist_db} dB transmitter twist"
+            );
+            assert!(result.gain_db > 0.0);
+        }
+    }
+
+    #[test]
+    fn dtmf_emphasis_selects_off_for_already_balanced_pcm() {
+        for emphasis in [0.0, -1.0] {
+            let samples = calibration_sequence(emphasis, 0.08, 0.0);
+            let result = calibrate_dtmf(&samples, &[], &PROBE, 0.0, true, CORNER_HZ).unwrap();
+            assert_eq!(result.deemphasis, Some(false));
+        }
+    }
+
+    #[test]
+    fn dtmf_emphasis_selects_off_for_common_transmitter_twist() {
+        let samples = calibration_sequence(0.0, 0.08, 3.0);
+        let result = calibrate_dtmf(&samples, &[], &PROBE, 0.0, true, CORNER_HZ).unwrap();
+        assert_eq!(result.deemphasis, Some(false));
+    }
+
+    #[test]
+    fn dtmf_emphasis_preserves_the_current_mode_if_the_preferred_mode_cannot_decode() {
+        let samples = calibration_sequence(0.0, 0.08, 5.0);
+        let filtered = deemphasized_pcm(&samples, &[], CORNER_HZ).unwrap();
+        assert_eq!(
+            prefer_deemphasis(&samples, &filtered, &[], &PROBE),
+            Some(false)
+        );
+        assert!(fit_dtmf(&samples, &[], &PROBE, 0.0).is_none());
+        let result = calibrate_dtmf(&samples, &[], &PROBE, 0.0, true, CORNER_HZ).unwrap();
+        assert_eq!(result.deemphasis, None);
+    }
+
+    #[test]
+    fn dtmf_emphasis_preserves_each_current_mode_when_measured_twist_is_ambiguous() {
+        let samples = calibration_sequence(0.5, 0.08, 0.0);
+        for enabled in [false, true] {
+            let result = calibrate_dtmf(&samples, &[], &PROBE, 0.0, enabled, CORNER_HZ).unwrap();
+            assert_eq!(result.deemphasis, None);
+        }
+    }
+
+    #[test]
+    fn dtmf_emphasis_requires_the_exact_sequence_and_an_unclipped_capture() {
+        let mut samples = calibration_sequence(1.0, 0.08, 0.0);
+        let wrong_order = ['A', '1', 'D', '*'];
+        assert!(calibrate_dtmf(&samples, &[], &wrong_order, 0.0, false, CORNER_HZ).is_none());
+        samples[0] = 1.0;
+        assert!(calibrate_dtmf(&samples, &[], &PROBE, 0.0, false, CORNER_HZ).is_none());
+    }
+
+    #[test]
+    fn dtmf_band_measurement_preserves_individual_tone_levels() {
+        let samples: [f32; DTMF_WINDOW] = std::array::from_fn(|i| {
+            let phase = std::f64::consts::TAU * i as f64 / DTMF_RATE;
+            (0.10 * (phase * 697.0).sin() + 0.025 * (phase * 1633.0).sin()) as f32
+        });
+        let weights = std::array::from_fn(|i| {
+            0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / DTMF_WINDOW as f64).cos()
+        });
+        let coefficients = DTMF_FREQUENCIES
+            .map(|frequency| 2.0 * (std::f64::consts::TAU * frequency / DTMF_RATE).cos());
+        let (bands, _) = dtmf_bands(&samples, &weights, &coefficients);
+        assert!(((2.0 * bands[0]).sqrt() - 0.10).abs() < 0.001);
+        assert!(((2.0 * bands[7]).sqrt() - 0.025).abs() < 0.001);
+    }
+
+    #[test]
+    fn dtmf_deemphasis_replay_has_unity_gain_at_the_reference_frequency() {
+        let samples: Vec<_> = (0..4_800)
+            .map(|i| (std::f64::consts::TAU * f64::from(i) / 48.0).sin() as f32 * 0.25)
+            .collect();
+        for corner in [100.0, CORNER_HZ, 900.0] {
+            let filtered = deemphasized_pcm(&samples, &[], corner).unwrap();
+            let energy = |pcm: &[f32]| {
+                pcm[480..]
+                    .iter()
+                    .map(|v| f64::from(*v).powi(2))
+                    .sum::<f64>()
+            };
+            assert!((energy(&filtered) / energy(&samples) - 1.0).abs() < 0.001);
+        }
     }
 }

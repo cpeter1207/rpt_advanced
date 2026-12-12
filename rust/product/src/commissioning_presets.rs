@@ -11,16 +11,21 @@ use serde::{Deserialize, Serialize};
 pub enum PresetId {
     /// Standard CM1xx radio interface wiring with DSP discovery.
     StandardUsb,
-    /// Factory SHARI wiring and a ground-key PTT.
+    /// Shared SHARI, HotSpotRadio, and ClearNode USB wiring.
+    #[serde(alias = "hot_spot_radio", alias = "clear_node")]
     Shari,
+    /// TORUN DigiGate SA818 with operator-verified USB wiring.
+    DigiGate,
     /// DMK USB Radio Interface family.
     DmkUri,
     /// Repeater Builder USB RIM family.
     RepeaterBuilderRim,
     /// Masters Communications RA and DRA boards.
     MastersRaDra,
-    /// HotSpotRadio factory wiring.
-    HotSpotRadio,
+    /// A keyed microphone and speaker on an AllScan radio-less interface.
+    AllScanRadioless,
+    /// ClearRLS microphone and speaker with operator-verified input polarity.
+    ClearRls,
     /// Dingotel or SphUSB wiring.
     DingotelSph,
     /// N1KDO / NHRC wiring without ordinary GPIO.
@@ -40,33 +45,46 @@ pub struct InterfacePreset {
     pub description: &'static str,
     /// Run hardware carrier verification before offering DSP as an alternative.
     pub prefer_hardware_cos: bool,
+    /// Setup may offer serial channel programming to this radio family.
+    pub sa818: bool,
+    /// The input and output serve a local microphone and speaker.
+    pub radioless: bool,
+    /// The operator must verify undocumented wiring or polarity.
+    pub provisional: bool,
 }
 
 impl PresetId {
-    pub(crate) const ALL: [Self; 9] = [
-        Self::StandardUsb,
+    pub(crate) const ALL: [Self; 11] = [
         Self::Shari,
+        Self::DigiGate,
         Self::DmkUri,
         Self::RepeaterBuilderRim,
         Self::MastersRaDra,
-        Self::HotSpotRadio,
         Self::DingotelSph,
         Self::Nhrc,
         Self::Aioc,
+        Self::AllScanRadioless,
+        Self::ClearRls,
+        Self::StandardUsb,
     ];
 
     pub(crate) fn describe(self) -> InterfacePreset {
         use PresetId::*;
         let (name, hardware, description) = match self {
             StandardUsb => (
-                "Standard C-Media USB radio wiring",
+                "Generic C-Media USB radio wiring",
                 false,
                 "Default GPIO 3 PTT, dedicated USB COS and CTCSS inputs, voice on output A.",
             ),
             Shari => (
-                "SHARI / SA818",
+                "SHARI / HotSpotRadio / ClearNode (SA818)",
                 true,
-                "Ground-key PTT, active-low dedicated USB COS, voice on output A. The module qualifies its tones internally.",
+                "Ground-key PTT, active-low dedicated USB COS and voice on output A. Verify ClearNode wiring with the live checks. Confirm the radio model before serial programming.",
+            ),
+            DigiGate => (
+                "TORUN DigiGate v2 (SA818)",
+                false,
+                "The board uses a CM108B and SA818. Start with common C-Media wiring and verify the carrier input, transmit keying and audio on your unit.",
             ),
             DmkUri => (
                 "DMK URI / URIx",
@@ -83,10 +101,15 @@ impl PresetId {
                 true,
                 "GPIO 3 PTT and voice on output A. Check the board and cable for separate COS, CTCSS and auxiliary audio.",
             ),
-            HotSpotRadio => (
-                "HotSpotRadio",
+            AllScanRadioless => (
+                "AllScan UCI / ANR100 (radio-less)",
                 true,
-                "Default PTT, active-low USB COS and voice on output A. Receive signaling is combined with COS.",
+                "Use with an AllScan UCI in microphone and speaker mode. The talk button uses the active-low USB input.",
+            ),
+            ClearRls => (
+                "ClearRLS (radio-less)",
+                true,
+                "The built-in microphone uses push-to-talk. Check input polarity on your unit.",
             ),
             DingotelSph => (
                 "Dingotel / SphUSB",
@@ -109,6 +132,9 @@ impl PresetId {
             name,
             description,
             prefer_hardware_cos: hardware,
+            sa818: self.sa818(),
+            radioless: self.radioless(),
+            provisional: matches!(self, ClearRls | DigiGate),
         }
     }
 
@@ -120,8 +146,16 @@ impl PresetId {
         }
     }
 
+    pub(crate) fn sa818(self) -> bool {
+        matches!(self, Self::Shari | Self::DigiGate)
+    }
+
+    pub(crate) fn radioless(self) -> bool {
+        matches!(self, Self::AllScanRadioless | Self::ClearRls)
+    }
+
     pub(crate) fn dedicated_ctcss(self) -> bool {
-        !matches!(self, Self::Shari | Self::HotSpotRadio | Self::Aioc)
+        !self.sa818() && !self.radioless() && self != Self::Aioc
     }
 
     pub(crate) fn seed(self, settings: &mut Settings) {
@@ -133,7 +167,7 @@ impl PresetId {
         settings.tone_output = ToneOutput::Shared;
         if self.describe().prefer_hardware_cos {
             settings.cos_source = CosSource::Hardware;
-            settings.cos_inverted = matches!(self, Self::Shari | Self::HotSpotRadio);
+            settings.cos_inverted = matches!(self, Self::Shari | Self::AllScanRadioless);
             if self.dedicated_ctcss() {
                 // The choice is available; the operator must still enable CTCSS
                 // and verify its independent input before relying on it.
@@ -163,7 +197,32 @@ pub(crate) fn recommend(identity: &UsbIdentity) -> Option<PresetId> {
         return None;
     }
     [
-        (Shari, &["SHARI", "SHARI PiHat", "SHARI PiXX"][..]),
+        (
+            Shari,
+            &[
+                "SHARI",
+                "SHARI PiHat",
+                "SHARI PiXX",
+                "HotSpotRadio",
+                "HotSpotRadio USB",
+                "HotSpotRadio-USB",
+                "ClearNode",
+            ][..],
+        ),
+        (DigiGate, &["DigiGate v2", "TORUN DigiGate v2"]),
+        (ClearRls, &["ClearRLS"]),
+        (
+            AllScanRadioless,
+            &[
+                "AllScan UCI80",
+                "AllScan UCI80M",
+                "AllScan UCI90",
+                "AllScan UCI120",
+                "AllScan UCI145",
+                "AllScan UCI150",
+                "AllScan ANR100",
+            ],
+        ),
         (
             DmkUri,
             &["DMK URI", "DMK URIx", "DMK URIxB", "URIx", "URIxB"],
@@ -176,7 +235,6 @@ pub(crate) fn recommend(identity: &UsbIdentity) -> Option<PresetId> {
                 "Masters Communications DRA-50",
             ],
         ),
-        (HotSpotRadio, &["HotSpotRadio", "HotSpotRadio USB"]),
     ]
     .into_iter()
     .find_map(|(preset, names)| named(identity, names).then_some(preset))
@@ -252,5 +310,48 @@ mod tests {
         PresetId::DmkUri.seed(&mut uri);
         assert_eq!(uri.rx_ctcss_source, CtcssSource::External);
         assert!(!uri.rx_tone_enabled);
+    }
+
+    #[test]
+    fn assisted_presets_distinguish_local_microphones_from_sa818_radios() {
+        let shared: PresetId = serde_json::from_str(r#""hot_spot_radio""#).unwrap();
+        assert_eq!(shared, PresetId::Shari);
+        assert_eq!(recommend(&cm119("HotSpotRadio USB")), Some(shared));
+        assert!(shared.describe().sa818);
+        assert!(!shared.describe().radioless);
+
+        let clear_node: PresetId = serde_json::from_str(r#""clear_node""#).unwrap();
+        assert_eq!(clear_node, shared);
+        assert_eq!(recommend(&cm119("ClearNode")), Some(shared));
+        assert_eq!(recommend(&cm119("ClearRLS")), Some(PresetId::ClearRls));
+        assert_eq!(
+            recommend(&cm119("AllScan UCI120")),
+            Some(PresetId::AllScanRadioless)
+        );
+        assert_eq!(recommend(&cm119("AllScan UCI200")), None);
+        assert_eq!(
+            choices(None)
+                .iter()
+                .filter(|preset| preset.sa818)
+                .map(|preset| preset.id)
+                .collect::<Vec<_>>(),
+            [PresetId::Shari, PresetId::DigiGate]
+        );
+        assert!(PresetId::DigiGate.describe().provisional);
+        let mut cleared = Settings::default();
+        clear_node.seed(&mut cleared);
+        assert_eq!(cleared.cos_source, CosSource::Hardware);
+        assert!(cleared.cos_inverted);
+        assert!(!cleared.ptt_inverted);
+        let all_scan = PresetId::AllScanRadioless.describe();
+        assert!(all_scan.radioless && !all_scan.sa818 && !all_scan.provisional);
+        let mut keyed_microphone = Settings::default();
+        all_scan.id.seed(&mut keyed_microphone);
+        assert_eq!(keyed_microphone.cos_source, CosSource::Hardware);
+        assert!(keyed_microphone.cos_inverted);
+        assert!(!all_scan.id.dedicated_ctcss());
+        let clear_rls = PresetId::ClearRls.describe();
+        assert!(clear_rls.radioless && clear_rls.provisional && !clear_rls.sa818);
+        assert_eq!(choices(None).last().unwrap().id, PresetId::StandardUsb);
     }
 }

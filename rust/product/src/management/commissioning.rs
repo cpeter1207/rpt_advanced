@@ -34,7 +34,14 @@ struct Lease {
     set_site_mode: bool,
     sa818_devices: Vec<String>,
     sa818_channel: Option<crate::commissioning_sa818::Channel>,
+    sa818_readback: Sa818Readback,
     sa818_program_uncertain: bool,
+}
+
+enum Sa818Readback {
+    Idle,
+    Verified(crate::commissioning_sa818::Channel),
+    Unavailable,
 }
 
 impl Lease {
@@ -134,6 +141,20 @@ pub(super) fn stage_sections(
     settings: &Settings,
     hardware: &PortHardware,
 ) -> Result<(), Fault> {
+    let radioless = hardware
+        .selected
+        .selected_preset
+        .is_some_and(radio::PresetId::radioless);
+    if radioless
+        && (settings.mode != radio::Mode::Simplex
+            || settings.cos_source != radio::CosSource::Hardware
+            || settings.tone_family != radio::ToneFamily::None
+            || settings.tone_output != radio::ToneOutput::Shared
+            || settings.deemphasis
+            || settings.tx_preemphasis)
+    {
+        return Err(Fault::Invalid);
+    }
     let name = settings.name.trim();
     let name = if name.is_empty() { "Radio setup" } else { name };
     let binding = graph.create_port(slug(name, id), Some(id))?;
@@ -208,13 +229,13 @@ pub(super) fn stage_sections(
         .find(|(kind, _)| *kind == Kind::TxSignaling)
         .and_then(|(_, section)| section.get("ptt").cloned())
         .unwrap_or_else(|| json!({}));
-    ptt["source"] = json!(if hardware.selected.capabilities.ptt {
+    ptt["source"] = json!(if !radioless && hardware.selected.capabilities.ptt {
         "radio_interface_gpio"
     } else {
         "none"
     });
     ptt["inverted"] = json!(settings.ptt_inverted);
-    if hardware.selected.capabilities.ptt {
+    if !radioless && hardware.selected.capabilities.ptt {
         pin(&mut ptt, settings.ptt_pin.as_deref());
     }
     section(
@@ -237,13 +258,18 @@ pub(super) fn stage_sections(
     let (output_a, output_b) = transmit_routes(playback_channels, settings.tone_output, signaling)?;
     // Slope from the 3 kHz reference. Leave 0.6 kHz for signaling when it is enabled.
     let peak_khz = if signaling { 4.4_f64 } else { 5.0_f64 };
-    let ceiling = -10.5 + 20.0 * (peak_khz / 3.0).log10();
+    let ceiling = if radioless {
+        -1.0
+    } else {
+        -10.5 + 20.0 * (peak_khz / 3.0).log10()
+    };
     section(
         graph,
         scope,
         Kind::TxAudio,
         json!({"enabled":true,"output_a_assignment":output_a,
-        "output_b_assignment":output_b,"processing":{"peak_limiter":{"enabled":true,"ceiling_dbfs":ceiling}}}),
+        "output_b_assignment":output_b,"preemphasis":{"enabled":settings.tx_preemphasis},
+        "processing":{"peak_limiter":{"enabled":true,"ceiling_dbfs":ceiling}}}),
     )?;
     Ok(())
 }
@@ -339,8 +365,14 @@ impl<R: Runtime> Backend<R> {
         } else {
             None
         };
+        let (sa818_read_status, sa818_readback) = match &lease.sa818_readback {
+            Sa818Readback::Idle => ("idle", None),
+            Sa818Readback::Verified(channel) => ("verified", Some(channel)),
+            Sa818Readback::Unavailable => ("unavailable", None),
+        };
         json!({"interface":lease.hardware.selected,"settings":lease.reading.settings,
             "observations":lease.reading.observations,"result":lease.reading.result,
+            "sa818_read_status":sa818_read_status,"sa818_readback":sa818_readback,
             "reference_heartbeat_seconds":radio::REFERENCE_HEARTBEAT_SECONDS,
             "sa818_devices":lease.sa818_devices,"sa818_channel":lease.sa818_channel,
             "sa818_program_uncertain":lease.sa818_program_uncertain,
@@ -498,10 +530,49 @@ impl<R: Runtime> Backend<R> {
         {
             return Err(Fault::Conflict);
         }
+        if let Command::ReadSa818 { device } | Command::UseSa818 { device } = &command {
+            if !lease.open || !lease.sa818_devices.contains(device) {
+                return Err(Fault::Invalid);
+            }
+            if matches!(command, Command::ReadSa818 { .. }) {
+                lease.sa818_readback = match self.runtime.commissioning_read_sa818(id, device) {
+                    Ok(channel) if channel.device == *device && channel.valid() => {
+                        Sa818Readback::Verified(channel)
+                    }
+                    Ok(_) | Err(Fault::Unavailable) => Sa818Readback::Unavailable,
+                    Err(fault) => return Err(fault),
+                };
+            } else {
+                let Sa818Readback::Verified(channel) = &lease.sa818_readback else {
+                    return Err(Fault::Conflict);
+                };
+                if channel.device != *device || lease.sa818_program_uncertain {
+                    return Err(Fault::Conflict);
+                }
+                if lease.sa818_channel.as_ref() != Some(channel) {
+                    lease.hardware.sa818_restore = None;
+                    lease.sa818_channel = Some(channel.clone());
+                }
+            }
+            lease.version = lease.version.wrapping_add(1);
+            lease.until = Instant::now() + LIFETIME;
+            return Ok((
+                self.commissioning_resource(id, lease, path, route, StatusCode::OK),
+                None,
+            ));
+        }
         if let Command::ProgramSa818 { channel } = command {
             if !lease.open || !lease.sa818_devices.contains(&channel.device) || !channel.valid() {
                 return Err(Fault::Invalid);
             }
+            let mut settings = lease.reading.settings.clone();
+            settings.deemphasis = true;
+            settings.tx_preemphasis = true;
+            let profile = if settings != lease.reading.settings {
+                Some(self.compile_commissioning(id, &lease.revision, &settings, &lease.hardware)?)
+            } else {
+                None
+            };
             let guard = self.store.files.try_edit().map_err(lock_error)?;
             if Transaction::new(&guard, self.store.limits)
                 .inspect()?
@@ -515,7 +586,25 @@ impl<R: Runtime> Backend<R> {
             }
             match self.runtime.commissioning_program_sa818(id, &channel) {
                 Ok(reading) => {
-                    lease.reading = reading;
+                    lease.hardware.sa818_restore = None;
+                    lease.sa818_readback = Sa818Readback::Idle;
+                    lease.reading = if let Some(profile) = profile.as_ref() {
+                        match self.runtime.commissioning_input(
+                            id,
+                            Input::Settings(settings),
+                            Some(profile),
+                        ) {
+                            Ok(reading) => reading,
+                            Err(fault) => {
+                                lease.sa818_channel = None;
+                                lease.sa818_program_uncertain = true;
+                                lease.version = lease.version.wrapping_add(1);
+                                return Err(fault);
+                            }
+                        }
+                    } else {
+                        reading
+                    };
                     lease.sa818_channel = Some(channel);
                     lease.sa818_program_uncertain = false;
                     lease.version = lease.version.wrapping_add(1);
@@ -526,8 +615,11 @@ impl<R: Runtime> Backend<R> {
                     ));
                 }
                 Err(Fault::Unavailable) => {
+                    lease.hardware.sa818_restore = None;
                     lease.sa818_channel = None;
+                    lease.sa818_readback = Sa818Readback::Idle;
                     lease.sa818_program_uncertain = true;
+                    lease.version = lease.version.wrapping_add(1);
                     return Err(Fault::Unavailable);
                 }
                 Err(fault) => return Err(fault),
@@ -575,11 +667,36 @@ impl<R: Runtime> Backend<R> {
                     };
                     (Input::Settings(next), profile)
                 }
-                Command::Measure { kind } => (Input::Measure(kind), None),
+                Command::Measure { kind } => {
+                    if lease
+                        .hardware
+                        .selected
+                        .selected_preset
+                        .is_some_and(radio::PresetId::radioless)
+                        && kind != radio::Measurement::Voice
+                    {
+                        return Err(Fault::Invalid);
+                    }
+                    let input = match &lease.sa818_channel {
+                        Some(channel)
+                            if lease.hardware.selected.capabilities.dsp_squelch
+                                && matches!(
+                                    kind,
+                                    radio::Measurement::Noise | radio::Measurement::Squelch
+                                ) =>
+                        {
+                            Input::Sa818Measure(kind, channel.clone())
+                        }
+                        _ => Input::Measure(kind),
+                    };
+                    (input, None)
+                }
                 Command::Test { signal } => (Input::Test(signal), None),
                 Command::Stop {} => (Input::Stop, None),
                 Command::Keepalive {} => (Input::Keepalive, None),
-                Command::ProgramSa818 { .. } => {
+                Command::ReadSa818 { .. }
+                | Command::UseSa818 { .. }
+                | Command::ProgramSa818 { .. } => {
                     unreachable!("hardware programming handled before settings")
                 }
                 Command::Save {} => unreachable!("durable operation handled separately"),
@@ -671,6 +788,7 @@ impl<R: Runtime> Backend<R> {
             set_site_mode,
             sa818_devices: self.runtime.commissioning_sa818_devices(),
             sa818_channel: None,
+            sa818_readback: Sa818Readback::Idle,
             sa818_program_uncertain: false,
         };
         let path = format!("{}/commissioning/{id}/", self.api.mount);
@@ -752,17 +870,38 @@ impl<R: Runtime> Backend<R> {
         let manifest = graph.manifest(revision)?;
         let progress = self.save_progress.track();
         let zone = crate::schedule_zone::capture();
+        let monitor_baseline = lease.hardware.sa818_restore.clone().filter(|channel| {
+            lease.reading.settings.cos_source == radio::CosSource::Dsp
+                && lease.sa818_channel.as_ref() == Some(channel)
+        });
         lease.save = Save::Pending;
         drop(book);
 
+        let mut attempted_monitor = false;
         let prepared = self.publish_graph(
             (&transaction, &selected),
             (&graph, &manifest),
             &[],
             &progress,
             zone.as_deref(),
-            || Ok(()),
+            || {
+                if let Some(channel) = &monitor_baseline {
+                    attempted_monitor = true;
+                    crate::commissioning_sa818::retune(&channel.monitor())
+                        .map_err(|_| TransactionError::Conflict)?;
+                }
+                Ok(())
+            },
         );
+        let rollback = attempted_monitor
+            && prepared.is_err()
+            && transaction
+                .inspect()
+                .is_ok_and(|state| state.state.desired.revision.as_str() == snapshot.revision);
+        let restore_failed = rollback
+            && monitor_baseline
+                .as_ref()
+                .is_some_and(|channel| crate::commissioning_sa818::retune(channel).is_err());
         drop(guard);
         #[cfg(test)]
         if prepared.is_ok() {
@@ -773,6 +912,9 @@ impl<R: Runtime> Backend<R> {
         let lease = book.0.get_mut(&id).ok_or(Fault::Gone)?;
         lease.until = Instant::now() + LIFETIME;
         lease.version = lease.version.wrapping_add(1);
+        if restore_failed {
+            lease.sa818_program_uncertain = true;
+        }
         let prepared = match prepared {
             Ok(prepared) => {
                 lease.save = Save::Saved(receipt.clone());

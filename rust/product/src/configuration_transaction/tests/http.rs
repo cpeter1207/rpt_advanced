@@ -115,6 +115,7 @@ impl RuntimeFixture {
     fn commissioning_hardware() -> commissioning_fixture::PortHardware {
         use commissioning_fixture::{Capabilities, Interface, PortHardware};
         PortHardware {
+            sa818_restore: None,
             selected: Interface {
                 id: "fixture-radio".into(),
                 label: "Fixture radio".into(),
@@ -284,6 +285,30 @@ impl Runtime for RuntimeFixture {
         vec![FIXTURE_SA818_DEVICE.into()]
     }
 
+    fn commissioning_read_sa818(
+        &self,
+        id: ResourceId,
+        device: &str,
+    ) -> Result<crate::commissioning_sa818::Channel, Fault> {
+        let reading = self.commissioning_snapshot(id)?;
+        if reading.observations.ptt_requested == Some(true) {
+            return Err(Fault::Conflict);
+        }
+        if self.commissioning_sa818_unavailable.load(Ordering::Acquire) {
+            return Err(Fault::Unavailable);
+        }
+        assert_eq!(device, FIXTURE_SA818_DEVICE);
+        Ok(crate::commissioning_sa818::Channel {
+            device: device.to_owned(),
+            rx_hz: 446_100_000,
+            offset_hz: 0,
+            bandwidth: crate::commissioning_sa818::Bandwidth::Wide,
+            squelch: 4,
+            rx_tone: "0000".into(),
+            tx_tone: "0000".into(),
+        })
+    }
+
     fn commissioning_program_sa818(
         &self,
         id: ResourceId,
@@ -324,7 +349,7 @@ impl Runtime for RuntimeFixture {
             }
             Input::Test(_) => reading.observations.ptt_requested = Some(true),
             Input::Stop => reading.observations.ptt_requested = Some(false),
-            Input::Measure(kind) => {
+            Input::Measure(kind) | Input::Sa818Measure(kind, _) => {
                 reading.result = Some(ResultStatus {
                     prompt: None,
                     kind,

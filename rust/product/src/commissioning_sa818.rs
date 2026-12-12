@@ -37,6 +37,13 @@ pub struct Channel {
 }
 
 impl Channel {
+    pub(crate) fn monitor(&self) -> Self {
+        Self {
+            squelch: 0,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.validate().is_ok()
     }
@@ -144,9 +151,22 @@ pub(crate) fn devices() -> Vec<String> {
 
 pub(crate) fn program(channel: &Channel) -> Result<(), RuntimeError> {
     let command = channel.command()?;
+    program_explicit(open(&channel.device)?, &command)
+}
+
+pub(crate) fn retune(channel: &Channel) -> Result<(), RuntimeError> {
+    let command = channel.command()?;
+    program_group(open(&channel.device)?, &command)
+}
+
+pub(crate) fn read(device: &str) -> Result<Channel, RuntimeError> {
+    read_group(open(device)?, device)
+}
+
+fn open(device: &str) -> Result<File, RuntimeError> {
     let (_, endpoint) = candidates()
         .into_iter()
-        .find(|(path, _)| path == &channel.device)
+        .find(|(path, _)| path == device)
         .ok_or(RuntimeError::Rejected)?;
     let expected = endpoint.metadata().map_err(|_| RuntimeError::Unavailable)?;
     let file = OpenOptions::new()
@@ -162,11 +182,11 @@ pub(crate) fn program(channel: &Channel) -> Result<(), RuntimeError> {
     if !opened.file_type().is_char_device()
         || (opened.dev(), opened.ino(), opened.rdev())
             != (expected.dev(), expected.ino(), expected.rdev())
-        || serial_endpoint(Path::new(&channel.device)).as_ref() != Some(&endpoint)
+        || serial_endpoint(Path::new(device)).as_ref() != Some(&endpoint)
     {
         return Err(RuntimeError::Unavailable);
     }
-    program_group(file, &command)
+    Ok(file)
 }
 
 pub(crate) fn serial_identity(path: &str) -> Option<u64> {
@@ -178,9 +198,72 @@ pub(crate) fn serial_identity(path: &str) -> Option<u64> {
 }
 
 fn program_group(file: File, command: &str) -> Result<(), RuntimeError> {
-    let mut serial = Serial::claim(file)?;
-    serial.exchange(b"AT+DMOCONNECT\r\n", b"+DMOCONNECT:", EXCHANGE_TIMEOUT)?;
+    let mut serial = Serial::connect(file)?;
     serial.exchange(command.as_bytes(), b"+DMOSETGROUP:", EXCHANGE_TIMEOUT)
+}
+
+fn program_explicit(file: File, command: &str) -> Result<(), RuntimeError> {
+    let mut serial = Serial::connect(file)?;
+    serial.exchange(command.as_bytes(), b"+DMOSETGROUP:", EXCHANGE_TIMEOUT)?;
+    // All three switches use the module's active-low convention.
+    serial.exchange(
+        b"AT+SETFILTER=1,1,1\r\n",
+        b"+DMOSETFILTER:",
+        EXCHANGE_TIMEOUT,
+    )
+}
+
+const READ_GROUP_PREFIX: &[u8] = b"+DMOREADGROUP";
+
+fn read_group(file: File, device: &str) -> Result<Channel, RuntimeError> {
+    let mut serial = Serial::connect(file)?;
+    serial.reply(b"AT+DMOREADGROUP\r\n", EXCHANGE_TIMEOUT, |line| {
+        line.starts_with(READ_GROUP_PREFIX)
+            .then(|| parse_read_group(device, line).ok_or(RuntimeError::Preparation))
+    })
+}
+
+fn parse_read_group(device: &str, response: &[u8]) -> Option<Channel> {
+    let (separator, group) = response.strip_prefix(READ_GROUP_PREFIX)?.split_first()?;
+    if !matches!(separator, b':' | b'=') {
+        return None;
+    }
+    let fields = std::str::from_utf8(group)
+        .ok()?
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    let [bandwidth, transmit, receive, tx_tone, squelch, rx_tone] = fields.as_slice() else {
+        return None;
+    };
+    let hertz = |frequency: &str| {
+        let (mhz, steps) = frequency.split_once('.')?;
+        if mhz.len() != 3
+            || steps.len() != 4
+            || ![mhz, steps]
+                .into_iter()
+                .all(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        Some(mhz.parse::<u32>().ok()? * 1_000_000 + steps.parse::<u32>().ok()? * 100)
+    };
+    let rx_hz = hertz(receive)?;
+    let tx_hz = hertz(transmit)?;
+    let channel = Channel {
+        device: device.to_owned(),
+        rx_hz,
+        offset_hz: i32::try_from(i64::from(tx_hz) - i64::from(rx_hz)).ok()?,
+        bandwidth: match *bandwidth {
+            "0" => Bandwidth::Narrow,
+            "1" => Bandwidth::Wide,
+            _ => return None,
+        },
+        squelch: squelch.parse::<u8>().ok()?,
+        tx_tone: (*tx_tone).to_owned(),
+        rx_tone: (*rx_tone).to_owned(),
+    };
+    channel.valid().then_some(channel)
 }
 
 struct Serial {
@@ -189,6 +272,12 @@ struct Serial {
 }
 
 impl Serial {
+    fn connect(file: File) -> Result<Self, RuntimeError> {
+        let mut serial = Self::claim(file)?;
+        serial.exchange(b"AT+DMOCONNECT\r\n", b"+DMOCONNECT:", EXCHANGE_TIMEOUT)?;
+        Ok(serial)
+    }
+
     fn claim(file: File) -> Result<Self, RuntimeError> {
         let fd = file.as_raw_fd();
         // SAFETY: fd is owned by file, and the OS initializes the supplied termios record.
@@ -232,6 +321,21 @@ impl Serial {
         ack: &[u8],
         timeout: Duration,
     ) -> Result<(), RuntimeError> {
+        self.reply(command, timeout, |line| {
+            line.strip_prefix(ack).map(|status| {
+                (status.trim_ascii() == b"0")
+                    .then_some(())
+                    .ok_or(RuntimeError::Preparation)
+            })
+        })
+    }
+
+    fn reply<T>(
+        &mut self,
+        command: &[u8],
+        timeout: Duration,
+        mut parse: impl FnMut(&[u8]) -> Option<Result<T, RuntimeError>>,
+    ) -> Result<T, RuntimeError> {
         let deadline = Instant::now() + timeout;
         let mut pending = command;
         while !pending.is_empty() {
@@ -261,10 +365,8 @@ impl Serial {
                 .rposition(|&byte| byte == b'\n')
                 .map_or(0, |index| index + 1);
             for line in bytes[..complete].split(|&byte| byte == b'\n') {
-                if let Some(status) = line.strip_prefix(ack) {
-                    return (status.trim_ascii() == b"0")
-                        .then_some(())
-                        .ok_or(RuntimeError::Preparation);
+                if let Some(reply) = parse(line.trim_ascii()) {
+                    return reply;
                 }
             }
             parsed += complete;
@@ -348,6 +450,16 @@ mod tests {
             channel.command().unwrap(),
             "AT+DMOSETGROUP=1,147.1200,146.5200,0038,4,023N\r\n"
         );
+    }
+
+    #[test]
+    fn commissioning_monitor_changes_only_the_hardware_squelch_setting() {
+        let saved = channel();
+        assert_eq!(
+            saved.monitor().command().unwrap(),
+            "AT+DMOSETGROUP=0,441.1250,446.1250,0000,0,023N\r\n"
+        );
+        assert_eq!(saved.squelch, 4);
     }
 
     #[test]
@@ -455,5 +567,77 @@ mod tests {
             );
             emulator.join().unwrap();
         });
+    }
+
+    #[test]
+    fn read_group_requires_a_complete_valid_radio_reply() {
+        let device = &channel().device;
+        let expected = channel();
+        for separator in [b':', b'='] {
+            let reply = format!(
+                "+DMOREADGROUP{}0,441.1250,446.1250,0000,4,023N\r",
+                char::from(separator)
+            );
+            assert_eq!(
+                parse_read_group(device, reply.as_bytes()),
+                Some(expected.clone())
+            );
+        }
+        for reply in [
+            "+DMOREADGROUP:0",
+            "+DMOREADGROUP:0,441.1250,446.1250,0000,4",
+            "+DMOREADGROUP:0,145.1250,446.1250,0000,4,023N",
+            "+DMOREADGROUP=0,441.125,446.1250,0000,4,023N",
+            "+DMOREADGROUP=0,441.1250,446.1250,0000,4,023N,extra",
+            "+DMOSETGROUP=0,441.1250,446.1250,0000,4,023N",
+        ] {
+            assert!(parse_read_group(device, reply.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn tty_read_programmed_group_queries_only_and_never_sets_frequency() {
+        let (mut module, uart) = pseudo_terminal();
+        std::thread::scope(|scope| {
+            let emulator = scope.spawn(|| {
+                expect_serial(&mut module, b"AT+DMOCONNECT\r\n", b"+DMOCONNECT:0\r\n");
+                expect_serial(
+                    &mut module,
+                    b"AT+DMOREADGROUP\r\n",
+                    b"\r\n+DMOREADGROUP=0,441.1250,446.1250,0000,4,023N\r\n",
+                );
+            });
+            assert_eq!(read_group(uart, &channel().device), Ok(channel()));
+            emulator.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn explicit_tty_programming_requires_filter_ack_after_group_ack() {
+        let (mut module, uart) = pseudo_terminal();
+        let command = channel().command().unwrap();
+        std::thread::scope(|scope| {
+            let emulator = scope.spawn(|| {
+                expect_serial(&mut module, b"AT+DMOCONNECT\r\n", b"+DMOCONNECT:0\r\n");
+                expect_serial(&mut module, command.as_bytes(), b"+DMOSETGROUP:0\r\n");
+                expect_serial(
+                    &mut module,
+                    b"AT+SETFILTER=1,1,1\r\n",
+                    b"+DMOSETFILTER:1\r\n",
+                );
+            });
+            assert_eq!(
+                program_explicit(uart, &command),
+                Err(RuntimeError::Preparation)
+            );
+            emulator.join().unwrap();
+        });
+    }
+
+    fn expect_serial(module: &mut File, command: &[u8], response: &[u8]) {
+        let mut received = vec![0; command.len()];
+        module.read_exact(&mut received).unwrap();
+        assert_eq!(received, command);
+        module.write_all(response).unwrap();
     }
 }

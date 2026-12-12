@@ -234,6 +234,8 @@ pub struct Settings {
     pub multiport: bool,
     /// Apply receiver de-emphasis.
     pub deemphasis: bool,
+    /// Apply transmit pre-emphasis to voice.
+    pub tx_preemphasis: bool,
     /// Active receiver qualifier.
     pub cos_source: CosSource,
     /// DSP noise squelch level confirmed at the receiver.
@@ -290,6 +292,7 @@ impl Default for Settings {
             mode: Mode::Simplex,
             multiport: false,
             deemphasis: false,
+            tx_preemphasis: false,
             cos_source: CosSource::Dsp,
             squelch_level: 500,
             cos_pin: None,
@@ -371,6 +374,8 @@ pub enum Input {
     Settings(Settings),
     /// Start a bounded receive measurement.
     Measure(Measurement),
+    /// Start a receive measurement using an acknowledged SA818 channel as its baseline.
+    Sa818Measure(Measurement, crate::commissioning_sa818::Channel),
     /// Start one native TX test under the commissioning interlocks.
     Test(TestSignal),
     /// Deassert test PTT and clear test signals first.
@@ -390,6 +395,12 @@ pub(crate) enum Command {
     },
     Test {
         signal: TestSignal,
+    },
+    ReadSa818 {
+        device: String,
+    },
+    UseSa818 {
+        device: String,
     },
     ProgramSa818 {
         channel: crate::commissioning_sa818::Channel,
@@ -460,10 +471,43 @@ pub struct Observations {
     pub tx_peak_dbfs: Option<f64>,
     /// At least one ADC rail hit in the observed interval.
     pub adc_clipped: Option<bool>,
+    /// Estimated receiver noise shape before software de-emphasis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_noise: Option<ReceiverNoise>,
+    /// Receive de-emphasis selected using both frequencies in each DTMF pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dtmf_deemphasis: Option<DtmfDeemphasis>,
+    /// The selected de-emphasis differs from the preceding voice calibration.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dtmf_deemphasis_changed: bool,
     /// The selected tone is detected.
     pub ctcss_detected: Option<bool>,
     /// Peak level at the CTCSS detector expressed in PCM codes.
     pub ctcss_decoder_peak_codes: Option<f64>,
+}
+
+/// Conservative classification of a sustained unmodulated noise sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiverNoise {
+    /// Too little signal for the noise comparison.
+    Silence,
+    /// Sustained noise retains sufficient upper-band energy.
+    Broadband,
+    /// Upper-band energy is suppressed relative to the lower band.
+    Filtered,
+}
+
+/// Outcome of comparing a DTMF sample with software de-emphasis on and off.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DtmfDeemphasis {
+    /// One software de-emphasis stage improves the tone balance.
+    Enabled,
+    /// The tone balance favors using receiver audio as supplied.
+    AlreadyDeemphasized,
+    /// Tone evidence was insufficient to justify an emphasis change.
+    Inconclusive,
 }
 
 /// State of the current receive observation.
@@ -478,6 +522,8 @@ pub enum MeasurementState {
     Passed,
     /// The observation was inconclusive or failed to reach the target.
     NeedsVerification,
+    /// The input was identified as unsuitable for this check.
+    NotApplicable,
 }
 
 /// The next operator action, based on a fresh receiver observation.
@@ -537,6 +583,8 @@ pub struct PortHardware {
     pub selected: Interface,
     /// Sparse normalized interface configuration suitable for the normal station graph.
     pub interface: Map<String, Value>,
+    /// Original channel for a verified DSP setup that opens hardware squelch on save.
+    pub(crate) sa818_restore: Option<crate::commissioning_sa818::Channel>,
 }
 
 #[cfg(test)]

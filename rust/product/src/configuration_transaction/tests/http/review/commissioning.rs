@@ -151,10 +151,59 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             let rejected = send("POST", session, Some(staged_etag), Some(invalid));
             assert_eq!(rejected.code, 422, "{}", rejected.body);
         }
+        let read = json!({"action":"read_sa818","device":FIXTURE_SA818_DEVICE});
+        let use_readback = json!({"action":"use_sa818","device":FIXTURE_SA818_DEVICE});
+        let unread = send(
+            "POST",
+            session,
+            Some(staged_etag),
+            Some(use_readback.clone()),
+        );
+        assert_eq!(unread.code, 409, "{}", unread.body);
+        let other_uart = send(
+            "POST",
+            session,
+            Some(staged_etag),
+            Some(json!({"action":"read_sa818","device":"/dev/ttyUSB42"})),
+        );
+        assert_eq!(other_uart.code, 422, "{}", other_uart.body);
+        runtime
+            .commissioning_sa818_unavailable
+            .store(true, Ordering::Release);
+        let unsupported = send("POST", session, Some(staged_etag), Some(read.clone()));
+        assert_eq!(unsupported.code, 200, "{}", unsupported.body);
+        assert_eq!(unsupported.body["sa818_read_status"], "unavailable");
+        assert!(unsupported.body["sa818_readback"].is_null());
+        assert!(unsupported.body["sa818_channel"].is_null());
+        runtime
+            .commissioning_sa818_unavailable
+            .store(false, Ordering::Release);
+        let verified = send(
+            "POST",
+            session,
+            Some(&unsupported.headers["etag"]),
+            Some(read),
+        );
+        assert_eq!(verified.code, 200, "{}", verified.body);
+        assert_eq!(verified.body["sa818_read_status"], "verified");
+        assert_eq!(verified.body["sa818_readback"], program["channel"]);
+        assert!(verified.body["sa818_channel"].is_null());
+        let used = send(
+            "POST",
+            session,
+            Some(&verified.headers["etag"]),
+            Some(use_readback),
+        );
+        assert_eq!(used.code, 200, "{}", used.body);
+        assert_eq!(used.body["sa818_channel"], verified.body["sa818_readback"]);
+        let staged_etag = &used.headers["etag"];
         let programmed = send("POST", session, Some(staged_etag), Some(program.clone()));
         assert_eq!(programmed.code, 200, "{}", programmed.body);
         assert_eq!(programmed.body["sa818_channel"], program["channel"]);
         assert_eq!(programmed.body["sa818_program_uncertain"], false);
+        assert!(programmed.body["sa818_readback"].is_null());
+        assert_eq!(programmed.body["settings"]["deemphasis"], true);
+        assert_eq!(programmed.body["settings"]["tx_preemphasis"], true);
         assert_ne!(programmed.headers["etag"], *staged_etag);
         let keyed = send(
             "POST",

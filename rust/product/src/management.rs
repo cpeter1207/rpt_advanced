@@ -323,6 +323,14 @@ pub trait Runtime: Send + Sync + 'static {
     fn commissioning_sa818_devices(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Read the complete active SA818 channel from the selected idle interface.
+    fn commissioning_read_sa818(
+        &self,
+        _id: Id,
+        _device: &str,
+    ) -> Result<crate::commissioning_sa818::Channel, Fault> {
+        Err(Fault::Unavailable)
+    }
     /// Program a complete SA818 channel while the current setup interface is idle.
     fn commissioning_program_sa818(
         &self,
