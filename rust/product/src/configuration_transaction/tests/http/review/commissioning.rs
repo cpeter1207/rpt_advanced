@@ -88,6 +88,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         );
         assert_eq!(opened.code, 201, "{}", opened.body);
         assert_eq!(opened.body["reference_heartbeat_seconds"], 6);
+        assert_eq!(opened.body["settings"]["tx_signaling_level_dbfs"], -24.0);
         assert_eq!(opened.body["sa818_devices"], json!([FIXTURE_SA818_DEVICE]));
         assert!(opened.body["sa818_channel"].is_null());
         let session = &opened.headers["location"];
@@ -133,10 +134,27 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             .code,
             412
         );
-        let staged = send("POST", session, Some(first_etag), Some(draft));
+        let mut staged = send("POST", session, Some(first_etag), Some(draft));
         assert_eq!(staged.code, 200, "{}", staged.body);
         assert_ne!(staged.headers["etag"], *first_etag);
         assert_eq!(staged.body["settings"]["name"], "Fixture Commissioned");
+        for (edit, expected) in [
+            (json!({"tone_family":"ctcss"}), -24.5),
+            (json!({"tone_family":"dcs"}), -24.0),
+            (json!({"tone_family":"ctcss"}), -24.5),
+            (json!({"tx_signaling_level_dbfs":-24.5}), -24.5),
+            (json!({"tone_family":"dcs"}), -24.5),
+            (json!({"tone_family":"none"}), -24.5),
+        ] {
+            staged = send(
+                "POST",
+                session,
+                Some(&staged.headers["etag"]),
+                Some(json!({"action":"settings","settings":edit})),
+            );
+            assert_eq!(staged.code, 200, "{}", staged.body);
+            assert_eq!(staged.body["settings"]["tx_signaling_level_dbfs"], expected);
+        }
         let mut program = json!({"action":"program_sa818","channel":{
             "device":FIXTURE_SA818_DEVICE,"rx_hz":446_100_000,"offset_hz":0,
             "bandwidth":"wide","squelch":4,"rx_tone":"0000","tx_tone":"0000"

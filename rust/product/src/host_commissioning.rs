@@ -57,16 +57,23 @@ const CTCSS_TARGET_CODES: std::ops::RangeInclusive<f64> = 2_300.0..=2_500.0;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TestDrive {
     Carrier,
-    Signaling,
+    Dcs,
     Reference,
     Verify,
+    CtcssReference,
 }
 
 impl TestDrive {
     fn renewable(self) -> bool {
-        matches!(self, Self::Reference | Self::Signaling)
+        self == Self::Reference || self.signaling_calibration()
+    }
+
+    fn signaling_calibration(self) -> bool {
+        matches!(self, Self::Dcs | Self::CtcssReference)
     }
 }
+
+const TEST_DRIVE_BITS: u32 = 3;
 
 /// Native callback authority. A stale control loop can neither hold nor rekey PTT.
 struct Drive {
@@ -140,18 +147,20 @@ impl Drive {
     }
 
     fn test_until(until: u64, signal: TestDrive) -> u64 {
-        (until.min(u64::MAX >> 2) << 2) | signal as u64
+        (until.min(u64::MAX >> TEST_DRIVE_BITS) << TEST_DRIVE_BITS) | signal as u64
     }
 
     fn active(&self, now: u64) -> Option<TestDrive> {
         let test = self.test.load(Ordering::Acquire);
-        if now < (test >> 2) && self.permitted(now) {
-            Some(match test & 3 {
-                0 => TestDrive::Carrier,
-                1 => TestDrive::Signaling,
-                2 => TestDrive::Reference,
-                _ => TestDrive::Verify,
-            })
+        if now < (test >> TEST_DRIVE_BITS) && self.permitted(now) {
+            match test & ((1 << TEST_DRIVE_BITS) - 1) {
+                0 => Some(TestDrive::Carrier),
+                1 => Some(TestDrive::Dcs),
+                2 => Some(TestDrive::Reference),
+                3 => Some(TestDrive::Verify),
+                4 => Some(TestDrive::CtcssReference),
+                _ => None,
+            }
         } else {
             if test != 0 {
                 let _ = self
@@ -176,6 +185,8 @@ const CAPTURE_SAMPLES: usize = 12 * 48_000;
 const NOISE_SAMPLES: usize = 2 * 48_000;
 const NOISE_RETRIES: u8 = 4;
 const REFERENCE_PEAK: f32 = 0.298_538_27;
+// A shared DAC must fit both peaks at every phase without triggering the native limiter.
+const SHARED_CTCSS_REFERENCE_MAX_DBFS: f64 = -3.1;
 const MIXERS: [u32; 3] = [
     abi::URP_AST_MIXER_RECEIVE,
     abi::URP_AST_MIXER_TRANSMIT_A,
@@ -476,9 +487,12 @@ unsafe extern "C" fn transmit(
     *keyed = u32::from(active.is_some());
     *ctcss = u32::from(matches!(
         active,
-        Some(TestDrive::Signaling | TestDrive::Verify)
+        Some(TestDrive::Dcs | TestDrive::CtcssReference | TestDrive::Verify)
     ));
-    if matches!(active, Some(TestDrive::Reference | TestDrive::Verify)) {
+    if matches!(
+        active,
+        Some(TestDrive::Reference | TestDrive::CtcssReference | TestDrive::Verify)
+    ) {
         let phase = callback.reference_phase.load(Ordering::Relaxed) as usize;
         // SAFETY: the native callback lent this validated writable span to the renderer.
         let output = unsafe { std::slice::from_raw_parts_mut(samples, frames as usize) };
@@ -900,17 +914,22 @@ fn tune_receive(profile: &mut RadioPortProfile, kind: Measurement, cos_inverted:
     }
 }
 
-fn tune_transmit(profile: &mut RadioPortProfile, signal: TestSignal) {
+fn tune_transmit(profile: &mut RadioPortProfile, drive: TestDrive) {
     let p = &mut profile.settings;
     let tx = &mut p.signals.tx;
-    if matches!(signal, TestSignal::Carrier | TestSignal::Reference) {
+    if matches!(drive, TestDrive::Carrier | TestDrive::Reference) {
         tx.ctcss.enabled = false;
         tx.dcs.enabled = false;
     }
-    if signal == TestSignal::Reference {
+    if matches!(drive, TestDrive::Reference | TestDrive::CtcssReference) {
         p.tx_audio.enabled = true;
         p.tx_audio.preemphasis.enabled = false;
         p.processing.voice_telemetry = None;
+    }
+    if drive == TestDrive::CtcssReference && p.tx_audio.routes.contains(&OutputRoute::Composite) {
+        tx.ctcss.level_dbfs = tx.ctcss.level_dbfs.min(SHARED_CTCSS_REFERENCE_MAX_DBFS);
+    }
+    if drive == TestDrive::Reference {
         for lane in &mut p.tx_audio.routes {
             *lane = match *lane {
                 OutputRoute::Voice | OutputRoute::Composite => OutputRoute::Voice,
@@ -2289,20 +2308,26 @@ impl Host {
                 expected.tx_a_gain = settings.tx_a_gain;
                 expected.tx_b_gain = settings.tx_b_gain;
                 expected.tx_signaling_level_dbfs = settings.tx_signaling_level_dbfs;
-                let tone_only = expected == settings
-                    && owner.callbacks.drive.active(now) == Some(TestDrive::Signaling);
+                let live_tone = owner
+                    .callbacks
+                    .drive
+                    .active(now)
+                    .filter(|test| expected == settings && test.signaling_calibration());
                 let recheck_cos = owner
                     .measurement
                     .as_ref()
                     .filter(|check| check.kind == Measurement::Cos)
                     .filter(|_| owner.settings.cos_inverted != settings.cos_inverted)
                     .map(|check| check.token);
-                if !tone_only {
+                if live_tone.is_none() {
                     owner.stop();
                 }
                 owner.measurement = None;
                 owner.callbacks.probe_request.store(0, Ordering::Release);
                 let mut active_profile = profile.clone();
+                if let Some(test) = live_tone {
+                    tune_transmit(&mut active_profile, test);
+                }
                 if recheck_cos.is_some() {
                     tune_receive(&mut active_profile, Measurement::Cos, settings.cos_inverted);
                 }
@@ -2334,7 +2359,7 @@ impl Host {
                 }
                 owner.profile = profile;
                 owner.settings = settings;
-                if tone_only {
+                if live_tone.is_some() {
                     // The prepared station update and mixer writes retain the running TX.
                     // A slow or failed update cannot revive expired drive authority.
                     owner.callbacks.drive.keepalive(owner.callbacks.now());
@@ -2363,9 +2388,8 @@ impl Host {
                 let drive = match signal {
                     TestSignal::Carrier => TestDrive::Carrier,
                     TestSignal::Reference => TestDrive::Reference,
-                    TestSignal::Signaling if tx.ctcss.enabled || tx.dcs.enabled => {
-                        TestDrive::Signaling
-                    }
+                    TestSignal::Signaling if tx.ctcss.enabled => TestDrive::CtcssReference,
+                    TestSignal::Signaling if tx.dcs.enabled => TestDrive::Dcs,
                     TestSignal::Verify => TestDrive::Verify,
                     _ => return Err(RuntimeError::Unavailable),
                 };
@@ -2376,7 +2400,7 @@ impl Host {
                 };
                 let baseline = owner.profile.clone();
                 let mut profile = baseline.clone();
-                tune_transmit(&mut profile, signal);
+                tune_transmit(&mut profile, drive);
                 if profile != baseline {
                     self.apply_commissioning_profile(&profile, true)?;
                 } else {
@@ -2874,6 +2898,109 @@ mod tests {
     }
 
     #[test]
+    fn commissioning_transmit_callback_combines_reference_and_native_ctcss() {
+        let (events, _) = RingBuffer::new(2);
+        let (pcm, _) = RingBuffer::new(2);
+        let callbacks = Callbacks {
+            epoch: Instant::now(),
+            drive: Drive::new(Arc::new(AtomicBool::new(false))),
+            receive_ms: AtomicU64::new(0),
+            feedback: AtomicU64::new(0),
+            ptt_idle_ms: AtomicU64::new(0),
+            cached_gpio_service: false,
+            probe: UnsafeCell::new(ReceiveProbe::new(events, pcm)),
+            probe_request: AtomicU64::new(0),
+            probe_after: AtomicU64::new(0),
+            probe_until: AtomicU64::new(0),
+            dtmf_gain: AtomicU32::new(0),
+            reference_phase: AtomicU32::new(0),
+            reference: std::array::from_fn(|i| {
+                (std::f32::consts::TAU * i as f32 / 48.0).sin() * REFERENCE_PEAK
+            }),
+        };
+        let context = ptr::from_ref(&callbacks).cast_mut().cast();
+        for (drive, keyed, signaling, reference) in [
+            (Some(TestDrive::CtcssReference), 1, 1, true),
+            (Some(TestDrive::Dcs), 1, 1, false),
+            (Some(TestDrive::Reference), 1, 0, true),
+            (Some(TestDrive::Carrier), 1, 0, false),
+            (Some(TestDrive::Verify), 1, 1, true),
+            (None, 0, 0, false),
+        ] {
+            callbacks.drive.stop();
+            let now = callbacks.now();
+            callbacks.drive.refresh_site(now, true);
+            if let Some(drive) = drive {
+                assert_eq!(callbacks.drive.arm(now, drive, TEST_MS), Ok(()));
+            }
+            let mut output = [8.0; 48];
+            let (mut actual_keyed, mut actual_signaling) = (8, 8);
+            // SAFETY: the fixture lends complete local output and result spans.
+            let status = unsafe {
+                transmit(
+                    context,
+                    output.as_mut_ptr(),
+                    output.len() as u32,
+                    &mut actual_keyed,
+                    &mut actual_signaling,
+                )
+            };
+            assert_eq!(status, 0);
+            assert_eq!((actual_keyed, actual_signaling), (keyed, signaling));
+            assert_eq!(
+                output,
+                if reference {
+                    callbacks.reference
+                } else {
+                    [0.0; 48]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn commissioning_ctcss_reference_flattens_programme_and_retains_tone_routes() {
+        let id = crate::fixture::station::LOCAL;
+        let configuration = crate::fixture::station::prepare(&[(id, "radio", json!({}))], &[]);
+        let baseline = configuration
+            .runtime()
+            .radio
+            .port(id.parse().unwrap())
+            .unwrap();
+        use OutputRoute::*;
+        for (channels, routes) in [
+            (2, [Composite, Disabled]),
+            (2, [Tone, Voice]),
+            (2, [Voice, Tone]),
+            (1, [Composite, Composite]),
+        ] {
+            let mut profile = baseline.clone();
+            let p = &mut profile.settings;
+            p.interface.audio.output_device_channels = channels;
+            p.tx_audio.routes = routes;
+            p.tx_audio.preemphasis.enabled = true;
+            p.signals.tx.ctcss.enabled = true;
+            p.signals.tx.ctcss.level_dbfs = 0.0;
+            p.signals.tx.dcs.enabled = false;
+            let original = profile.clone();
+            tune_transmit(&mut profile, TestDrive::CtcssReference);
+            let p = &profile.settings;
+            assert!(!p.tx_audio.preemphasis.enabled);
+            assert!(p.signals.tx.ctcss.enabled);
+            assert_eq!(p.tx_audio.routes, routes);
+            assert_eq!(
+                p.signals.tx.ctcss.level_dbfs,
+                if routes.contains(&Composite) {
+                    -3.1
+                } else {
+                    0.0
+                }
+            );
+            assert_eq!(original.settings.signals.tx.ctcss.level_dbfs, 0.0);
+        }
+    }
+
+    #[test]
     fn commissioning_prepared_restore_never_reinstates_transmit_tails() {
         let id = crate::fixture::station::LOCAL;
         let configuration = crate::fixture::station::prepare(&[(id, "radio", json!({}))], &[]);
@@ -2916,7 +3043,7 @@ mod tests {
         assert_eq!(drive.active(260), None);
         drive.refresh_site(261, true);
         assert_eq!(drive.active(261), None);
-        assert_eq!(drive.arm(261, TestDrive::Signaling, 1_000), Ok(()));
+        assert_eq!(drive.arm(261, TestDrive::Dcs, 1_000), Ok(()));
         inhibited.store(true, Ordering::Release);
         assert_eq!(drive.active(262), None);
         inhibited.store(false, Ordering::Release);
@@ -2932,7 +3059,11 @@ mod tests {
 
     #[test]
     fn commissioning_reference_and_signaling_hold_under_fresh_authority() {
-        for signal in [TestDrive::Reference, TestDrive::Signaling] {
+        for signal in [
+            TestDrive::Reference,
+            TestDrive::CtcssReference,
+            TestDrive::Dcs,
+        ] {
             assert_renewable_drive(signal);
         }
     }

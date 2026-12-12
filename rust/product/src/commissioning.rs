@@ -17,6 +17,10 @@ pub const REFERENCE_HEARTBEAT_SECONDS: u64 = 6;
 /// Decoder-only gain available to CTCSS calibration and commissioning settings.
 pub(crate) const CTCSS_GAIN_DB_RANGE: std::ops::RangeInclusive<f64> = -30.0..=42.0;
 
+const DEFAULT_TX_SIGNALING_LEVEL_DBFS: f64 = -24.0;
+// Scale the −10.5 dBFS reference by the deviation ratio of 600 Hz to 3,000 Hz.
+const CTCSS_TX_START_LEVEL_DBFS: f64 = -24.5;
+
 /// Capabilities the host can verify for the selected test interface.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Capabilities {
@@ -308,7 +312,7 @@ impl Default for Settings {
             rx_gain_db: 0.0,
             dtmf_gain_db: 0.0,
             ctcss_gain_db: 0.0,
-            tx_signaling_level_dbfs: -24.0,
+            tx_signaling_level_dbfs: DEFAULT_TX_SIGNALING_LEVEL_DBFS,
             tone_family: ToneFamily::None,
             rx_tone_enabled: false,
             tx_tone_enabled: false,
@@ -336,6 +340,22 @@ impl Settings {
         prior.as_object_mut().ok_or(Fault::Invalid)?.extend(changes);
         let next: Self = serde_json::from_value(prior).map_err(|_| Fault::Invalid)?;
         next.valid().then_some(next).ok_or(Fault::Invalid)
+    }
+
+    pub(crate) fn update_with_tx_start(
+        &self,
+        changes: Map<String, Value>,
+        level_explicit: bool,
+    ) -> Result<(Self, bool), Fault> {
+        let level_explicit = level_explicit || changes.contains_key("tx_signaling_level_dbfs");
+        let mut next = self.update(changes)?;
+        if !level_explicit && next.tone_family != self.tone_family {
+            next.tx_signaling_level_dbfs = match next.tone_family {
+                ToneFamily::Ctcss => CTCSS_TX_START_LEVEL_DBFS,
+                ToneFamily::Dcs | ToneFamily::None => DEFAULT_TX_SIGNALING_LEVEL_DBFS,
+            };
+        }
+        Ok((next, level_explicit))
     }
 
     fn valid(&self) -> bool {

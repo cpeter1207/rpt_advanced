@@ -32,6 +32,7 @@ struct Lease {
     open: bool,
     save: Save,
     set_site_mode: bool,
+    tx_signaling_level_explicit: bool,
     sa818_devices: Vec<String>,
     sa818_channel: Option<crate::commissioning_sa818::Channel>,
     sa818_readback: Sa818Readback,
@@ -665,10 +666,13 @@ impl<R: Runtime> Backend<R> {
         }
         let renewing = matches!(command, Command::Keepalive {});
         if lease.open {
+            let mut tx_signaling_level_explicit = lease.tx_signaling_level_explicit;
             let (input, candidate) = match command {
                 Command::Settings { settings } => {
                     let current = &lease.reading.settings;
-                    let next = current.update(settings)?;
+                    let (next, level_explicit) =
+                        current.update_with_tx_start(settings, tx_signaling_level_explicit)?;
+                    tx_signaling_level_explicit = level_explicit;
                     if !lease.set_site_mode && next.multiport != current.multiport {
                         return Err(Fault::Forbidden);
                     }
@@ -721,6 +725,7 @@ impl<R: Runtime> Backend<R> {
             lease.reading = self
                 .runtime
                 .commissioning_input(id, input, candidate.as_ref())?;
+            lease.tx_signaling_level_explicit = tx_signaling_level_explicit;
         }
         if !renewing {
             lease.version = lease.version.wrapping_add(1);
@@ -803,6 +808,7 @@ impl<R: Runtime> Backend<R> {
             open: true,
             save: Save::Idle,
             set_site_mode,
+            tx_signaling_level_explicit: false,
             sa818_devices: self.runtime.commissioning_sa818_devices(),
             sa818_channel: None,
             sa818_readback: Sa818Readback::Idle,
