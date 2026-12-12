@@ -183,6 +183,16 @@ impl Api {
         let mut body = json!({});
         if r.view == Some(View::Configuration)
             && p.port.is_some()
+            && r.target == Target::Metadata
+            && self
+                .routes
+                .values()
+                .any(|route| route.target == Target::Commissioning)
+        {
+            links["rpt:commissioning"] = self.href("/commissioning/");
+        }
+        if r.view == Some(View::Configuration)
+            && p.port.is_some()
             && let Target::Section(kind) = r.target
             && self
                 .routes

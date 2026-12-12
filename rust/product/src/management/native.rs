@@ -242,15 +242,19 @@ impl Runtime for NativeRuntime {
         revision: &str,
         profile: &RadioPortProfile,
     ) -> Result<Reading, Fault> {
-        self.engine
-            .commissioning_open_native(
+        let opened = self.await_commissioning_retirement(|| {
+            self.engine.commissioning_open_native(
                 id,
                 hardware.clone(),
                 settings.clone(),
                 profile.clone(),
                 revision.to_owned(),
             )
-            .map_err(fault)
+        });
+        if opened.is_err() {
+            let _ = self.commissioning_close(id);
+        }
+        opened
     }
 
     fn commissioning_snapshot(&self, id: ResourceId) -> Result<Reading, Fault> {

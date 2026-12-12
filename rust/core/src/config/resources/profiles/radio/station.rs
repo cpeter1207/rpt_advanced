@@ -31,6 +31,8 @@ pub struct RadioGeneral {
     pub duplex_mode: DuplexMode,
     /// Controller parrot playback policy.
     pub parrot_enabled: bool,
+    /// Capture and replay only local receiver audio while no link or call is connected.
+    pub parrot_unlinked_only: bool,
     /// Requested status publication interval.
     pub status_snapshot_interval_ms: u32,
     /// Selected startup memory.
@@ -51,6 +53,7 @@ impl RadioGeneral {
         Self {
             duplex_mode: DuplexMode::read(v.text(&["duplex_mode"], "half")),
             parrot_enabled: v.flag(&["parrot", "enabled"], false),
+            parrot_unlinked_only: v.flag(&["parrot", "unlinked_only"], false),
             status_snapshot_interval_ms: v.uint(&["timing", "status_snapshot_interval_ms"], 50),
             startup_memory: v
                 .get(&["startup_memory"])

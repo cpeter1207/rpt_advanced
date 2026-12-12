@@ -758,6 +758,80 @@ fn regeneration_replaces_rf_not_peer_program_or_parrot_capture() {
 }
 
 #[test]
+fn simplex_parrot_discards_local_capture_for_idle_links_and_calls() {
+    use crate::link::{PhoneAccountId, PhoneCallId, PhoneSource};
+
+    let input = |signals| FiniteInput {
+        signals,
+        samples: Default::default(),
+    };
+    let output = || LinkAudioQueue::new(32, 4).unwrap().into_endpoints().0;
+    let direct = AudioPeer::new(
+        "200",
+        Mode::MONITOR,
+        input(PeerSignals::new()),
+        output(),
+        4,
+        0,
+    )
+    .unwrap();
+    let phone = PhoneSource::new(
+        PhoneAccountId::new("account").unwrap(),
+        1,
+        PhoneCallId::new([5; 16]).unwrap(),
+        1,
+        5,
+    )
+    .unwrap();
+    let signals = PeerSignals::for_phone(phone.clone());
+    assert!(signals.authenticate_phone());
+    let reply = signals.reply_target();
+    let caller = AudioPeer::for_phone(
+        &phone,
+        &reply,
+        Mode::phone(false),
+        input(signals),
+        output(),
+        4,
+    )
+    .unwrap();
+    let (mut direct, _) = LinkAudio::new(vec![direct], 4).unwrap();
+    let (mut call, _) = LinkAudio::new(vec![caller], 4).unwrap();
+    let (mut disconnected, _) = LinkAudio::new(vec![], 4).unwrap();
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings {
+            parrot_enabled: true,
+            parrot_unlinked_only: true,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let mut tick = |graph: &mut LinkAudio<FiniteInput>, receiving| {
+        let mut local = [if receiving { 0.25 } else { 0.0 }; 4];
+        assert!(
+            !graph
+                .process(&mut node, receiving, &mut local, SourcePosition::default())
+                .unwrap()
+        );
+        assert_eq!(local, [0.0; 4]);
+    };
+    for external in [&mut direct, &mut call] {
+        tick(&mut disconnected, true);
+        tick(&mut disconnected, false);
+        tick(external, true);
+        tick(external, false);
+        assert!(control.take_parrot_capture().is_none());
+        tick(&mut disconnected, false);
+    }
+    tick(&mut disconnected, true);
+    tick(&mut disconnected, false);
+    assert_eq!(control.take_parrot_capture().unwrap().samples(), &[0.25; 4]);
+}
+
+#[test]
 fn isolated_phone_programme_cannot_replay_after_its_claim_ends() {
     use crate::{
         audio::{PcmRead, PcmStreamReader},

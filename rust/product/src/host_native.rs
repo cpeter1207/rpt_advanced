@@ -127,7 +127,7 @@ impl Host {
         configuration: &RuntimeConfiguration,
     ) -> Result<RadioTicket, RuntimeError> {
         self.maintain_commissioning();
-        if self.commissioning.is_some() {
+        if self.commissioning.is_some() || self.suspended_setup_port.is_some() {
             return Err(RuntimeError::Busy);
         }
         if self.leases.iter().any(|(_, lease)| {

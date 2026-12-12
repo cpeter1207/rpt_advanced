@@ -78,6 +78,10 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let inventory = send("GET", COLLECTION, None, None);
         assert_eq!(inventory.code, 200, "{}", inventory.body);
         assert_eq!(inventory.body["site_mode_writable"], true);
+        assert_eq!(
+            inventory.body["port_modes"],
+            json!(["simplex", "simplex_repeater", "repeater"])
+        );
         assert_eq!(inventory.body["interfaces"][0]["available"], true);
         let selector = inventory.body["interfaces"][0]["id"].as_str().unwrap();
         let opened = send(
@@ -394,5 +398,64 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             send("GET", PORTS, None, None).body["configuration"]["members"],
             json!([id])
         );
+        let saved = send("GET", &port, None, None);
+        assert_eq!(
+            saved.body["_links"]["rpt:commissioning"]["href"],
+            COLLECTION
+        );
+        let start = json!({"existing_port":id});
+        let reopen = send("POST", COLLECTION, None, Some(start.clone()));
+        assert_eq!(reopen.code, 201, "{}", reopen.body);
+        assert_eq!(reopen.body["settings"]["callsign"], "N0TEST/R");
+        assert_eq!(reopen.body["settings"]["mode"], "simplex");
+        let path = &reopen.headers["location"];
+        assert_eq!(
+            send("DELETE", path, Some(&reopen.headers["etag"]), None).code,
+            204
+        );
+        assert_eq!(
+            send("GET", &port, None, None).headers["etag"],
+            saved.headers["etag"]
+        );
+
+        let reopen = send("POST", COLLECTION, None, Some(start));
+        assert_eq!(reopen.code, 201, "{}", reopen.body);
+        let path = &reopen.headers["location"];
+        let draft = send(
+            "POST",
+            path,
+            Some(&reopen.headers["etag"]),
+            Some(json!({
+                "action":"settings", "settings":{"name":"Rechecked", "mode":"simplex_repeater",
+                    "rx_tone_family":"dcs", "tx_tone_family":"ctcss"}
+            })),
+        );
+        assert_eq!(draft.code, 200, "{}", draft.body);
+        let updated = send(
+            "POST",
+            path,
+            Some(&draft.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
+        assert_eq!(updated.code, 201, "{}", updated.body);
+        assert_eq!(updated.headers["location"], port);
+        assert_eq!(
+            send("GET", PORTS, None, None).body["configuration"]["members"],
+            json!([id])
+        );
+        assert_eq!(
+            send("GET", &port, None, None).body["configuration"]["name"],
+            "Rechecked"
+        );
+        let radio = send("GET", &format!("{port}radio/"), None, None);
+        assert_eq!(radio.body["configuration"]["duplex_mode"], "half");
+        assert_eq!(
+            radio.body["configuration"]["parrot"],
+            json!({"enabled":true,"unlinked_only":true})
+        );
+        let rx = send("GET", &format!("{port}rx/signaling/"), None, None);
+        let tx = send("GET", &format!("{port}tx/signaling/"), None, None);
+        assert_eq!(rx.body["configuration"]["dcs"]["enabled"], true);
+        assert_eq!(tx.body["configuration"]["ctcss"]["enabled"], true);
     });
 }

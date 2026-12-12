@@ -872,6 +872,8 @@ pub(super) fn response_document(route: &Route) -> Value {
 pub(super) fn document(route: &Route, create: bool) -> Value {
     let mut schema = match route.target {
         Target::Commissioning => json!({"oneOf":[
+            {"type":"object","properties":{"existing_port":{"type":"string","format":"uuid"}},
+             "required":["existing_port"],"additionalProperties":false},
             {"type":"object","properties":{
                 "interface_id":{"type":"string","minLength":1,"maxLength":128},
                 "preset":{"enum":crate::commissioning::PresetId::ALL}},

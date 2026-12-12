@@ -90,6 +90,7 @@ impl RuntimeConfiguration {
             receive_disabled: !radio.rx_audio.enabled,
             transmit_disabled: !radio.tx_audio.enabled,
             parrot_enabled: radio.general.parrot_enabled,
+            parrot_unlinked_only: radio.general.parrot_unlinked_only,
             full_duplex: radio.general.full_duplex(),
             hang_ms: radio.signals.tx.hang_ms.into(),
             ctcss_encode_on_input: radio.signals.tx.ctcss.on_input,

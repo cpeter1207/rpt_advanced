@@ -1,6 +1,7 @@
 //! Portable first-install settings and setup presets. Hardware selections stay local.
 
 use rpt_advanced_core::config::resources::candidate::ResourceKind as Kind;
+use rpt_advanced_core::config::resources::profiles::public_messages::telemetry::factory_station_identifier_content;
 use serde_json::{Map, Value, json};
 use std::{fs::File, io::Read, path::Path};
 
@@ -77,12 +78,18 @@ impl Catalog {
     }
 
     /// Optional in a v1 catalog so older controller/package pairings remain valid.
-    pub(super) fn station_identifier(&self) -> Option<[Map<String, Value>; 2]> {
-        let row = self.0.get("station_identifier")?;
-        Some([
-            row.get("morse_message")?.as_object()?.clone(),
-            row.get("identifier")?.as_object()?.clone(),
-        ])
+    pub(super) fn station_identifier(&self) -> Option<Map<String, Value>> {
+        let mut fields = self
+            .0
+            .get("station_identifier")?
+            .get("identifier")?
+            .as_object()?
+            .clone();
+        if let Some(content) = fields.get("content").and_then(Value::as_str) {
+            let content = factory_station_identifier_content(content).to_owned();
+            fields.insert("content".into(), json!(content));
+        }
+        Some(fields)
     }
 
     /// Stock tone shapes offered on creation. A preset grants no automatic route.

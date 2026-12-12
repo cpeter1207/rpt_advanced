@@ -3,11 +3,9 @@
 use crate::status_meter::SpeechLevels;
 use rpt_advanced_core::audio::DtmfDetector;
 
-const REFERENCE_VOICE_PEAK: f64 = -10.5;
-const TARGET_VOICE_RMS: f64 = -24.0;
+const SAFE_VOICE_PEAK_DBFS: f64 = -3.0;
 const TARGET_VOICE_LUFS: f64 = -23.0;
 const VOICE_AVERAGE_TOLERANCE: f64 = 6.0;
-const VOICE_PEAK_TOLERANCE: f64 = 1.0;
 const TARGET_CTCSS_CODES: f64 = 2_400.0;
 const DTMF_RATE: f64 = 48_000.0;
 const DTMF_WINDOW: usize = 1_920;
@@ -19,18 +17,15 @@ fn voice_gain_delta(levels: SpeechLevels) -> Option<f64> {
     let peak = levels
         .peak_dbfs
         .filter(|value| value.is_finite() && *value < -0.001)?;
-    let rms = levels.rms_dbfs.filter(|value| value.is_finite())?;
+    levels.rms_dbfs.filter(|value| value.is_finite())?;
     let lufs = levels.lufs.filter(|value| value.is_finite())?;
-    let loudness = ((TARGET_VOICE_RMS - rms) + (TARGET_VOICE_LUFS - lufs)) * 0.5;
-    // A single gain cannot change crest factor. Keep the reference peak as the ceiling.
-    Some(loudness.min(REFERENCE_VOICE_PEAK - peak))
+    Some((TARGET_VOICE_LUFS - lufs).min(SAFE_VOICE_PEAK_DBFS - peak))
 }
 
 pub(crate) fn fit_voice_gain(levels: SpeechLevels, current_gain: f64) -> Option<f64> {
     let gain = (current_gain + voice_gain_delta(levels)?).clamp(-30.0, 30.0);
     let corrected = shifted_speech_levels(levels, gain - current_gain);
-    (corrected.peak_dbfs? <= REFERENCE_VOICE_PEAK + VOICE_PEAK_TOLERANCE
-        && (corrected.rms_dbfs? - TARGET_VOICE_RMS).abs() <= VOICE_AVERAGE_TOLERANCE
+    (corrected.peak_dbfs? <= SAFE_VOICE_PEAK_DBFS
         && (corrected.lufs? - TARGET_VOICE_LUFS).abs() <= VOICE_AVERAGE_TOLERANCE)
         .then_some(gain)
 }
@@ -363,15 +358,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voice_gain_preserves_headroom_while_approaching_both_average_targets() {
+    fn voice_gain_targets_integrated_loudness_with_peak_headroom() {
         let levels = |peak, rms, lufs| SpeechLevels {
             peak_dbfs: Some(peak),
             rms_dbfs: Some(rms),
             lufs: Some(lufs),
         };
         assert_eq!(voice_gain_delta(levels(-18.0, -28.0, -27.0)), Some(4.0));
-        assert_eq!(voice_gain_delta(levels(-11.0, -28.0, -27.0)), Some(0.5));
-        assert_eq!(voice_gain_delta(levels(-6.0, -21.0, -19.0)), Some(-4.5));
+        assert_eq!(voice_gain_delta(levels(-11.0, -31.0, -27.0)), Some(4.0));
+        assert_eq!(voice_gain_delta(levels(-4.0, -28.0, -27.0)), Some(1.0));
+        assert_eq!(voice_gain_delta(levels(-6.0, -21.0, -19.0)), Some(-4.0));
         assert_eq!(voice_gain_delta(levels(f64::NAN, -28.0, -27.0)), None);
     }
 
@@ -395,10 +391,11 @@ mod tests {
             lufs: Some(lufs),
         };
         assert_eq!(fit_voice_gain(levels(-18.0, -28.0, -27.0), 0.0), Some(4.0));
-        assert_eq!(fit_voice_gain(levels(-11.0, -28.0, -27.0), 0.0), Some(0.5));
+        assert_eq!(fit_voice_gain(levels(-11.0, -31.0, -27.0), 0.0), Some(4.0));
+        assert_eq!(fit_voice_gain(levels(-4.0, -28.0, -27.0), 0.0), Some(1.0));
         assert_eq!(fit_voice_gain(levels(-11.0, -40.0, -39.0), 0.0), None);
         assert_eq!(fit_voice_gain(levels(-65.0, -75.0, -74.0), 0.0), None);
-        assert_eq!(fit_voice_gain(levels(-6.0, -21.0, -19.0), -29.5), None);
+        assert_eq!(fit_voice_gain(levels(-2.0, -26.0, -25.0), -29.5), None);
     }
 
     #[test]

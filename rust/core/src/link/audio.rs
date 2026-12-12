@@ -955,25 +955,41 @@ impl<P: PeerInput> LinkAudio<P> {
                 })
         });
         let any_peer_active = self.peers.iter().any(|peer| peer.active);
-        self.parrot_mix[..count].fill(0.0);
-        if receiving {
-            self.parrot_mix[..count].copy_from_slice(&self.local[..count]);
-        }
-        for peer in &self.peers {
-            if peer.active {
-                for (mixed, input) in self.parrot_mix[..count]
-                    .iter_mut()
-                    .zip(&peer.audio[..count])
-                {
-                    *mixed += input;
+        let local_parrot = controller.local_parrot_only();
+        if local_parrot {
+            let external_connection = self.peers.iter().any(|peer| {
+                !matches!(peer.origin, AudioOrigin::Application { .. })
+                    && peer.origin.current()
+                    && !peer.input.signals().ended()
+            });
+            controller.observe_parrot_at_epoch(
+                receiving,
+                &self.local[..count],
+                isolation_epoch,
+                external_connection,
+            );
+        } else {
+            self.parrot_mix[..count].fill(0.0);
+            if receiving {
+                self.parrot_mix[..count].copy_from_slice(&self.local[..count]);
+            }
+            for peer in &self.peers {
+                if peer.active {
+                    for (mixed, input) in self.parrot_mix[..count]
+                        .iter_mut()
+                        .zip(&peer.audio[..count])
+                    {
+                        *mixed += input;
+                    }
                 }
             }
+            controller.observe_parrot_at_epoch(
+                receiving || any_peer_active,
+                &self.parrot_mix[..count],
+                isolation_epoch,
+                false,
+            );
         }
-        controller.observe_parrot_at_epoch(
-            receiving || any_peer_active,
-            &self.parrot_mix[..count],
-            isolation_epoch,
-        );
         let mut parrot_active = false;
         for sample in &mut self.regeneration_samples[..count] {
             *sample = self
@@ -1080,7 +1096,7 @@ impl<P: PeerInput> LinkAudio<P> {
                 peer.input.signals().reply_identity()
             };
             route.enabled = !(ended || outgoing_isolation && route.public_peer)
-                && (parrot_active
+                && (parrot_active && !local_parrot
                     || ((peer.mode.transmits() || peer.group.is_some())
                         && selected
                         && (receiving
@@ -1135,11 +1151,13 @@ impl<P: PeerInput> LinkAudio<P> {
                 }
             }
         }
-        for (output, parrot) in block.audio[..count]
-            .iter_mut()
-            .zip(&self.parrot_output[..count])
-        {
-            *output += parrot;
+        if !local_parrot {
+            for (output, parrot) in block.audio[..count]
+                .iter_mut()
+                .zip(&self.parrot_output[..count])
+            {
+                *output += parrot;
+            }
         }
         for (destination, peer) in self.peers.iter().enumerate() {
             let public_peer = block.routing[destination].public_peer;

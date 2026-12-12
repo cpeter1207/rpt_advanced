@@ -245,6 +245,7 @@ impl Runtime for RuntimeFixture {
                 interface_id,
                 preset: None,
             } if *interface_id == hardware.selected.id => Ok(hardware),
+            commissioning_fixture::Selection::Existing { .. } => Ok(hardware),
             _ => Err(Fault::Missing),
         }
     }
@@ -2192,19 +2193,12 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         assert_eq!(identifier.body["key"], "station-id");
         assert_eq!(
             identifier.body["configuration"]["content"],
-            "{ factory-station-callsign-morse }{ $node-callsign }"
+            "{ $node-callsign }"
         );
-        // The default is an ordinary editable pair, not an implicit built-in action.
-        // Remove it before the existing two-member inheritance/pagination fixture.
+        // Remove the editable default before the two-member inheritance fixture.
         let messages = client.get(&format!("{port}telemetry/messages/"));
-        let helper = messages.body["_links"]["item"][0]["href"].as_str().unwrap();
-        assert_eq!(
-            client.get(helper).body["key"],
-            "factory-station-callsign-morse"
-        );
+        assert_eq!(messages.body["configuration"]["members"], json!([]));
         assert_eq!(client.edit("DELETE", id_link, None).code, 202);
-        client.ready();
-        assert_eq!(client.edit("DELETE", helper, None).code, 202);
         client.ready();
         let port_id = port.trim_end_matches('/').rsplit('/').next().unwrap();
         for (scope, site_expected) in [

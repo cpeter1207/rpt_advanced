@@ -480,6 +480,11 @@
             "enabled": {
               "type": "boolean",
               "default": false
+            },
+            "unlinked_only": {
+              "type": "boolean",
+              "default": false,
+              "description": "Capture and replay local receive audio only when there are no external links or phone calls."
             }
           },
           "additionalProperties": false

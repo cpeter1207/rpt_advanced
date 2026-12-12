@@ -158,7 +158,7 @@ impl<'a> Graph<'a> {
         self.slot(scope, kind).map(|b| b.id).into_iter().collect()
     }
 
-    fn slot(&self, scope: Scope, kind: Kind) -> Option<Binding> {
+    pub(super) fn slot(&self, scope: Scope, kind: Kind) -> Option<Binding> {
         self.rows
             .values()
             .map(|row| row.binding)
@@ -271,23 +271,13 @@ impl<'a> Graph<'a> {
             self.replace(binding, fields)?;
         }
         let site = Scope::Site(self.site);
-        let morse_key = "factory-station-callsign-morse";
         if has_callsign
             && self.members(site, Kind::Identifier).is_empty()
-            && !self.members.iter().any(|(id, key)| {
-                let b = self.rows[id].binding;
-                b.kind == Kind::Message && b.scope == site && key.as_str() == morse_key
-            })
-            && let Some([morse, mut station]) = catalog.station_identifier()
+            && let Some(mut station) = catalog.station_identifier()
         {
             defaults::new_member(&catalog, Kind::Identifier, &mut station);
-            for (kind, key, fields) in [
-                (Kind::Message, morse_key, morse),
-                (Kind::Identifier, "station-id", station),
-            ] {
-                let binding = self.create(scope, kind, Some(PortKey::new(key)))?;
-                self.replace(binding, fields)?;
-            }
+            let binding = self.create(scope, Kind::Identifier, Some(PortKey::new("station-id")))?;
+            self.replace(binding, station)?;
         }
         Ok(catalog)
     }
@@ -407,6 +397,18 @@ impl<'a> Graph<'a> {
             row.envelope = Some(Cow::Owned(bytes));
         }
         Ok(())
+    }
+
+    pub(super) fn section_fields(&self, binding: Binding) -> Result<Map<String, Value>, Fault> {
+        let row = self.rows.get(&binding.id).ok_or(Fault::Missing)?;
+        let Some(bytes) = row.envelope.as_deref() else {
+            return Ok(Map::new());
+        };
+        let value = rptadv_json::decode_value(bytes).map_err(|_| Fault::Invalid)?;
+        value["configuration"]
+            .as_object()
+            .cloned()
+            .ok_or(Fault::Invalid)
     }
 
     /// Move pre-rename physical selectors into their new persisted vocabulary.
@@ -1037,12 +1039,12 @@ mod factory_profile_tests {
     }
 
     #[test]
-    fn factory_identifier_does_not_replace_inherited_identifiers_or_message_keys() {
+    fn factory_identifier_has_one_callsign_and_preserves_existing_messages() {
         use super::super::factory_defaults::PortProfile;
         for (custom_kind, other_port, suppresses) in [
             (None, false, false),
             (Some(Kind::Identifier), false, true),
-            (Some(Kind::Message), false, true),
+            (Some(Kind::Message), false, false),
             (Some(Kind::Courtesy), false, false),
             (Some(Kind::Message), true, false),
         ] {
@@ -1090,10 +1092,13 @@ mod factory_profile_tests {
                 graph.members(port.scope, Kind::Identifier).len(),
                 usize::from(!suppresses)
             );
-            assert_eq!(
-                graph.members(port.scope, Kind::Message).len(),
-                usize::from(!suppresses)
-            );
+            assert!(graph.members(port.scope, Kind::Message).is_empty());
+            if !suppresses {
+                let id = graph.members(port.scope, Kind::Identifier)[0];
+                let body: Value =
+                    serde_json::from_slice(graph.rows[&id].envelope.as_deref().unwrap()).unwrap();
+                assert_eq!(body["configuration"]["content"], "{ $node-callsign }");
+            }
             if let Some(b) = custom {
                 assert_eq!(Some(graph.rows[&b.id].envelope.clone()), authored);
             }

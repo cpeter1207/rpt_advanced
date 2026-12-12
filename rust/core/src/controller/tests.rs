@@ -2144,23 +2144,23 @@ fn parrot_epoch_rejects_delayed_preparation_and_rearms_after_unkey() {
         CourtesySettings::default(),
     )
     .unwrap();
-    node.observe_parrot_at_epoch(true, &[0.25], 0);
-    node.observe_parrot_at_epoch(false, &[], 0);
+    node.observe_parrot_at_epoch(true, &[0.25], 0, false);
+    node.observe_parrot_at_epoch(false, &[], 0, false);
     let prior = control.take_parrot_capture().unwrap();
     assert!(control.queue_captured_parrot(&prior, queued_parrot()));
 
-    node.observe_parrot_at_epoch(true, &[0.875], 1);
+    node.observe_parrot_at_epoch(true, &[0.875], 1, false);
     assert!(!control.queue_prepared_parrot(queued_parrot()));
-    node.observe_parrot_at_epoch(true, &[0.875], 2);
-    node.observe_parrot_at_epoch(true, &[0.875], 2);
-    node.observe_parrot_at_epoch(false, &[], 2);
+    node.observe_parrot_at_epoch(true, &[0.875], 2, false);
+    node.observe_parrot_at_epoch(true, &[0.875], 2, false);
+    node.observe_parrot_at_epoch(false, &[], 2, false);
     assert_eq!(control.reclaim().count(), 1);
     assert!(!control.queue_captured_parrot(&prior, queued_parrot()));
     control.recycle_parrot_capture(prior);
     assert!(control.take_parrot_capture().is_none());
 
-    node.observe_parrot_at_epoch(true, &[0.125], 2);
-    node.observe_parrot_at_epoch(false, &[], 2);
+    node.observe_parrot_at_epoch(true, &[0.125], 2, false);
+    node.observe_parrot_at_epoch(false, &[], 2, false);
     let fresh = control.take_parrot_capture().unwrap();
     assert_eq!(fresh.samples(), &[0.125]);
     assert!(control.queue_captured_parrot(&fresh, queued_parrot()));
@@ -2178,12 +2178,12 @@ fn an_unclaimed_parrot_capture_is_recycled_when_its_epoch_ends() {
         CourtesySettings::default(),
     )
     .unwrap();
-    node.observe_parrot_at_epoch(true, &[0.75], 0);
-    node.observe_parrot_at_epoch(false, &[], 0);
-    node.observe_parrot_at_epoch(false, &[], 1);
-    node.observe_parrot_at_epoch(false, &[], 2);
-    node.observe_parrot_at_epoch(true, &[0.125], 2);
-    node.observe_parrot_at_epoch(false, &[], 2);
+    node.observe_parrot_at_epoch(true, &[0.75], 0, false);
+    node.observe_parrot_at_epoch(false, &[], 0, false);
+    node.observe_parrot_at_epoch(false, &[], 1, false);
+    node.observe_parrot_at_epoch(false, &[], 2, false);
+    node.observe_parrot_at_epoch(true, &[0.125], 2, false);
+    node.observe_parrot_at_epoch(false, &[], 2, false);
 
     let current = control.take_parrot_capture().unwrap();
     assert_eq!(current.samples(), &[0.125]);

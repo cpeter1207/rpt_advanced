@@ -363,6 +363,8 @@ pub struct Host {
     #[cfg(target_os = "linux")]
     commissioning: Option<commissioning::ProvisionalRadio>,
     #[cfg(target_os = "linux")]
+    suspended_setup_port: Option<commissioning::SuspendedPort>,
+    #[cfg(target_os = "linux")]
     target_selections: Vec<selection::Pending>,
     remote_pending: Vec<remote::Pending>,
     text: TextExecutor,
@@ -768,6 +770,8 @@ impl Host {
             radio_preparation: Default::default(),
             #[cfg(target_os = "linux")]
             commissioning: None,
+            #[cfg(target_os = "linux")]
+            suspended_setup_port: None,
             #[cfg(target_os = "linux")]
             target_selections: Vec::new(),
             remote_pending: Vec::new(),

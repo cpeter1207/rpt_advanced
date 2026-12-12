@@ -144,7 +144,9 @@ fn scan(
     s
 }
 fn general(s: &RadioGeneral) -> Value {
-    let mut j = json!({"duplex_mode":s.duplex_mode.as_str(),"parrot":{"enabled":s.parrot_enabled},"timing":{"status_snapshot_interval_ms":s.status_snapshot_interval_ms,"tune_duration_ms":s.tune_duration_ms}});
+    let mut j = json!({"duplex_mode":s.duplex_mode.as_str(),
+        "parrot":{"enabled":s.parrot_enabled,"unlinked_only":s.parrot_unlinked_only},
+        "timing":{"status_snapshot_interval_ms":s.status_snapshot_interval_ms,"tune_duration_ms":s.tune_duration_ms}});
     for (key, value) in ["scan_slow_ms", "scan_medium_ms", "scan_fast_ms"]
         .into_iter()
         .zip(s.scan_presets_ms)

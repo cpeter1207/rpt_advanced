@@ -121,6 +121,12 @@ pub enum Backend {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Selection {
+    /// Retest and update the interface already assigned to this port.
+    Existing {
+        /// Stable identity of the saved port being configured.
+        #[serde(deserialize_with = "deserialize_port_id")]
+        existing_port: rpt_advanced_core::config::resources::candidate::ResourceId,
+    },
     /// Use an identity from the controller inventory.
     Discovered {
         /// Exact advertised identifier.
@@ -135,9 +141,17 @@ pub enum Selection {
     },
 }
 
+fn deserialize_port_id<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<rpt_advanced_core::config::resources::candidate::ResourceId, D::Error> {
+    let id = String::deserialize(value)?;
+    id.parse().map_err(serde::de::Error::custom)
+}
+
 impl Selection {
     pub(crate) fn valid(&self) -> bool {
         let selector = match self {
+            Self::Existing { .. } => return true,
             Self::Discovered { interface_id, .. } => interface_id,
             Self::Manual { manual } => &manual.device_identifier,
         };
@@ -173,6 +187,8 @@ pub enum Mode {
     /// Half-duplex radio.
     #[default]
     Simplex,
+    /// Half-duplex radio with local playback when disconnected.
+    SimplexRepeater,
     /// Full-duplex repeater.
     Repeater,
 }
@@ -190,7 +206,7 @@ pub enum CosSource {
     ExternalCtcss,
 }
 
-/// Mutually exclusive signaling family for one port.
+/// Mutually exclusive signaling family for one direction.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToneFamily {
@@ -269,7 +285,11 @@ pub struct Settings {
     pub ctcss_gain_db: f64,
     /// Peak transmit signaling level relative to PCM full scale.
     pub tx_signaling_level_dbfs: f64,
-    /// Selected port-wide signaling family.
+    /// Receive signaling family.
+    pub rx_tone_family: ToneFamily,
+    /// Transmit signaling family.
+    pub tx_tone_family: ToneFamily,
+    /// Shared-family selection accepted from earlier setup clients.
     pub tone_family: ToneFamily,
     /// Require the chosen family on receive.
     pub rx_tone_enabled: bool,
@@ -313,6 +333,8 @@ impl Default for Settings {
             dtmf_gain_db: 0.0,
             ctcss_gain_db: 0.0,
             tx_signaling_level_dbfs: DEFAULT_TX_SIGNALING_LEVEL_DBFS,
+            rx_tone_family: ToneFamily::None,
+            tx_tone_family: ToneFamily::None,
             tone_family: ToneFamily::None,
             rx_tone_enabled: false,
             tx_tone_enabled: false,
@@ -328,6 +350,30 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn receive_tone_family(&self) -> ToneFamily {
+        if self.rx_tone_family == ToneFamily::None && self.rx_tone_enabled {
+            self.tone_family
+        } else {
+            self.rx_tone_family
+        }
+    }
+
+    pub(crate) fn transmit_tone_family(&self) -> ToneFamily {
+        if self.tx_tone_family == ToneFamily::None && self.tx_tone_enabled {
+            self.tone_family
+        } else {
+            self.tx_tone_family
+        }
+    }
+
+    pub(crate) fn set_tone_families(&mut self, rx: ToneFamily, tx: ToneFamily) {
+        self.rx_tone_family = rx;
+        self.tx_tone_family = tx;
+        self.rx_tone_enabled = rx != ToneFamily::None;
+        self.tx_tone_enabled = tx != ToneFamily::None;
+        self.tone_family = if tx == ToneFamily::None { rx } else { tx };
+    }
+
     pub(crate) fn same_except_output_gains(&self, next: &Self) -> bool {
         let mut expected = self.clone();
         expected.tx_a_gain = next.tx_a_gain;
@@ -336,9 +382,49 @@ impl Settings {
     }
 
     pub(crate) fn update(&self, changes: Map<String, Value>) -> Result<Self, Fault> {
+        let combined = changes.contains_key("tone_family");
+        let rx = changes.contains_key("rx_tone_family");
+        let tx = changes.contains_key("tx_tone_family");
+        let rx_enabled = changes.contains_key("rx_tone_enabled");
+        let tx_enabled = changes.contains_key("tx_tone_enabled");
         let mut prior = serde_json::to_value(self).map_err(|_| Fault::Invalid)?;
         prior.as_object_mut().ok_or(Fault::Invalid)?.extend(changes);
-        let next: Self = serde_json::from_value(prior).map_err(|_| Fault::Invalid)?;
+        let mut next: Self = serde_json::from_value(prior).map_err(|_| Fault::Invalid)?;
+        let legacy = next.tone_family;
+        let family = |explicit, enable_edit, selected, remembered, enabled: bool| {
+            if explicit {
+                selected
+            } else if combined || enable_edit {
+                if !enabled {
+                    ToneFamily::None
+                } else if combined || remembered == ToneFamily::None {
+                    legacy
+                } else {
+                    remembered
+                }
+            } else {
+                remembered
+            }
+        };
+        next.set_tone_families(
+            family(
+                rx,
+                rx_enabled,
+                next.rx_tone_family,
+                self.receive_tone_family(),
+                next.rx_tone_enabled,
+            ),
+            family(
+                tx,
+                tx_enabled,
+                next.tx_tone_family,
+                self.transmit_tone_family(),
+                next.tx_tone_enabled,
+            ),
+        );
+        if !rx && !tx {
+            next.tone_family = legacy;
+        }
         next.valid().then_some(next).ok_or(Fault::Invalid)
     }
 
@@ -348,9 +434,21 @@ impl Settings {
         level_explicit: bool,
     ) -> Result<(Self, bool), Fault> {
         let level_explicit = level_explicit || changes.contains_key("tx_signaling_level_dbfs");
+        let legacy_family_edit =
+            changes.contains_key("tone_family") && !changes.contains_key("tx_tone_family");
         let mut next = self.update(changes)?;
-        if !level_explicit && next.tone_family != self.tone_family {
-            next.tx_signaling_level_dbfs = match next.tone_family {
+        let previous_family = if legacy_family_edit {
+            self.tone_family
+        } else {
+            self.transmit_tone_family()
+        };
+        let next_family = if legacy_family_edit {
+            next.tone_family
+        } else {
+            next.transmit_tone_family()
+        };
+        if !level_explicit && next_family != previous_family {
+            next.tx_signaling_level_dbfs = match next_family {
                 ToneFamily::Ctcss => CTCSS_TX_START_LEVEL_DBFS,
                 ToneFamily::Dcs | ToneFamily::None => DEFAULT_TX_SIGNALING_LEVEL_DBFS,
             };
@@ -477,6 +575,12 @@ pub struct Observations {
     pub cos: Option<bool>,
     /// DSP squelch indication.
     pub squelch_open: Option<bool>,
+    /// Closed, open, and closed transitions verified through native DSP.
+    pub dsp_squelch_verified: bool,
+    /// Closed, open, and closed transitions verified on the physical COS input.
+    pub hardware_cos_verified: bool,
+    /// Learned hardware COS polarity, including when the selected source is DSP.
+    pub hardware_cos_inverted: Option<bool>,
     /// Explicit logical TX demand.
     pub ptt_requested: Option<bool>,
     /// Independently reported physical TX indication.
@@ -644,6 +748,40 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn independent_receiver_and_transmitter_families_and_legacy_settings_normalize() {
+        let fields = |value: Value| value.as_object().unwrap().clone();
+        let initial = Settings::default();
+        let (mixed, _) = initial
+            .update_with_tx_start(
+                fields(json!({"mode":"simplex_repeater","rx_tone_family":"dcs","tx_tone_family":"ctcss"})),
+                false,
+            )
+            .unwrap();
+        assert_eq!(mixed.mode, Mode::SimplexRepeater);
+        assert_eq!(mixed.receive_tone_family(), ToneFamily::Dcs);
+        assert_eq!(mixed.transmit_tone_family(), ToneFamily::Ctcss);
+        assert_eq!(mixed.tx_signaling_level_dbfs, CTCSS_TX_START_LEVEL_DBFS);
+        assert!(mixed.rx_tone_enabled && mixed.tx_tone_enabled);
+        let (receive_off, _) = mixed
+            .update_with_tx_start(fields(json!({"rx_tone_family":"none"})), false)
+            .unwrap();
+        assert_eq!(receive_off.receive_tone_family(), ToneFamily::None);
+        assert_eq!(receive_off.transmit_tone_family(), ToneFamily::Ctcss);
+        assert_eq!(
+            receive_off.tx_signaling_level_dbfs,
+            CTCSS_TX_START_LEVEL_DBFS
+        );
+        let legacy = initial
+            .update(fields(
+                json!({"tone_family":"ctcss","rx_tone_enabled":true}),
+            ))
+            .unwrap();
+        assert_eq!(legacy.rx_tone_family, ToneFamily::Ctcss);
+        assert_eq!(legacy.tx_tone_family, ToneFamily::None);
+        assert!(!legacy.tx_tone_enabled);
     }
 
     #[test]

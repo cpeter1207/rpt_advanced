@@ -1,5 +1,8 @@
 //! One provisional physical radio. Callbacks withhold programme and hold no management locks.
-use super::{Host, MAXIMUM_FRAMES, maintenance, native::RadioTicket};
+use super::{
+    Device, DeviceHandoff, GenerationSettings, Host, MAXIMUM_FRAMES, maintenance,
+    native::RadioTicket,
+};
 use crate::{
     abi,
     commissioning::{
@@ -523,6 +526,16 @@ unsafe extern "C" fn feedback(context: *mut c_void, input: *const abi::UrpRadioF
     );
 }
 
+/// The saved station's driver and callback owners while testing its interface.
+pub(super) struct SuspendedPort {
+    session: ResourceId,
+    device: Device,
+    settings: GenerationSettings,
+    restoring: bool,
+    reopened: bool,
+    finished: Option<PortHardware>,
+}
+
 /// The radio field is retired before callback storage is destroyed.
 pub(super) struct ProvisionalRadio {
     radio: Radio,
@@ -548,7 +561,8 @@ pub(super) struct ProvisionalRadio {
     dtmf_deemphasis: Option<DtmfDeemphasis>,
     dtmf_deemphasis_changed: bool,
     sa818_monitor: Option<commissioning_sa818::Channel>,
-    sa818_dsp_verified: bool,
+    sa818_monitor_suspended: bool,
+    dsp_squelch_verified: bool,
 }
 
 struct Check {
@@ -672,6 +686,14 @@ impl Check {
             } else {
                 self.squelch_state_since = None;
             }
+        }
+        self.transitions == 3
+    }
+
+    fn observe_hardware_cos(&mut self, level: Option<bool>) -> bool {
+        let open = level.map(|level| level != *self.idle_cos.get_or_insert(level));
+        if self.transitions < 3 && open == Some(self.transitions == 1) {
+            self.transitions += 1;
         }
         self.transitions == 3
     }
@@ -968,7 +990,10 @@ impl ProvisionalRadio {
         &mut self,
         channel: commissioning_sa818::Channel,
     ) -> Result<(), RuntimeError> {
-        if channel.squelch == 0 || self.sa818_monitor.as_ref() == Some(&channel) {
+        if self.sa818_monitor.as_ref() == Some(&channel) {
+            return self.suspend_sa818_monitor(false);
+        }
+        if channel.squelch == 0 {
             return Ok(());
         }
         self.restore_sa818_squelch()?;
@@ -978,12 +1003,26 @@ impl ProvisionalRadio {
         commissioning_sa818::retune(&monitor)
     }
 
-    fn restore_sa818_squelch(&mut self) -> Result<(), RuntimeError> {
-        if let Some(channel) = &self.sa818_monitor {
-            commissioning_sa818::retune(channel)?;
-            self.sa818_monitor = None;
+    fn suspend_sa818_monitor(&mut self, suspend: bool) -> Result<(), RuntimeError> {
+        if let Some(channel) = &self.sa818_monitor
+            && suspend != self.sa818_monitor_suspended
+        {
+            if suspend {
+                commissioning_sa818::retune(channel)?;
+            } else {
+                // An unacknowledged command may still have opened the hardware squelch.
+                self.sa818_monitor_suspended = false;
+                commissioning_sa818::retune(&channel.monitor())?;
+            }
+            self.sa818_monitor_suspended = suspend;
         }
-        self.sa818_dsp_verified = false;
+        Ok(())
+    }
+
+    fn restore_sa818_squelch(&mut self) -> Result<(), RuntimeError> {
+        self.suspend_sa818_monitor(true)?;
+        self.sa818_monitor = None;
+        self.sa818_monitor_suspended = false;
         Ok(())
     }
 
@@ -993,7 +1032,8 @@ impl ProvisionalRadio {
         self.callbacks.probe_request.store(0, Ordering::Release);
         // The SDK commands require a running station, so restore before quiescing.
         let started = *self.close_started.get_or_insert_with(Instant::now);
-        if self.finishing && self.sa818_dsp_verified && self.settings.cos_source == CosSource::Dsp {
+        if self.finishing && self.dsp_squelch_verified && self.settings.cos_source == CosSource::Dsp
+        {
             self.hardware.sa818_restore.clone_from(&self.sa818_monitor);
         }
         if self.restore_sa818_squelch().is_err() {
@@ -1107,6 +1147,9 @@ impl ProvisionalRadio {
         let independent =
             PhysicalTransmit::from_word(self.callbacks.feedback.load(Ordering::Acquire), now);
         let mut observations = Observations {
+            dsp_squelch_verified: self.dsp_squelch_verified,
+            hardware_cos_verified: self.hardware_cos_inversion.is_some(),
+            hardware_cos_inverted: self.hardware_cos_inversion,
             ptt_requested: Some(self.callbacks.drive.active(now).is_some()),
             physical_ptt: independent.and_then(|value| value.observed),
             receiver_noise: self.receiver_noise,
@@ -1160,7 +1203,7 @@ impl ProvisionalRadio {
                 check.clipped |= physical.receive_input_rail_samples != 0
                     || *start != physical.input_clip_sample_count;
             }
-            if self.settings.tone_family == ToneFamily::Ctcss {
+            if self.settings.receive_tone_family() == ToneFamily::Ctcss {
                 if self.settings.rx_ctcss_source == setup::CtcssSource::Dsp {
                     observations.ctcss_detected = Some(physical.ctcss_decode_index >= 0);
                     let peak = f64::from(physical.receive_ctcss_decoder_peak) * 32_768.0;
@@ -1211,15 +1254,7 @@ impl ProvisionalRadio {
                             && check.original_clips.is_some()
                             && !check.clipped
                     }
-                    Measurement::Cos => {
-                        let level = observations
-                            .cos
-                            .map(|level| level != *check.idle_cos.get_or_insert(level));
-                        if check.transitions < 3 && level == Some(check.transitions == 1) {
-                            check.transitions += 1;
-                        }
-                        check.transitions == 3
-                    }
+                    Measurement::Cos => check.observe_hardware_cos(observations.cos),
                     Measurement::Squelch => {
                         check.observe_dsp_squelch(observations.squelch_open, now)
                     }
@@ -1254,7 +1289,12 @@ impl ProvisionalRadio {
                                 .all(|digit| check.digits.contains(&digit))
                     }
                 };
-            if check.kind == Measurement::Ctcss {
+            if check.kind == Measurement::Cos && check.passed && !check.adjusted {
+                let inverted = check.idle_cos.map(|idle| self.settings.cos_inverted ^ idle);
+                self.hardware_cos_inversion = inverted;
+                observations.hardware_cos_verified = inverted.is_some();
+                observations.hardware_cos_inverted = inverted;
+            } else if check.kind == Measurement::Ctcss {
                 observations.ctcss_decoder_peak_codes = check.ctcss.peak.or(observations
                     .ctcss_decoder_peak_codes
                     .filter(|_| carrier == Some(true)));
@@ -1410,8 +1450,7 @@ impl ProvisionalRadio {
                 return Some((settings, profile));
             }
             Measurement::Cos if check.passed => {
-                let inverted = settings.cos_inverted ^ check.idle_cos?;
-                self.hardware_cos_inversion = Some(inverted);
+                let inverted = self.hardware_cos_inversion?;
                 if check.fallback_cos {
                     settings.cos_source = CosSource::Hardware;
                     settings.cos_pin = None;
@@ -1685,6 +1724,82 @@ fn hardware(
 }
 
 impl Host {
+    fn suspend_setup_port(
+        &mut self,
+        session: ResourceId,
+        profile: &RadioPortProfile,
+    ) -> Result<(), RuntimeError> {
+        if self.suspended_setup_port.is_none() {
+            let name = profile.id.to_string();
+            let settings = self
+                .runtime
+                .settings(&name)
+                .ok_or(RuntimeError::MissingNode)?;
+            let lease = self
+                .leases
+                .iter()
+                .rev()
+                .find(|(local, _)| *local == name)
+                .map(|(_, lease)| Arc::clone(lease))
+                .ok_or(RuntimeError::MissingNode)?;
+            let priority = lease.lock().unwrap_or_else(|err| err.into_inner());
+            if priority.maintenance.is_some() || priority.binding.preview.occupied() {
+                return Err(RuntimeError::Rejected);
+            }
+            drop(priority);
+            self.suspended_setup_port = Some(SuspendedPort {
+                session,
+                settings: GenerationSettings {
+                    node: name.clone(),
+                    device: profile.interface.audio.device_identifier.clone(),
+                    receive_maximum: MAXIMUM_FRAMES,
+                    transmit_maximum: MAXIMUM_FRAMES,
+                    squelch_delay_ms: settings.squelch_delay_ms,
+                    status_snapshot_interval_ms: settings.status_snapshot_interval_ms,
+                },
+                device: Device {
+                    name,
+                    lease,
+                    services: self.services,
+                },
+                restoring: false,
+                reopened: false,
+                finished: None,
+            });
+        }
+        let prior = self
+            .suspended_setup_port
+            .as_mut()
+            .expect("retained port owner");
+        if prior.session != session || prior.restoring || !prior.device.quiesce() {
+            return Err(RuntimeError::Busy);
+        }
+        prior.device.close();
+        Ok(())
+    }
+
+    fn resume_setup_port(&mut self) -> Result<(), RuntimeError> {
+        let Some(prior) = self.suspended_setup_port.as_mut() else {
+            return Ok(());
+        };
+        prior.restoring = true;
+        if !prior.reopened {
+            if !prior.device.quiesce() {
+                return Err(RuntimeError::Busy);
+            }
+            prior.device.close();
+            if !prior.device.restore(&prior.settings) {
+                return Err(RuntimeError::Busy);
+            }
+            prior.reopened = true;
+        }
+        if !prior.device.activation_ready()? {
+            return Err(RuntimeError::Busy);
+        }
+        self.suspended_setup_port = None;
+        Ok(())
+    }
+
     fn commissioning_permitted(&mut self) -> bool {
         let Some(domain) = self.runtime.modular_configuration() else {
             return false;
@@ -1717,7 +1832,10 @@ impl Host {
         })
     }
 
-    fn inventory_commissioning(&self) -> Result<Vec<Interface>, RuntimeError> {
+    fn inventory_commissioning(
+        &self,
+        excluded_port: Option<ResourceId>,
+    ) -> Result<Vec<Interface>, RuntimeError> {
         let live = self.runtime.modular_configuration();
         let mut devices = commissioning_hardware::inventory()?
             .into_iter()
@@ -1732,6 +1850,7 @@ impl Host {
                 .port_keys()
                 .filter_map(|(_, id)| live.radio.port(id))
                 .filter(|profile| profile.metadata.enabled)
+                .filter(|profile| Some(profile.id) != excluded_port)
             {
                 let audio = &port.interface.audio;
                 for interface in &mut devices {
@@ -1781,11 +1900,14 @@ impl Host {
             .modular_configuration()
             .ok_or(RuntimeError::Unavailable)?;
         let mut reserved = std::collections::BTreeSet::new();
+        let setup_port = self.commissioning.as_ref().map(|owner| owner.profile.id);
         for (_, id) in live.registry.port_keys() {
             let Some(profile) = live.radio.port(id).filter(|port| port.metadata.enabled) else {
                 continue;
             };
-            if let Some(path) = &profile.interface.serial.device {
+            if Some(id) != setup_port
+                && let Some(path) = &profile.interface.serial.device
+            {
                 reserved.extend(commissioning_sa818::serial_identity(path));
             }
             for key in ["rig_pathname", "ptt_pathname", "dcd_pathname"] {
@@ -1831,7 +1953,44 @@ impl Host {
     }
 
     fn bind_commissioning(&self, selection: &Selection) -> Result<PortHardware, RuntimeError> {
+        if let Selection::Existing { existing_port } = selection {
+            let live = self
+                .runtime
+                .modular_configuration()
+                .ok_or(RuntimeError::Unavailable)?;
+            let profile = live
+                .radio
+                .port(*existing_port)
+                .ok_or(RuntimeError::MissingNode)?;
+            let audio = &profile.interface.audio;
+            let selector = &audio.device_identifier;
+            if audio.backend == AudioBackend::Alsa {
+                return self.bind_commissioning(&Selection::Manual {
+                    manual: setup::ManualSelection {
+                        backend: setup::Backend::Alsa,
+                        device_identifier: selector.clone(),
+                    },
+                });
+            }
+            let mut inventory = self.inventory_commissioning(Some(*existing_port))?;
+            let index = inventory
+                .iter()
+                .position(|entry| {
+                    &entry.device_identifier == selector
+                        || entry.location.as_ref() == Some(selector)
+                        || !audio.usb_serial.is_empty()
+                            && entry.serial.as_ref() == Some(&audio.usb_serial)
+                })
+                .ok_or(RuntimeError::MissingNode)?;
+            let entry = inventory.swap_remove(index);
+            if !entry.available {
+                return Err(RuntimeError::Busy);
+            }
+            let preset = entry.recommended_preset;
+            return Ok(hardware(entry, true, preset));
+        }
         let selector = match selection {
+            Selection::Existing { .. } => unreachable!("handled existing port"),
             Selection::Discovered { interface_id, .. } => interface_id,
             Selection::Manual { manual } if manual.backend == setup::Backend::Usb => {
                 &manual.device_identifier
@@ -1864,7 +2023,7 @@ impl Host {
             }
         };
         let entry = self
-            .inventory_commissioning()?
+            .inventory_commissioning(None)?
             .into_iter()
             .find(|entry| {
                 &entry.id == selector
@@ -1877,7 +2036,7 @@ impl Host {
         }
         let requested = match selection {
             Selection::Discovered { preset, .. } => *preset,
-            Selection::Manual { .. } => None,
+            Selection::Manual { .. } | Selection::Existing { .. } => None,
         };
         let selected = requested.or(entry.recommended_preset);
         if selected.is_some_and(|id| !entry.presets.iter().any(|preset| preset.id == id)) {
@@ -1898,8 +2057,7 @@ impl Host {
             return Err(RuntimeError::Busy);
         }
         let audio = &profile.interface.audio;
-        if profile.id != id
-            || audio.device_identifier != hardware.selected.device_identifier
+        if audio.device_identifier != hardware.selected.device_identifier
             || audio.usb_serial.as_str() != hardware.selected.serial.as_deref().unwrap_or_default()
         {
             return Err(RuntimeError::Rejected);
@@ -1922,6 +2080,9 @@ impl Host {
             .services
             .prepare_station_binding(&station, RadioTicket::next_serial()?)
             .map_err(|_| RuntimeError::Preparation)?;
+        if profile.id != id && profile.metadata.enabled {
+            self.suspend_setup_port(id, &profile)?;
+        }
         let radio = binding
             .open_radio(MAXIMUM_FRAMES)
             .map_err(|_| RuntimeError::Device)?;
@@ -1978,7 +2139,8 @@ impl Host {
             dtmf_deemphasis: None,
             dtmf_deemphasis_changed: false,
             sa818_monitor: None,
-            sa818_dsp_verified: false,
+            sa818_monitor_suspended: false,
+            dsp_squelch_verified: false,
         };
         let context = ptr::from_ref(owner.callbacks.as_ref())
             .cast::<c_void>()
@@ -2012,6 +2174,13 @@ impl Host {
 
     pub(super) fn maintain_commissioning(&mut self) {
         if self.commissioning.is_none() {
+            if self
+                .suspended_setup_port
+                .as_ref()
+                .is_some_and(|port| port.restoring && port.finished.is_none())
+            {
+                let _ = self.resume_setup_port();
+            }
             return;
         }
         let permitted = self.commissioning_permitted();
@@ -2023,6 +2192,7 @@ impl Host {
         if !current || owner.closing {
             if owner.poll_close() == Ok(true) && (!current || !owner.finishing) {
                 self.commissioning = None;
+                let _ = self.resume_setup_port();
             }
             return;
         }
@@ -2073,11 +2243,23 @@ impl Host {
         if kind == Measurement::Squelch {
             let check = owner.measurement.as_ref().expect("active probe");
             if check.passed {
-                owner.sa818_dsp_verified = true;
+                owner.dsp_squelch_verified = true;
             } else if now >= check.expires && owner.restore_sa818_squelch().is_err() {
                 owner.closing = true;
                 return;
             }
+        }
+        if kind == Measurement::Cos
+            && owner.settings.cos_source == CosSource::Dsp
+            && owner.dsp_squelch_verified
+            && owner
+                .measurement
+                .as_ref()
+                .is_some_and(|check| check.passed || now >= check.expires)
+            && owner.suspend_sa818_monitor(false).is_err()
+        {
+            owner.closing = true;
+            return;
         }
         let threshold = owner.measurement.as_ref().and_then(|check| {
             (kind == Measurement::Squelch
@@ -2220,6 +2402,7 @@ impl Host {
                 owner.stop();
                 owner.callbacks.probe_request.store(0, Ordering::Release);
                 owner.measurement = None;
+                owner.suspend_sa818_monitor(owner.settings.cos_source != CosSource::Dsp)?;
                 self.restore_commissioning_profile()?;
             }
             Input::Measure(kind) | Input::Sa818Measure(kind, _) => {
@@ -2239,7 +2422,9 @@ impl Host {
                         return Err(error);
                     }
                 } else if kind == Measurement::Cos {
-                    owner.restore_sa818_squelch()?;
+                    owner.suspend_sa818_monitor(true)?;
+                } else if owner.dsp_squelch_verified {
+                    owner.suspend_sa818_monitor(owner.settings.cos_source != CosSource::Dsp)?;
                 }
                 if kind == Measurement::Noise {
                     owner.receiver_noise = None;
@@ -2249,6 +2434,7 @@ impl Host {
                 }
                 let fallback_cos = kind == Measurement::Cos
                     && owner.settings.cos_source == CosSource::Dsp
+                    && !owner.dsp_squelch_verified
                     && owner
                         .measurement
                         .as_ref()
@@ -2262,6 +2448,11 @@ impl Host {
                     self.restore_commissioning_profile()?;
                 }
                 let owner = self.commissioning.as_mut().expect("retained owner");
+                if kind == Measurement::Squelch {
+                    owner.dsp_squelch_verified = false;
+                } else if kind == Measurement::Cos {
+                    owner.hardware_cos_inversion = None;
+                }
                 let mode = match kind {
                     Measurement::Noise => NOISE_CAPTURE,
                     Measurement::Voice => VOICE_CAPTURE,
@@ -2300,7 +2491,9 @@ impl Host {
                     return Ok(owner.reading());
                 }
                 let profile = profile.ok_or(RuntimeError::Rejected)?;
-                if profile.id != id || profile.interface.audio != owner.profile.interface.audio {
+                if profile.id != owner.profile.id
+                    || profile.interface.audio != owner.profile.interface.audio
+                {
                     owner.stop();
                     return Err(RuntimeError::Rejected);
                 }
@@ -2357,6 +2550,19 @@ impl Host {
                         None,
                     ));
                 }
+                if owner.settings.squelch_level != settings.squelch_level {
+                    owner.dsp_squelch_verified = false;
+                }
+                if owner.settings.cos_pin != settings.cos_pin {
+                    owner.hardware_cos_inversion = None;
+                }
+                if let Err(error) = owner.suspend_sa818_monitor(
+                    recheck_cos.is_some() || settings.cos_source != CosSource::Dsp,
+                ) {
+                    owner.stop();
+                    owner.closing = true;
+                    return Err(error);
+                }
                 owner.profile = profile;
                 owner.settings = settings;
                 if live_tone.is_some() {
@@ -2371,6 +2577,7 @@ impl Host {
                 }
                 owner.measurement = None;
                 owner.callbacks.probe_request.store(0, Ordering::Release);
+                owner.suspend_sa818_monitor(owner.settings.cos_source != CosSource::Dsp)?;
                 let tx = &owner.profile.settings.signals.tx;
                 let speaker = signal == TestSignal::Reference
                     && tx.ptt.source == SignalSource::NoActuator
@@ -2434,10 +2641,11 @@ impl Host {
             let restoration_failed = owner.restoration_failed;
             self.commissioning = None;
             if restoration_failed {
+                let _ = self.resume_setup_port();
                 return Err(RuntimeError::Preparation);
             }
         }
-        Ok(())
+        self.resume_setup_port()
     }
 }
 
@@ -2449,7 +2657,7 @@ impl Engine {
     pub(crate) fn commissioning_inventory_native(
         self: &Arc<Self>,
     ) -> Result<Vec<Interface>, RuntimeError> {
-        self.run(|host| host.inventory_commissioning())
+        self.run(|host| host.inventory_commissioning(None))
     }
     pub(crate) fn commissioning_sa818_devices_native(self: &Arc<Self>) -> Vec<String> {
         self.run(|host| host.unassigned_sa818_devices())
@@ -2530,6 +2738,10 @@ impl Engine {
                 .commissioning
                 .as_ref()
                 .is_some_and(|owner| owner.id != id)
+                || host
+                    .suspended_setup_port
+                    .as_ref()
+                    .is_some_and(|port| port.session != id)
             {
                 return Err(RuntimeError::MissingNode);
             }
@@ -2541,6 +2753,15 @@ impl Engine {
         id: ResourceId,
     ) -> Result<PortHardware, RuntimeError> {
         self.run(move |host| {
+            if let Some(hardware) = host
+                .suspended_setup_port
+                .as_ref()
+                .filter(|port| port.session == id)
+                .and_then(|port| port.finished.clone())
+            {
+                host.resume_setup_port()?;
+                return Ok(hardware);
+            }
             let owner = host
                 .commissioning
                 .as_mut()
@@ -2553,11 +2774,20 @@ impl Engine {
             }
             let mut owner = host.commissioning.take().expect("confirmed owner");
             if owner.restoration_failed {
-                owner.restore_sa818_squelch()?;
+                let restored = owner.restore_sa818_squelch();
+                drop(owner);
+                let _ = host.resume_setup_port();
+                restored?;
                 return Err(RuntimeError::Preparation);
             }
             owner.persist_mixers();
-            Ok(owner.hardware)
+            let hardware = owner.hardware.clone();
+            drop(owner);
+            if let Some(prior) = &mut host.suspended_setup_port {
+                prior.finished = Some(hardware.clone());
+                host.resume_setup_port()?;
+            }
+            Ok(hardware)
         })
     }
 }
@@ -2834,9 +3064,24 @@ mod tests {
     }
 
     #[test]
+    fn hardware_cos_verifies_closed_open_closed_without_changing_dsp_selection() {
+        let mut dsp = Check::new(Measurement::Squelch, 0, 24_000, 4, Some(0));
+        dsp.passed = true;
+        assert!(!dsp.supports_carrier_fallback(24_000));
+        let mut check = Check::new(Measurement::Cos, 0, 24_000, 5, Some(0));
+        assert!(!check.observe_hardware_cos(None));
+        assert!(!check.observe_hardware_cos(Some(true)));
+        assert!(!check.observe_hardware_cos(Some(true)));
+        assert!(!check.observe_hardware_cos(Some(false)));
+        assert!(check.observe_hardware_cos(Some(true)));
+        assert_eq!(check.idle_cos, Some(true));
+        assert!(!check.fallback_cos);
+    }
+
+    #[test]
     fn clean_voice_calibration_passes_after_the_retained_gain_is_updated() {
         let levels = SpeechLevels {
-            peak_dbfs: Some(-18.0),
+            peak_dbfs: Some(-11.0),
             rms_dbfs: Some(-28.0),
             lufs: Some(-27.0),
         };
@@ -2848,7 +3093,7 @@ mod tests {
         check.apply_voice_gain(4.0);
         assert!(check.passed);
         let corrected = check.speech.unwrap();
-        assert_eq!(corrected.peak_dbfs, Some(-14.0));
+        assert_eq!(corrected.peak_dbfs, Some(-7.0));
         assert_eq!(corrected.rms_dbfs, Some(-24.0));
         assert_eq!(corrected.lufs, Some(-23.0));
 
