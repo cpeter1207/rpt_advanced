@@ -176,14 +176,15 @@ pub(super) fn stage_sections(
         radio::Mode::Simplex => factory_defaults::PortProfile::Simplex,
         radio::Mode::Repeater => factory_defaults::PortProfile::Repeater,
     };
-    graph.seed_port(scope, profile)?;
-    graph.replace(
-        binding,
-        object(
-            json!({"name":name,"callsign":settings.callsign.trim().to_ascii_uppercase(),
-        "inherit_from":"site","enabled":true}),
-        ),
-    )?;
+    let metadata = object(json!({
+        "name":name,
+        "callsign":settings.callsign.trim().to_ascii_uppercase(),
+        "inherit_from":"site",
+        "enabled":true,
+    }));
+    let has_callsign = factory_defaults::has_station_callsign(&metadata, None);
+    let catalog = graph.seed_port(scope, profile, has_callsign)?;
+    graph.replace(binding, metadata)?;
     section(
         graph,
         scope,
@@ -238,7 +239,7 @@ pub(super) fn stage_sections(
     )?;
 
     let mut ptt = profile
-        .sections()
+        .sections(&catalog)
         .find(|(kind, _)| *kind == Kind::TxSignaling)
         .and_then(|(_, section)| section.get("ptt").cloned())
         .unwrap_or_else(|| json!({}));

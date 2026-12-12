@@ -257,13 +257,13 @@ impl<'a> Graph<'a> {
         Ok(binding)
     }
 
-    /// Seed the selected portable radio settings within the new port's creation transaction.
+    /// Seed the portable settings and return the same catalog for any setup overrides.
     pub(super) fn seed_port(
         &mut self,
         scope: Scope,
         profile: super::factory_defaults::PortProfile,
         has_callsign: bool,
-    ) -> Result<(), Fault> {
+    ) -> Result<super::factory_defaults::Catalog, Fault> {
         use super::factory_defaults as defaults;
         let catalog = defaults::Catalog::load().ok_or(Fault::Unavailable)?;
         for (kind, fields) in profile.sections(&catalog) {
@@ -289,7 +289,7 @@ impl<'a> Graph<'a> {
                 self.replace(binding, fields)?;
             }
         }
-        Ok(())
+        Ok(catalog)
     }
 
     /// Keep a legacy multiport site enabled when its port count stops implying the mode.
