@@ -785,6 +785,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_enable_uses_the_remembered_direction_or_selected_family() {
+        let fields = |value: Value| value.as_object().unwrap().clone();
+        let (tx_only, _) = Settings::default()
+            .update_with_tx_start(fields(json!({"tx_tone_family":"ctcss"})), false)
+            .unwrap();
+        assert_eq!(tx_only.receive_tone_family(), ToneFamily::None);
+        assert_eq!(tx_only.transmit_tone_family(), ToneFamily::Ctcss);
+        let enable_rx = || fields(json!({"rx_tone_enabled":true}));
+        let enabled = tx_only.update(enable_rx()).unwrap();
+        assert_eq!(enabled.receive_tone_family(), ToneFamily::Ctcss);
+        let mixed = enabled
+            .update(fields(json!({"rx_tone_family":"dcs"})))
+            .unwrap();
+        let reaffirmed = mixed.update(enable_rx()).unwrap();
+        assert_eq!(reaffirmed.receive_tone_family(), ToneFamily::Dcs);
+        assert_eq!(reaffirmed.transmit_tone_family(), ToneFamily::Ctcss);
+    }
+
+    #[test]
     fn commissioning_rejects_ambiguous_and_malformed_interface_selection() {
         let selection =
             serde_json::from_value::<Selection>(json!({"interface_id":"usb-1"})).unwrap();

@@ -3074,6 +3074,7 @@ mod tests {
         assert!(!check.observe_hardware_cos(Some(true)));
         assert!(!check.observe_hardware_cos(Some(false)));
         assert!(check.observe_hardware_cos(Some(true)));
+        assert!(check.observe_hardware_cos(Some(false)));
         assert_eq!(check.idle_cos, Some(true));
         assert!(!check.fallback_cos);
     }

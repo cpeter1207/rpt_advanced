@@ -25,8 +25,8 @@ struct hardware {
 };
 
 /** Report fresh inputs; deliberately provide no output readback. */
-static int32_t sample(void *opaque, uint64_t now, struct rptadv_gpio_safety_input *safety,
-                      struct rptadv_gpio_port_input *ports, size_t count) {
+static int32_t sample_gpio(void *opaque, uint64_t now, struct rptadv_gpio_safety_input *safety,
+                           struct rptadv_gpio_port_input *ports, size_t count) {
     const struct hardware *hw = opaque;
     *safety = (struct rptadv_gpio_safety_input){sizeof(*safety), now,          1,
                                                 hw->health,      hw->feedback, hw->arm_epoch};
@@ -71,7 +71,7 @@ static struct rptadv_gpio_context *context(struct hardware *hw, uint32_t applian
     const struct rptadv_gpio_context_config config = {sizeof(config), appliance, ports,
                                                       PORTS,          100,       10};
     const struct rptadv_gpio_transport transport = {
-        sizeof(transport), hw, sample, arm, apply, safe};
+        sizeof(transport), hw, sample_gpio, arm, apply, safe};
     struct rptadv_gpio_context *result = NULL;
     assert(gpio->context_create(&config, &transport, &result) == 0);
     return result;
