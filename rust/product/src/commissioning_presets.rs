@@ -356,6 +356,11 @@ mod tests {
 
     #[test]
     fn documented_defaults_do_not_enable_optional_hardware_qualification() {
+        let mut generic = Settings::default();
+        PresetId::StandardUsb.seed(&mut generic);
+        assert_eq!(generic.cos_source, CosSource::Dsp);
+        assert!(!generic.rx_tone_enabled);
+
         let mut shari = Settings::default();
         PresetId::Shari.seed(&mut shari);
         assert_eq!(shari.cos_source, CosSource::Hardware);

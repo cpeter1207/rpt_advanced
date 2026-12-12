@@ -58,24 +58,45 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
         assert_eq!(discovered["audio"]["capture_index"], 2);
         assert_eq!(discovered["audio"]["playback_index"], 3);
         assert_eq!(discovered["capabilities"]["capture_gain"], true);
-        let missing = send(
-            "POST",
-            collection,
-            None,
-            Some(&json!({"interface_id":"absent-commissioning-interface"})),
-        );
-        assert_eq!(missing.code, 503, "{}", missing.body);
+        for (selection, status) in [
+            (
+                json!({"interface_id":"absent-commissioning-interface"}),
+                503,
+            ),
+            (
+                json!({"manual":{"backend":"alsa","device_identifier":"default"}}),
+                422,
+            ),
+            (
+                json!({"manual":{"backend":"alsa","device_identifier":"hw:1,0"}}),
+                503,
+            ),
+        ] {
+            let rejected = send("POST", collection, None, Some(&selection));
+            assert_eq!(rejected.code, status, "{}", rejected.body);
+        }
         let select = json!({"interface_id":discovered["id"], "preset":"standard_usb"});
-        let open = || {
-            let opened = send("POST", collection, None, Some(&select));
+        let manual = json!({"manual":{"backend":"usb","device_identifier":discovered["location"]}});
+        let open = |selection: &Value| {
+            let opened = send("POST", collection, None, Some(selection));
             assert_eq!(opened.code, 201, "{}", opened.body);
             assert_eq!(opened.body["interface"]["device_identifier"], DEVICE);
+            assert_eq!(opened.body["interface"]["audio"], discovered["audio"]);
             assert!(opened.body["sa818_devices"].is_array());
             opened
         };
-        let opened = open();
+        let opened = open(&select);
         let session = &opened.headers["location"];
         assert_eq!(interface()["available"], false);
+        let occupied = client.send_as_account(
+            "POST",
+            collection,
+            None,
+            Some(&manual),
+            Some("another-console-commissioner"),
+            Some(&account),
+        );
+        assert_eq!(occupied.code, 409, "{}", occupied.body);
         assert_eq!(
             client.get(PORTS).body["configuration"]["members"],
             json!([])
@@ -102,7 +123,7 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
             json!([])
         );
 
-        let reopened = open();
+        let reopened = open(&manual);
         let session = &reopened.headers["location"];
         assert_ne!(session, &opened.headers["location"]);
         let staged = send(
@@ -129,6 +150,23 @@ pub(in super::super) fn run(scenario: &Scenario<'_>) {
         managed_asl::confirmed(&client, revision, id);
         assert_eq!(client.get(port).body["configuration"]["callsign"], "N0FIX");
         assert_eq!(interface()["available"], false);
+        let assigned = send("POST", collection, None, Some(&manual));
+        assert_eq!(assigned.code, 409, "{}", assigned.body);
+
+        let retest = open(&json!({"existing_port":id}));
+        assert_eq!(retest.body["settings"]["callsign"], "N0FIX");
+        let released = send(
+            "DELETE",
+            &retest.headers["location"],
+            Some(&retest.headers["etag"]),
+            None,
+        );
+        assert_eq!(released.code, 204, "{}", released.body);
+        managed_asl::confirmed(&client, revision, id);
+        assert_eq!(
+            client.get(PORTS).body["configuration"]["members"],
+            json!([id])
+        );
 
         process.signal("-TERM");
         wait_stopped(&mut process);

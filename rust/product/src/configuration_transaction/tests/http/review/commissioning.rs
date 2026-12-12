@@ -532,13 +532,48 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             json!([])
         );
 
-        let accepted = send(
+        runtime.reject_credentials.store(true, Ordering::Release);
+        let rejected_save = send(
             "POST",
             session,
             Some(&stopped.headers["etag"]),
             Some(json!({"action":"save"})),
         );
+        assert_eq!(rejected_save.code, 409, "{}", rejected_save.body);
+        assert!(runtime.commissioning.lock().unwrap().is_none());
+        let retryable = send("GET", session, None, None);
+        assert_eq!(retryable.body["save_state"], "idle");
+        assert_eq!(retryable.body["settings"]["name"], "Fixture Commissioned");
+        let released = send(
+            "POST",
+            session,
+            Some(&retryable.headers["etag"]),
+            Some(json!({"action":"keepalive"})),
+        );
+        assert_eq!(released.code, 200, "{}", released.body);
+        assert_eq!(released.headers["etag"], retryable.headers["etag"]);
+        assert!(runtime.commissioning.lock().unwrap().is_none());
+        let resumed = send(
+            "POST",
+            session,
+            Some(&released.headers["etag"]),
+            Some(json!({"action":"test", "signal":"reference"})),
+        );
+        assert_eq!(resumed.code, 200, "{}", resumed.body);
+        assert_eq!(resumed.body["observations"]["ptt_requested"], true);
+        assert_eq!(
+            send("GET", PORTS, None, None).body["configuration"]["members"],
+            json!([])
+        );
+
+        let accepted = send(
+            "POST",
+            session,
+            Some(&resumed.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
         assert_eq!(accepted.code, 201, "{}", accepted.body);
+        assert!(runtime.commissioning.lock().unwrap().is_none());
         let id = accepted.body["created"].as_str().unwrap();
         let port = format!("{PORTS}{id}/");
         assert_eq!(accepted.headers["location"], port);
