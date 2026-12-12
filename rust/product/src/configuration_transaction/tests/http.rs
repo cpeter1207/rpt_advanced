@@ -1264,6 +1264,29 @@ fn live_radio_preview(
     );
     assert_eq!(*runtime.preview_transmit.lock().unwrap(), None);
     assert_eq!(client.get(&tx).body["configuration"], saved_config);
+
+    let section = format!("{port}interface/");
+    let saved = client.get(&section);
+    let collection = saved.body["_links"]["rpt:preview"]["href"]
+        .as_str()
+        .unwrap();
+    let member = format!("{collection}1136ca71-4894-46cb-8280-6e3c4e71a45d/");
+    let mut configuration = saved.body["configuration"].clone();
+    configuration["audio"]["output_a_gain_db"] = json!(-4);
+    let draft = json!({"base_etag": saved.headers["etag"], "configuration": configuration});
+    let mut invalid = draft.clone();
+    invalid["configuration"]["audio"]["device_identifier"] = json!("a-different-device");
+    assert_eq!(edit("PUT", &member, fresh, Some(&invalid)).code, 422);
+    let applied = edit("PUT", &member, fresh, Some(&draft));
+    assert_eq!(applied.code, 201, "{}", applied.body);
+    assert_eq!(
+        applied.body["configuration"]["audio"]["output_a_gain_db"],
+        -4
+    );
+    let matched = Some(("If-Match", applied.headers["etag"].as_str()));
+    assert_eq!(edit("DELETE", &member, matched, None).code, 204);
+    assert_eq!(client.get(&section).body, saved.body);
+
     runtime.observed.lock().unwrap().owners.remove(&resource_id);
 }
 

@@ -588,6 +588,7 @@ pub fn inventory_with_voice(
     }
     if preview {
         for (kind, section) in [
+            (Kind::Interface, "interface"),
             (Kind::RxAudio, "rx/audio"),
             (Kind::TxAudio, "tx/audio"),
             (Kind::RxSignaling, "rx/signaling"),
