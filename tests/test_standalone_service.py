@@ -157,7 +157,7 @@ def test_standalone_package_grants_service_user_cmedia_usb_access() -> None:
     postinst = (ROOT / "debian/rpt-advanced.postinst").read_text(encoding="utf-8")
     assert "udevadm control --reload-rules" in postinst
     assert "udevadm trigger --action=change --subsystem-match=usb" in postinst
-    assert "for product in 0013 013c; do" in postinst
+    assert "for product in 0012 0013 013c; do" in postinst
     assert '--attr-match=idProduct="$product"' in postinst
     assert "udevadm settle --timeout=10" in postinst
 

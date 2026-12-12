@@ -9,7 +9,7 @@ case "$1" in
         fi
         if command -v udevadm >/dev/null 2>&1; then
             udevadm control --reload-rules || true
-            for product in 0013 013c; do
+            for product in 0012 0013 013c; do
                 udevadm trigger --action=change --subsystem-match=usb \
                     --attr-match=idVendor=0d8c --attr-match=idProduct="$product" || true
             done
