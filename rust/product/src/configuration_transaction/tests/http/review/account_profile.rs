@@ -1073,7 +1073,7 @@ fn machine_credentials(
     assert_eq!(authorize("/api/v1/status/snapshot/?site=true").code, 200);
     let webrtc = format!("/api/v1/webrtc/ports/{port}/sessions/");
     assert_eq!(send("GET", &webrtc, None, None).code, 200);
-    for restricted in [API_KEYS, VOICE, &webrtc] {
+    for restricted in [API_KEYS, VOICE, &webrtc, "/api/v1/commissioning/"] {
         assert_eq!(authorize(restricted).code, 403);
     }
     let stream = client.send_raw_with_identity(
@@ -1759,6 +1759,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
     .unwrap();
     let _cleanup = RemoveVoiceRoot(voice_root.clone());
     let runtime = Arc::new(RuntimeFixture::default());
+    runtime.commissioning_enabled.store(true, Ordering::Release);
     let webrtc = crate::management::webrtc_session::transport::Sessions::new(
         std::sync::Weak::new(),
         std::net::Ipv4Addr::LOCALHOST.into(),

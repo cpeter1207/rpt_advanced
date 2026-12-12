@@ -42,6 +42,132 @@ enum OperationTransition {
     StopGeneration,
 }
 
+#[test]
+fn commissioning_is_unavailable_for_a_runtime_without_hardware() {
+    use crate::{
+        commissioning_sa818::{Bandwidth, Channel},
+        fixture::station,
+    };
+    use rpt_advanced_core::{
+        command_language::PreparedAction, config::resources::candidate::ResourceKind,
+    };
+    use std::convert::Infallible;
+
+    struct Unavailable;
+    impl Runtime for Unavailable {
+        type Prepared = Infallible;
+
+        fn permits_save(&self, _: &str) -> bool {
+            false
+        }
+
+        fn prepare(&self, _: &PreparedConfiguration, _: &str) -> Result<Self::Prepared, Fault> {
+            Err(Fault::Unavailable)
+        }
+
+        fn adopt(&self, prepared: Self::Prepared) -> Adoption {
+            match prepared {}
+        }
+
+        fn prepare_credentials(
+            &self,
+            _: &mut Self::Prepared,
+            _: &crate::configuration_private::Credentials,
+        ) -> Result<(), Fault> {
+            Err(Fault::Unavailable)
+        }
+
+        fn inhibit_uncertain(&self, _: Option<&str>, _: Fault) {}
+
+        fn diagnostic(&self, _: crate::management::Diagnostic) {}
+
+        fn observed(&self) -> Observed {
+            Observed::default()
+        }
+
+        fn operation_owner(
+            &self,
+            _: ResourceId,
+            _: &str,
+            _: &PreparedAction,
+        ) -> Result<OperationOwner, Fault> {
+            Err(Fault::Unavailable)
+        }
+
+        fn dispatch(&self, _: &str, _: Invocation) -> Effect {
+            Effect::Rejected
+        }
+    }
+
+    let runtime = Unavailable;
+    let port = station::LOCAL.parse().unwrap();
+    let prepared = station::prepare(
+        &[(station::LOCAL, "radio", json!({}))],
+        &[(
+            station::LOCAL,
+            ResourceKind::Interface,
+            "",
+            json!({"audio":{"device_identifier":"usb"}}),
+        )],
+    );
+    let profile = prepared.runtime().radio.port(port).unwrap();
+    let hardware = RuntimeFixture::commissioning_hardware();
+    let settings = commissioning_fixture::Settings::default();
+    let selection = commissioning_fixture::Selection::Existing {
+        existing_port: port,
+    };
+    let channel = Channel {
+        device: FIXTURE_SA818_DEVICE.into(),
+        rx_hz: 446_100_000,
+        offset_hz: 0,
+        bandwidth: Bandwidth::Wide,
+        squelch: 4,
+        rx_tone: "0000".into(),
+        tx_tone: "0000".into(),
+    };
+    assert!(!runtime.supports_commissioning());
+    assert!(runtime.commissioning_sa818_devices().is_empty());
+    assert_eq!(
+        runtime.commissioning_inventory().err(),
+        Some(Fault::Unavailable)
+    );
+    assert_eq!(
+        runtime.commissioning_bind(&selection).err(),
+        Some(Fault::Unavailable)
+    );
+    assert_eq!(
+        runtime
+            .commissioning_open(port, &hardware, &settings, "fixture-revision", profile)
+            .err(),
+        Some(Fault::Unavailable)
+    );
+    assert_eq!(
+        runtime.commissioning_snapshot(port).err(),
+        Some(Fault::Unavailable)
+    );
+    assert_eq!(
+        runtime
+            .commissioning_read_sa818(port, &channel.device)
+            .err(),
+        Some(Fault::Unavailable)
+    );
+    assert_eq!(
+        runtime.commissioning_program_sa818(port, &channel).err(),
+        Some(Fault::Unavailable)
+    );
+    assert_eq!(
+        runtime
+            .commissioning_input(port, commissioning_fixture::Input::Stop, None)
+            .err(),
+        Some(Fault::Unavailable)
+    );
+    assert_eq!(
+        runtime.commissioning_finish(port).err(),
+        Some(Fault::Unavailable)
+    );
+    assert_eq!(runtime.commissioning_close(port), Err(Fault::Unavailable));
+}
+
 #[derive(Default)]
 pub(crate) struct RuntimeFixture {
     commissioning_enabled: AtomicBool,

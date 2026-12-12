@@ -71,10 +71,45 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
                 Some(&browser),
             )
         };
-        assert_eq!(
-            send("GET", "/api/v1/", None, None).body["_links"]["rpt:commissioning"]["href"],
-            COLLECTION
+        let root = send("GET", "/api/v1/", None, None);
+        assert_eq!(root.body["_links"]["rpt:commissioning"]["href"], COLLECTION);
+        let description = root.body["_links"]["describedby"]["href"].as_str().unwrap();
+        let api = send("GET", description, None, None);
+        let schema = |path: &str| {
+            let reference = api.body["paths"][path]["post"]["requestBody"]["content"]
+                ["application/hal+json"]["schema"]["$ref"].as_str().unwrap();
+            let reply = send("GET", reference, None, None);
+            assert_eq!(reply.code, 200, "{}", reply.body);
+            reply.body
+        };
+        let acquire = schema("/commissioning/");
+        assert_eq!(acquire["oneOf"][0]["required"], json!(["existing_port"]));
+        assert_eq!(acquire["oneOf"][1]["required"], json!(["interface_id"]));
+        assert_eq!(acquire["oneOf"][2]["required"], json!(["manual"]));
+        assert!(
+            acquire["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|part| part["additionalProperties"] == false)
         );
+        let command = schema("/commissioning/{session}/");
+        assert_eq!(
+            command["oneOf"][1]["properties"]["kind"]["enum"],
+            json!([
+                "noise",
+                "cos",
+                "squelch",
+                "voice",
+                "dtmf",
+                "dtmf_full",
+                "ctcss",
+                "receive"
+            ])
+        );
+        let channel = &command["oneOf"][4]["properties"]["channel"];
+        assert_eq!(channel["properties"]["rx_hz"]["multipleOf"], 100);
+        assert_eq!(channel["properties"]["squelch"]["maximum"], 8);
         let inventory = send("GET", COLLECTION, None, None);
         assert_eq!(inventory.code, 200, "{}", inventory.body);
         assert_eq!(inventory.body["site_mode_writable"], true);
