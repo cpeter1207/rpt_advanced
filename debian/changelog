@@ -1,3 +1,11 @@
+rpt-advanced (0.1.0~alpha28-1) unstable; urgency=medium
+
+  * Support first-time port setup and recalibration of saved ports.
+  * Add simplex repeater mode and live audio and signaling calibration.
+  * Preserve radio receive qualification and default to one station ID method.
+
+ -- Codex <codex@users.noreply.github.com>  Sun, 13 Dec 2026 14:20:39 +0000
+
 rpt-advanced (0.1.0~alpha27-1) unstable; urgency=medium
 
   * Move shipped factory settings into the independently released defaults package.

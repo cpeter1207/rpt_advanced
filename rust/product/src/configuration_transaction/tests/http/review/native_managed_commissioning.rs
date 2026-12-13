@@ -313,7 +313,11 @@ fn review_serial(
     assert_eq!(programmed.body["sa818_channel"], channel);
     let monitor = post(&programmed, json!({"action":"measure","kind":"noise"}));
     assert_eq!(monitor.body["result"]["kind"], "noise");
-    let cancelled = send("DELETE", session, Some(&monitor.headers["etag"]), None);
+    let hardware_cos = post(&monitor, json!({"action":"measure","kind":"cos"}));
+    assert_eq!(hardware_cos.body["result"]["kind"], "cos");
+    let dsp_squelch = post(&hardware_cos, json!({"action":"measure","kind":"squelch"}));
+    assert_eq!(dsp_squelch.body["result"]["kind"], "squelch");
+    let cancelled = send("DELETE", session, Some(&dsp_squelch.headers["etag"]), None);
     assert_eq!(cancelled.code, 204, "{}", cancelled.body);
 
     let reopened = open();

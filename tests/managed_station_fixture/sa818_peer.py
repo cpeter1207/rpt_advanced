@@ -8,7 +8,6 @@ import signal
 import struct
 import time
 
-
 TIOCGPTN = 0x80045430
 TIOCSPTLCK = 0x40045431
 ORIGINAL = b"0,446.1250,446.1250,0000,4,0000"
@@ -72,10 +71,15 @@ def exchange(master):
         SET_FILTER,
         SET_GROUP + MONITOR,
         SET_GROUP + PROGRAMMED,
+        SET_GROUP + MONITOR,
+        SET_GROUP + PROGRAMMED,
         b"AT+DMOREADGROUP",
     ]
     assert received == expected, received
-    print("Verified SA818 program, monitor, and exact restore on cancel", flush=True)
+    print(
+        "Verified SA818 program, COS suspension, DSP resume, and exact restore on cancel",
+        flush=True,
+    )
 
 
 def main():

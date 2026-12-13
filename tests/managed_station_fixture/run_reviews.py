@@ -174,9 +174,12 @@ def review(
         ):
             raise ValueError("isolated SA818 fixture UART required")
     # Use a parent the dropped user can always traverse.
-    with tempfile.TemporaryDirectory(
-        prefix="rptadv-native-review-", dir="/tmp"
-    ) as temporary, ExitStack() as uart_fixture:
+    with (
+        tempfile.TemporaryDirectory(
+            prefix="rptadv-native-review-", dir="/tmp"
+        ) as temporary,
+        ExitStack() as uart_fixture,
+    ):
         if isolated_sa818:
             # A plausible device name alone cannot make a regular file a UART.
             decoy = Path("/dev/ttyUSB126")
@@ -296,7 +299,7 @@ def review(
                         else str(providers)
                     )
                 if case == DEVICE_CLAIMS_CASE:
-                    case_environment["RPTADV_TEST_COMMISSIONING_AUDIO"] = "mono"
+                    case_environment["RPTADV_TEST_COMMISSIONING_AUDIO"] = "claims"
                 if case == MANAGED_CASE:
                     case_environment["RPT_ADVANCED_SERVICE_ACTIONS"] = "1"
                 if case == TERMINAL_CASE:
@@ -339,7 +342,8 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
-        "--isolated-sa818", action="store_true",
+        "--isolated-sa818",
+        action="store_true",
         help="run the managed commissioning review with the supplied isolated SA818 UART",
     )
     arguments = parser.parse_args()

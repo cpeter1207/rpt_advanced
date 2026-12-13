@@ -1033,9 +1033,13 @@ impl ProvisionalRadio {
         self.callbacks.probe_request.store(0, Ordering::Release);
         // The SDK commands require a running station, so restore before quiescing.
         let started = *self.close_started.get_or_insert_with(Instant::now);
-        if self.finishing && self.dsp_squelch_verified && self.settings.cos_source == CosSource::Dsp
+        if self.finishing
+            && self.dsp_squelch_verified
+            && self.settings.cos_source == CosSource::Dsp
+            && let Some(channel) = &self.sa818_monitor
         {
-            self.hardware.sa818_restore.clone_from(&self.sa818_monitor);
+            // Later quiescence polls must retain the channel captured before restoration.
+            self.hardware.sa818_restore = Some(channel.clone());
         }
         if self.restore_sa818_squelch().is_err() {
             self.restoration_failed = true;
@@ -1357,8 +1361,7 @@ impl ProvisionalRadio {
 
     fn retry_noise(&mut self, now: u64) -> Result<(), RuntimeError> {
         let check = self.measurement.as_ref().expect("active probe");
-        if check.kind != Measurement::Noise
-            || check.passed
+        if check.passed
             || check.noise_peak.is_none()
             || check.noise_retries >= NOISE_RETRIES
             || now.saturating_add(2_150) >= check.expires

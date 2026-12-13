@@ -185,6 +185,7 @@ pub(crate) struct RuntimeFixture {
     commissioning_external_carrier: AtomicBool,
     commissioning_reopen_radioless: AtomicBool,
     commissioning_storage_unavailable: AtomicBool,
+    commissioning_close_refused: AtomicBool,
     inhibit_after_save_admission: AtomicBool,
     commissioning_sa818_unavailable: AtomicBool,
     commissioning_sa818_offset_hz: AtomicI32,
@@ -271,6 +272,7 @@ impl RuntimeFixture {
                 location: None,
                 audio: None,
                 capabilities: Capabilities {
+                    cos: true,
                     dsp_squelch: true,
                     ptt: true,
                     tx_a_gain: true,
@@ -611,6 +613,9 @@ impl Runtime for RuntimeFixture {
     }
 
     fn commissioning_close(&self, id: ResourceId) -> Result<(), Fault> {
+        if self.commissioning_close_refused.load(Ordering::Acquire) {
+            return Err(Fault::Conflict);
+        }
         self.commissioning_finish(id).map(drop)
     }
 

@@ -1159,6 +1159,47 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             }
         }
 
+        let outdated = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+        assert_eq!(outdated.code, 201, "{}", outdated.body);
+        runtime
+            .commissioning_close_refused
+            .store(true, Ordering::Release);
+        let site_now = send("GET", SITE_PATH, None, None);
+        let newer = send(
+            "PATCH",
+            SITE_PATH,
+            Some(&site_now.headers["etag"]),
+            Some(
+                json!([{"op":"replace","path":"/configuration/name","value":"Revised during calibration"}]),
+            ),
+        );
+        assert_eq!(newer.code, 202, "{}", newer.body);
+        scenario.client.ready();
+        assert_eq!(
+            runtime.observed().active_revision.as_deref(),
+            newer.body["desired_revision"].as_str(),
+        );
+        let path = &outdated.headers["location"];
+        let safe = send(
+            "POST",
+            path,
+            Some(&outdated.headers["etag"]),
+            Some(json!({"action":"stop"})),
+        );
+        assert_eq!(safe.code, 200, "{}", safe.body);
+        assert!(runtime.commissioning.lock().unwrap().is_some());
+        runtime
+            .commissioning_close_refused
+            .store(false, Ordering::Release);
+        let retired = send(
+            "POST",
+            path,
+            Some(&safe.headers["etag"]),
+            Some(json!({"action":"keepalive"})),
+        );
+        assert_eq!(retired.code, 410, "{}", retired.body);
+        assert!(runtime.commissioning.lock().unwrap().is_none());
+
         let storage = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
         assert_eq!(storage.code, 201, "{}", storage.body);
         let storage_path = &storage.headers["location"];
@@ -1180,6 +1221,79 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             204
         );
 
+        let monitor_sa818 = |path: &str, etag: &str| {
+            let read = send(
+                "POST",
+                path,
+                Some(etag),
+                Some(json!({"action":"read_sa818","device":FIXTURE_SA818_DEVICE})),
+            );
+            assert_eq!(read.code, 200, "{}", read.body);
+            assert_eq!(read.body["sa818_read_status"], "verified");
+            let used = send(
+                "POST",
+                path,
+                Some(&read.headers["etag"]),
+                Some(json!({"action":"use_sa818","device":FIXTURE_SA818_DEVICE})),
+            );
+            assert_eq!(used.code, 200, "{}", used.body);
+            let noise = send(
+                "POST",
+                path,
+                Some(&used.headers["etag"]),
+                Some(json!({"action":"measure","kind":"noise"})),
+            );
+            assert_eq!(noise.code, 200, "{}", noise.body);
+            assert_eq!(
+                runtime.commissioning_measurements.lock().unwrap().last(),
+                Some(&(commissioning_fixture::Measurement::Noise, true))
+            );
+            noise
+        };
+
+        let hardware = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+        assert_eq!(hardware.code, 201, "{}", hardware.body);
+        assert_eq!(hardware.body["settings"]["cos_source"], "dsp");
+        let hardware_path = &hardware.headers["location"];
+        let noise = monitor_sa818(hardware_path, &hardware.headers["etag"]);
+        let hardware = send(
+            "POST",
+            hardware_path,
+            Some(&noise.headers["etag"]),
+            Some(json!({"action":"settings","settings":{"cos_source":"hardware"}})),
+        );
+        assert_eq!(hardware.code, 200, "{}", hardware.body);
+        // The fixture retains the observed monitoring baseline after the COS switch.
+        assert!(
+            runtime
+                .commissioning
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(_, hardware, _)| hardware.sa818_restore.is_some())
+        );
+        let hardware_saved = send(
+            "POST",
+            hardware_path,
+            Some(&hardware.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
+        assert_eq!(hardware_saved.code, 201, "{}", hardware_saved.body);
+        assert_eq!(hardware_saved.headers["location"], port);
+        assert!(
+            runtime
+                .commissioning_sa818_retunes
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        scenario.client.ready();
+        let rx = send("GET", &format!("{port}rx/signaling/"), None, None);
+        assert_eq!(
+            rx.body["configuration"]["squelch"]["source"],
+            "radio_interface_gpio"
+        );
+
         let retry = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
         assert_eq!(retry.code, 201, "{}", retry.body);
         let retry_path = &retry.headers["location"];
@@ -1188,10 +1302,13 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             retry_path,
             Some(&retry.headers["etag"]),
             Some(json!({
-                "action":"settings", "settings":{"name":"Unconfirmed commissioning save"},
+                "action":"settings", "settings":{
+                    "name":"Unconfirmed commissioning save","cos_source":"dsp"
+                },
             })),
         );
         assert_eq!(staged.code, 200, "{}", staged.body);
+        let noise = monitor_sa818(retry_path, &staged.headers["etag"]);
         let revision_before_save = runtime.observed().active_revision;
         let working = scenario.fixture.0.join("working/site/command/macros");
         fs::DirBuilder::new()
@@ -1205,7 +1322,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let uncertain = send(
             "POST",
             retry_path,
-            Some(&staged.headers["etag"]),
+            Some(&noise.headers["etag"]),
             Some(json!({"action":"save"})),
         );
         assert_eq!(
@@ -1217,6 +1334,15 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(status.body["save_state"], "saved", "{}", status.body);
         assert_eq!(status.body["saved"]["created"], id);
         assert_eq!(status.body["saved"]["location"], port);
+        assert_ne!(
+            status.body["saved"]["desired_revision"].as_str(),
+            revision_before_save.as_deref()
+        );
+        let retunes = runtime.commissioning_sa818_retunes.lock().unwrap();
+        assert_eq!(retunes.len(), 1, "{retunes:?}");
+        assert_eq!(retunes[0].device, FIXTURE_SA818_DEVICE);
+        assert_eq!(retunes[0].squelch, 0);
+        drop(retunes);
         assert_eq!(runtime.observed().active_revision, revision_before_save);
         assert!(late.exists());
         assert!(runtime.commissioning.lock().unwrap().is_none());

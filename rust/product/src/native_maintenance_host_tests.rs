@@ -427,6 +427,20 @@ fn radio_preview_uses_only_the_retained_station_and_restores_the_saved_binding()
         host.stage_radio_plans(candidate.runtime()),
         Err(RuntimeError::Busy)
     ));
+    let installed = host
+        .runtime
+        .modular_configuration()
+        .unwrap()
+        .radio
+        .port(port)
+        .unwrap()
+        .clone();
+    let wizard = "7584b98b-85e8-4732-9938-bba123e25b1c".parse().unwrap();
+    assert!(matches!(
+        host.suspend_setup_port(wizard, &installed),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(host.suspended_setup_port.is_none());
     let ticket = host
         .begin_radio_preview(port, revision.clone(), generation, None)
         .unwrap()
