@@ -769,7 +769,7 @@ fn commissioning_native_holds_saved_handoff_until_the_reopened_radio_is_ready() 
             bound(&driver),
             Settings::default(),
             profile.clone(),
-            revision,
+            revision.clone(),
         ),
         Err(RuntimeError::Busy)
     ));
@@ -792,6 +792,17 @@ fn commissioning_native_holds_saved_handoff_until_the_reopened_radio_is_ready() 
     let pending = host.suspended_setup_port.as_ref().unwrap();
     assert!(pending.restoring && pending.reopened);
     assert!(saved_lease.lock().unwrap().worker.is_some());
+    assert!(matches!(
+        host.open_commissioning(
+            session,
+            bound(&driver),
+            Settings::default(),
+            profile.clone(),
+            revision,
+        ),
+        Err(RuntimeError::Busy)
+    ));
+    assert!(host.commissioning.is_none());
     assert_eq!(
         driver.activations.load(Ordering::Acquire),
         initial_activations + 1
@@ -2954,6 +2965,149 @@ fn commissioning_native_uses_verified_cos_after_filtered_noise_and_dsp_expiry() 
     assert!(host.fixture_stop(20));
 }
 
+#[test]
+fn commissioning_native_uses_hardware_cos_directly_after_inconclusive_filtered_noise() {
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut meters = Meters::default();
+    let driver = Driver {
+        manual_pcm: true,
+        meters: Mutex::new(Some(meters)),
+        ..Driver::default()
+    };
+    let (mut host, session, mut profile) = begin(&driver);
+    let settings = Settings {
+        deemphasis: true,
+        ..Settings::default()
+    };
+    profile.settings.rx_audio.deemphasis.enabled = true;
+    host.input_commissioning(session, Input::Settings(settings), Some(profile))
+        .unwrap();
+    let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
+    send(&mut host, Input::Measure(Measurement::Noise));
+    driver.advance_pcm_clock(&mut host, FRESH_MS + 1);
+    for block in 0..200 {
+        let pcm = std::array::from_fn(|sample| {
+            let t = (block * 480 + sample) as f32 * std::f32::consts::TAU / 48_000.0;
+            [850.0, 1050.0, 1250.0, 1450.0]
+                .into_iter()
+                .map(|hz| 0.04 * (hz * t).sin())
+                .sum()
+        });
+        driver.feed(true, pcm);
+    }
+    let filtered = send(&mut host, Input::Keepalive);
+    assert_eq!(
+        filtered.result.unwrap().state,
+        MeasurementState::NeedsVerification
+    );
+    assert_eq!(
+        filtered.observations.receiver_noise,
+        Some(ReceiverNoise::Filtered)
+    );
+    assert_eq!(filtered.observations.raw_peak_dbfs, None);
+    assert!(filtered.observations.deemphasized_peak_dbfs.is_some());
+    assert!(filtered.settings.deemphasis);
+
+    send(&mut host, Input::Measure(Measurement::Cos));
+    driver.advance_pcm_clock(&mut host, FRESH_MS + 1);
+    meters.input_peak = 0.25;
+    for carrier in [false, true, false] {
+        meters.carrier = carrier;
+        *driver.meters.lock().unwrap() = Some(meters);
+        driver.feed(carrier, [0.0; 480]);
+        send(&mut host, Input::Keepalive);
+    }
+    let fallback = send(&mut host, Input::Keepalive);
+    assert_eq!(fallback.result.unwrap().state, MeasurementState::Passed);
+    assert!(fallback.observations.hardware_cos_verified);
+    assert_eq!(fallback.settings.cos_source, CosSource::Hardware);
+    assert!(!fallback.settings.deemphasis);
+    let owner = host.commissioning.as_ref().unwrap();
+    assert!(!owner.profile.rx_audio.deemphasis.enabled);
+    assert_eq!(
+        owner.profile.signals.rx.squelch.binding.source,
+        SignalSource::SoundChipGpio
+    );
+    host.close_commissioning().unwrap();
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn commissioning_native_keeps_verified_dsp_when_probing_hardware_cos() {
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut meters = Meters {
+        input_peak: 0.25,
+        ..Meters::default()
+    };
+    let driver = Driver {
+        manual_pcm: true,
+        meters: Mutex::new(Some(meters)),
+        ..Driver::default()
+    };
+    let (mut host, session, _) = begin(&driver);
+    let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
+    let sense = |host: &mut Host, observation: Meters| {
+        *driver.meters.lock().unwrap() = Some(observation);
+        driver.feed(observation.carrier, [0.0; 480]);
+        send(host, Input::Keepalive)
+    };
+    send(&mut host, Input::Measure(Measurement::Voice));
+    let manual = send(&mut host, Input::Measure(Measurement::Cos));
+    assert_eq!(manual.settings.cos_source, CosSource::Dsp);
+    assert!(!manual.observations.hardware_cos_verified);
+
+    send(&mut host, Input::Measure(Measurement::Squelch));
+    driver.advance_pcm_clock(&mut host, receive_check_window(Measurement::Squelch) + 1);
+    let expired = sense(&mut host, meters);
+    assert_eq!(
+        expired.result.unwrap().state,
+        MeasurementState::NeedsVerification
+    );
+    assert_eq!(expired.settings.cos_source, CosSource::Dsp);
+    assert!(!expired.observations.hardware_cos_verified);
+
+    send(&mut host, Input::Measure(Measurement::Squelch));
+    meters.discriminator_noise = Some(10_000);
+    driver.advance_pcm_clock(&mut host, SQUELCH_SAMPLE_MS + 1);
+    sense(&mut host, meters);
+    driver.advance_pcm_clock(&mut host, FRESH_MS + 1);
+    for carrier in [false, true, false] {
+        meters.carrier = carrier;
+        sense(&mut host, meters);
+        driver.advance_pcm_clock(&mut host, SQUELCH_STABLE_MS + 1);
+        sense(&mut host, meters);
+    }
+    let verified = sense(&mut host, meters);
+    assert_eq!(verified.result.unwrap().state, MeasurementState::Passed);
+    assert!(verified.observations.dsp_squelch_verified);
+    assert_eq!(verified.settings.squelch_level, 844);
+    assert!(verified.settings.deemphasis);
+
+    send(&mut host, Input::Measure(Measurement::Cos));
+    driver.advance_pcm_clock(&mut host, FRESH_MS + 1);
+    for carrier in [true, false, true] {
+        meters.carrier = carrier;
+        sense(&mut host, meters);
+    }
+    let kept = sense(&mut host, meters);
+    assert_eq!(kept.result.unwrap().state, MeasurementState::Passed);
+    assert_eq!(kept.observations.hardware_cos_inverted, Some(true));
+    assert!(kept.observations.dsp_squelch_verified);
+    assert_eq!(kept.settings, verified.settings);
+    let owner = host.commissioning.as_ref().unwrap();
+    assert!(!owner.temporary);
+    assert_eq!(
+        owner.profile.signals.rx.squelch.binding.source,
+        SignalSource::Dsp
+    );
+    host.close_commissioning().unwrap();
+    assert!(host.fixture_stop(20));
+}
+
 impl Host {
     pub(crate) fn fixture_commissioning_device_claims() {
         use setup::{Backend, ManualSelection, PresetId};
@@ -3723,4 +3877,117 @@ fn commissioning_native_accepts_usable_voice_at_maximum_gain_without_restaging()
     assert_eq!(driver.staged.load(Ordering::Acquire), stages);
     host.close_commissioning().unwrap();
     assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn commissioning_native_clears_a_live_dac_override_to_the_exact_captured_floor() {
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let driver = Driver {
+        outputs: Mutex::new(Some([5, 620])),
+        ..Driver::default()
+    };
+    let (mut host, session, _) = begin(&driver);
+    let owner = host.commissioning.as_mut().unwrap();
+    let below_floor = json!({"tx_a_gain":15}).as_object().unwrap().clone();
+    assert!(owner.settings.update(below_floor).is_err());
+    assert_eq!(owner.apply_mixer(1, Some(15)), Err(RuntimeError::Rejected));
+    assert_eq!(*driver.outputs.lock().unwrap(), Some([16, 620]));
+    provider_idle(&host);
+    let running = host
+        .input_commissioning(session, Input::Test(TestSignal::Signaling), None)
+        .unwrap();
+    let stages = driver.staged.load(Ordering::Acquire);
+    let edited = running
+        .settings
+        .update(json!({"tx_a_gain":250}).as_object().unwrap().clone())
+        .unwrap();
+    let raised = host
+        .input_commissioning(session, Input::Settings(edited), None)
+        .unwrap();
+    assert_eq!(*driver.outputs.lock().unwrap(), Some([250, 620]));
+    assert_eq!(render(&host), (1, 1, true));
+
+    let released = raised
+        .settings
+        .update(json!({"tx_a_gain":null}).as_object().unwrap().clone())
+        .unwrap();
+    let readback = host
+        .input_commissioning(session, Input::Settings(released), None)
+        .unwrap();
+    assert_eq!(readback.settings.tx_a_gain, None);
+    assert_eq!(readback.settings.tx_b_gain, Some(620));
+    assert_eq!(*driver.outputs.lock().unwrap(), Some([5, 620]));
+    assert_eq!(driver.staged.load(Ordering::Acquire), stages);
+    assert_eq!(render(&host), (1, 1, true));
+    host.close_commissioning().unwrap();
+    assert_eq!(*driver.outputs.lock().unwrap(), Some([5, 620]));
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn commissioning_native_finishes_a_new_mono_port_with_only_its_available_mixer() {
+    use crate::lifecycle::tests::{fixture_engine, fixture_stop};
+
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let driver = Driver {
+        mixer: Mutex::new(Some(650)),
+        ..Driver::default()
+    };
+    let session = "7584b98b-85e8-4732-9938-bba123e25b1c".parse().unwrap();
+    let proposed = configuration(&driver);
+    let mut profile = proposed
+        .runtime()
+        .radio
+        .port(station::LOCAL.parse().unwrap())
+        .unwrap()
+        .clone();
+    profile.id = session;
+    profile.settings.interface.audio.output_device_channels = 1;
+    let mut selected = bound(&driver).selected;
+    selected.audio.as_mut().unwrap().playback_channels = 1;
+    let new_mono = hardware(selected, true, None);
+    // SAFETY: the fixture callbacks and driver stay live through fixture_stop.
+    let engine = unsafe {
+        fixture_engine(
+            station::prepare(&[], &[]),
+            descriptor(&driver),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let revision = engine
+        .run(|host| Ok(host.radio_preparation.revision.clone().unwrap()))
+        .unwrap();
+    let initial = engine
+        .commissioning_open_native(
+            session,
+            new_mono,
+            Settings::default(),
+            profile.clone(),
+            revision,
+        )
+        .unwrap();
+    let edited = initial
+        .settings
+        .update(json!({"capture_gain":360}).as_object().unwrap().clone())
+        .unwrap();
+    engine
+        .commissioning_input_native(session, Input::Settings(edited), Some(profile))
+        .unwrap();
+    assert_eq!(*driver.mixer.lock().unwrap(), Some(360));
+    let finished = engine.commissioning_finish_native(session).unwrap();
+    assert_eq!(*driver.mixer.lock().unwrap(), Some(650));
+    let audio = finished.interface["audio"].as_object().unwrap();
+    assert_eq!(audio["output_device_channels"], 1);
+    assert_eq!(
+        audio["input_gain_db"],
+        json!(20.0 * (360.0_f64 / 500.0).log10())
+    );
+    assert!(!audio.contains_key("output_a_gain_db"));
+    assert!(!audio.contains_key("output_b_gain_db"));
+    assert_eq!(fixture_stop(), 0);
 }

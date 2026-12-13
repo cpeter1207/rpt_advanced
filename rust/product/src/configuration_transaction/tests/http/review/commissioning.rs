@@ -1180,6 +1180,19 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             newer.body["desired_revision"].as_str(),
         );
         let path = &outdated.headers["location"];
+        let stale = send(
+            "POST",
+            path,
+            Some(&outdated.headers["etag"]),
+            Some(json!({"action":"keepalive"})),
+        );
+        assert_eq!(stale.code, 409, "{}", stale.body);
+        assert_eq!(stale.body["error"], "conflict");
+        let retained = send("GET", path, None, None);
+        assert_eq!(retained.code, 200, "{}", retained.body);
+        assert_eq!(retained.headers["etag"], outdated.headers["etag"]);
+        assert_eq!(retained.body["settings"], outdated.body["settings"]);
+        assert!(runtime.commissioning.lock().unwrap().is_some());
         let safe = send(
             "POST",
             path,

@@ -155,16 +155,17 @@ impl Drive {
     }
 
     fn active(&self, now: u64) -> Option<TestDrive> {
+        const DRIVES: [TestDrive; 5] = [
+            TestDrive::Carrier,
+            TestDrive::Dcs,
+            TestDrive::Reference,
+            TestDrive::Verify,
+            TestDrive::CtcssReference,
+        ];
         let test = self.test.load(Ordering::Acquire);
         if now < (test >> TEST_DRIVE_BITS) && self.permitted(now) {
-            match test & ((1 << TEST_DRIVE_BITS) - 1) {
-                0 => Some(TestDrive::Carrier),
-                1 => Some(TestDrive::Dcs),
-                2 => Some(TestDrive::Reference),
-                3 => Some(TestDrive::Verify),
-                4 => Some(TestDrive::CtcssReference),
-                _ => None,
-            }
+            let drive = (test & ((1 << TEST_DRIVE_BITS) - 1)) as usize;
+            DRIVES.get(drive).copied()
         } else {
             if test != 0 {
                 let _ = self
@@ -722,7 +723,7 @@ impl Check {
                         .carrier_since
                         .is_some_and(|since| at.saturating_sub(since) >= CTCSS_SETTLE_MS)
                 {
-                    if let Some(peak) = peak_codes.filter(|peak| peak.is_finite() && *peak >= 0.0) {
+                    if let Some(peak) = peak_codes {
                         // The native center slicer discharges between tone crests.
                         let window = self.ctcss.level_window.get_or_insert((at, peak));
                         window.1 = window.1.max(peak);
@@ -817,6 +818,7 @@ impl Check {
     fn prompt(&self, now: u64) -> MeasurementPrompt {
         use MeasurementPrompt::*;
 
+        let carrier_after_idle = self.carrier.filter(|_| self.transitions != 0);
         match self.kind {
             Measurement::Noise => MeasureNoise,
             Measurement::Cos => match self.transitions {
@@ -835,8 +837,7 @@ impl Check {
                 1 => KeyRadio,
                 _ => UnkeyRadio,
             },
-            Measurement::Voice if self.transitions == 0 => WaitForIdle,
-            Measurement::Voice => match self.carrier {
+            Measurement::Voice => match carrier_after_idle {
                 None => WaitForIdle,
                 Some((false, _)) => KeyRadio,
                 Some((true, began)) if now.saturating_sub(began) < SpeechCapture::DURATION_MS => {
@@ -844,8 +845,7 @@ impl Check {
                 }
                 Some((true, _)) => UnkeyRadio,
             },
-            Measurement::Dtmf | Measurement::DtmfFull if self.transitions == 0 => WaitForIdle,
-            Measurement::Dtmf | Measurement::DtmfFull => match self.carrier {
+            Measurement::Dtmf | Measurement::DtmfFull => match carrier_after_idle {
                 None => WaitForIdle,
                 Some((false, _)) => KeyRadio,
                 Some((true, began))
@@ -1256,7 +1256,6 @@ impl ProvisionalRadio {
                                 .is_some_and(|peak| peak > 0.0 && peak < 1.0)
                             && check.raw_peak > 0.0
                             && check.raw_peak < 1.0
-                            && check.original_clips.is_some()
                             && !check.clipped
                     }
                     Measurement::Cos => check.observe_hardware_cos(observations.cos),
@@ -1283,7 +1282,7 @@ impl ProvisionalRadio {
                         {
                             check.transitions += 1;
                         }
-                        check.transitions == 3 && check.original_clips.is_some() && !check.clipped
+                        check.transitions == 3 && !check.clipped
                     }
                     Measurement::Voice | Measurement::Dtmf => false,
                     Measurement::DtmfFull => {
@@ -3128,6 +3127,33 @@ mod tests {
     }
 
     #[test]
+    fn commissioning_ctcss_bounds_calibration_trials_with_gain_remaining() {
+        let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 4, Some(0));
+        let draft_gain = -24.0;
+        let mut keyed_at = 100;
+        assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 0));
+        assert!(!check.observe_ctcss(Some(true), Some(false), None, false, keyed_at));
+
+        for attempt in 0..=CTCSS_MAX_GAIN_STEPS {
+            let first = keyed_at + CTCSS_SETTLE_MS;
+            let second = first + CTCSS_LEVEL_WINDOW_MS;
+            for at in [first, second] {
+                assert!(!check.observe_ctcss(Some(true), Some(false), Some(1_200.0), false, at));
+            }
+            assert_eq!(check.ctcss.peak, Some(1_200.0));
+            if attempt < CTCSS_MAX_GAIN_STEPS {
+                let gain = check.next_ctcss_gain(second, draft_gain).unwrap();
+                assert!(gain < *setup::CTCSS_GAIN_DB_RANGE.end());
+                check.apply_ctcss_gain(gain, second);
+                keyed_at = second;
+            } else {
+                assert_eq!(check.next_ctcss_gain(second, draft_gain), None);
+            }
+        }
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_400.0), false, 24_000));
+    }
+
+    #[test]
     fn commissioning_hardware_fallback_requires_an_inconclusive_receiver_check() {
         let mut check = Check::new(Measurement::Noise, 0, 1_000, 4, Some(0));
         assert!(!check.supports_carrier_fallback(999));
@@ -3188,6 +3214,39 @@ mod tests {
             received.pop().unwrap().1,
             ProbeEvent::DtmfComplete(true)
         ));
+    }
+
+    #[test]
+    fn commissioning_dtmf_still_captures_pcm_without_a_streaming_decoder() {
+        let (events, mut received) = RingBuffer::new(8);
+        let (pcm, mut captured) = RingBuffer::new(4);
+        let mut probe = ReceiveProbe::new(events, pcm);
+        probe.detector = None;
+        let token = DTMF_CAPTURE | 4;
+        let samples = [0.02; PROBE_PACKET];
+        probe.observe(token, false, &samples, 1.0, 0);
+        probe.observe(token, true, &samples, 1.0, 20);
+        probe.observe(token, false, &samples, 1.0, 40);
+        probe.observe(token, false, &samples, 1.0, 40 + DTMF_IDLE_SETTLE_MS);
+
+        let packet = captured.pop().unwrap();
+        assert_eq!(packet.token, token);
+        assert_eq!(packet.samples, samples);
+        assert_eq!(packet.len, samples.len());
+        assert_eq!(captured.pop().unwrap().len, 0);
+        assert!(captured.pop().is_err());
+        let events: Vec<_> = std::iter::from_fn(|| received.pop().ok())
+            .map(|(_, event)| event)
+            .collect();
+        assert!(matches!(
+            events.last(),
+            Some(ProbeEvent::DtmfComplete(true))
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProbeEvent::Digit(_)))
+        );
     }
 
     #[test]
@@ -3425,6 +3484,31 @@ mod tests {
     }
 
     #[test]
+    fn commissioning_stereo_reference_keeps_voice_on_its_assigned_lane() {
+        use OutputRoute::*;
+
+        let id = crate::fixture::station::LOCAL;
+        let configuration = crate::fixture::station::prepare(&[(id, "radio", json!({}))], &[]);
+        let baseline = configuration
+            .runtime()
+            .radio
+            .port(id.parse().unwrap())
+            .unwrap();
+        for (routes, expected) in [
+            ([Tone, Voice], [Disabled, Voice]),
+            ([Voice, Tone], [Voice, Disabled]),
+        ] {
+            let mut profile = baseline.clone();
+            profile.settings.interface.audio.output_device_channels = 2;
+            profile.settings.tx_audio.routes = routes;
+            profile.settings.signals.tx.ctcss.enabled = true;
+            tune_transmit(&mut profile, TestDrive::Reference);
+            assert_eq!(profile.settings.tx_audio.routes, expected);
+            assert!(!profile.settings.signals.tx.ctcss.enabled);
+        }
+    }
+
+    #[test]
     fn commissioning_prepared_restore_never_reinstates_transmit_tails() {
         let id = crate::fixture::station::LOCAL;
         let configuration = crate::fixture::station::prepare(&[(id, "radio", json!({}))], &[]);
@@ -3479,6 +3563,31 @@ mod tests {
         assert_eq!(drive.arm(310, TestDrive::Carrier, 200), Ok(()));
         drive.refresh_site(311, false);
         assert_eq!(drive.active(311), None);
+    }
+
+    #[test]
+    fn commissioning_drive_refuses_overlapping_tests_and_expired_leases() {
+        let drive = Drive::new(Arc::new(AtomicBool::new(false)));
+        drive.refresh_site(0, true);
+        assert_eq!(drive.arm(0, TestDrive::Reference, TEST_MS), Ok(()));
+        assert_eq!(
+            drive.arm(1, TestDrive::Carrier, TEST_MS),
+            Err(RuntimeError::Busy)
+        );
+        assert_eq!(drive.active(1), Some(TestDrive::Reference));
+
+        drive.refresh_site(LEASE_MS, true);
+        assert_eq!(
+            drive.arm(LEASE_MS, TestDrive::Carrier, TEST_MS),
+            Err(RuntimeError::Busy)
+        );
+        assert_eq!(drive.active(LEASE_MS), None);
+    }
+
+    #[test]
+    fn commissioning_feedback_ignores_an_unbound_callback_context() {
+        // A missing lease must reject the callback before reading feedback data.
+        unsafe { feedback(ptr::null_mut(), ptr::null()) };
     }
 
     #[test]
