@@ -532,4 +532,6 @@ pub(super) use coordinator::Signaling;
 mod hal;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::principals as fixture_browser_principals;
 pub(crate) mod transport;

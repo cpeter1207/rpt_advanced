@@ -1196,12 +1196,7 @@ impl<R: Runtime> Backend<R> {
         if snapshot.revision != lease.revision || !self.runtime.permits_save(&snapshot.revision) {
             return Err(Fault::Conflict);
         }
-        if selected.status == StartupStatus::SecretsUnavailable {
-            return Err(Fault::Unavailable);
-        }
-        if selected.bookkeeping_fault || selected.status == StartupStatus::StorageFault {
-            return Err(Fault::Storage);
-        }
+        selected.require_available_storage()?;
 
         // Snapshot automatic measurements before releasing the physical owner for normal activation.
         if lease.open {
@@ -1355,6 +1350,52 @@ fn owned<'a>(
 }
 
 #[cfg(test)]
+impl<R: Runtime> Coordinator<R> {
+    pub(crate) fn fixture_check_disconnected_commissioning_request(&self, req: &AdmittedRequest) {
+        assert!(self.backend.runtime.supports_commissioning());
+        assert!(!req.connection.is_alive());
+        assert!(matches!(
+            self.backend.require_commissioning(req),
+            Err(Fault::Unavailable)
+        ));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn fixture_hardware() -> PortHardware {
+    PortHardware {
+        sa818_restore: None,
+        selected: radio::Interface {
+            id: "usb:1-1".into(),
+            label: "Fixture".into(),
+            available: true,
+            device_identifier: "1-1".into(),
+            serial: None,
+            location: None,
+            audio: None,
+            capabilities: radio::Capabilities {
+                ptt: true,
+                external_ctcss: true,
+                ..radio::Capabilities::default()
+            },
+            control_pins: Vec::new(),
+            usb_identity: None,
+            presets: Vec::new(),
+            recommended_preset: None,
+            selected_preset: None,
+            control_note: None,
+        },
+        interface: object(json!({
+            "audio": {
+                "backend":"radio_interface", "device_selection":"exact", "device_identifier":"1-1",
+                "input_device_channels":1, "output_device_channels":2
+            },
+            "gpio":{"wiring_profile":"sphusb"}
+        })),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use radio::ToneOutput::{A, B, Shared};
@@ -1376,6 +1417,43 @@ mod tests {
             assert!(!save.expired(expires + Duration::from_secs(1), expires));
             assert_eq!(save.expired(expires, expires), expired);
         }
+    }
+
+    #[test]
+    fn commissioning_expired_draft_only_reports_expiration_to_its_owner() {
+        let [principal, other] = crate::management::webrtc_session::fixture_browser_principals();
+        let draft = fresh().unwrap();
+        let port = fresh().unwrap();
+        let mut book = Book(BTreeMap::from([(
+            draft,
+            Lease {
+                principal: principal.clone(),
+                port,
+                hardware: fixture_hardware(),
+                reading: Reading::default(),
+                initial_settings: None,
+                revision: "fixture".into(),
+                until: Instant::now(),
+                version: 0,
+                open: false,
+                save: Save::Idle,
+                set_site_mode: false,
+                tx_signaling_level_explicit: false,
+                sa818_devices: Vec::new(),
+                sa818_channel: None,
+                sa818_readback: Sa818Readback::Idle,
+                sa818_program_uncertain: false,
+            },
+        )]));
+
+        assert!(matches!(
+            owned(&mut book, draft, &other),
+            Err(Fault::Missing)
+        ));
+        assert!(matches!(
+            owned(&mut book, draft, &principal),
+            Err(Fault::Gone)
+        ));
     }
 
     #[test]

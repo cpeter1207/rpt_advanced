@@ -72,6 +72,17 @@ pub struct Selected {
     journal: Option<PublicationJournal>,
 }
 impl Selected {
+    /// Reject writes when the selected graph's storage or secrets are unavailable.
+    pub(crate) fn require_available_storage(&self) -> Result<(), TransactionError> {
+        if self.status == StartupStatus::SecretsUnavailable {
+            return Err(TransactionError::SecretsUnavailable);
+        }
+        if self.bookkeeping_fault || self.status == StartupStatus::StorageFault {
+            return Err(TransactionError::StorageFault);
+        }
+        Ok(())
+    }
+
     fn check_activation(&self, current: &Self) -> Result<(), TransactionError> {
         if current.digest != self.digest {
             return Err(TransactionError::Conflict);

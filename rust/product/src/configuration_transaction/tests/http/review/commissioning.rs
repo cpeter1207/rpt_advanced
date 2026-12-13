@@ -29,6 +29,54 @@ pub(super) fn broker(listener: UnixListener, stopping: &AtomicBool) {
     }
 }
 
+fn with_revision_drift(
+    fixture: &Fixture,
+    runtime: &RuntimeFixture,
+    request: impl FnOnce() -> Reply,
+) -> Reply {
+    let files = WorkingFiles::open(&fixture.0).unwrap();
+    let (original, advanced) = {
+        let guard = files.try_edit().unwrap();
+        let tx = Transaction::new(&guard, LIMITS);
+        let selected = tx.inspect().unwrap();
+        assert_eq!(selected.status, StartupStatus::Ready);
+        let revision = rptadv_peer_support::working_files::transaction::new_identity()
+            .unwrap()
+            .to_string();
+        // Keep the same verified objects and working baseline under a new desired revision.
+        let mut manifest: Value =
+            serde_json::from_slice(&selected.desired.manifest().encode()).unwrap();
+        manifest["id"] = json!(&revision);
+        manifest["revision"] = json!(&revision);
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        guard
+            .install_immutable(
+                &ImmutableTarget::manifest(&revision).unwrap(),
+                &bytes,
+                tx.artifact_limits(),
+            )
+            .unwrap();
+        let mut advanced = selected.state.clone();
+        advanced.desired = ManifestRef {
+            manifest: revision.parse().unwrap(),
+            revision: revision.parse().unwrap(),
+            sha256: hash(&bytes),
+        };
+        advanced.activation = Activation::Pending;
+        (selected.state, advanced)
+    };
+    *runtime.commissioning_revision_drift.lock().unwrap() =
+        Some((fixture.0.clone(), advanced.clone()));
+    let reply = request();
+    let guard = files.try_edit().unwrap();
+    let tx = Transaction::new(&guard, LIMITS);
+    let selected = tx.inspect().unwrap();
+    assert_eq!(selected.state.desired, advanced.desired);
+    tx.switch(Some(selected.digest), &original, None, None)
+        .unwrap();
+    reply
+}
+
 pub(super) fn run(scenario: &mut Scenario<'_>) {
     let socket = scenario.fixture.0.join("commissioner.sock");
     let broker_listener = UnixListener::bind(&socket).unwrap();
@@ -484,13 +532,23 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         runtime
             .commissioning_sa818_unavailable
             .store(false, Ordering::Release);
+        let wrong_device = send(
+            "POST",
+            session,
+            Some(&unsupported.headers["etag"]),
+            Some(json!({"action":"read_sa818","device":FIXTURE_OTHER_SA818_DEVICE})),
+        );
+        assert_eq!(wrong_device.code, 200, "{}", wrong_device.body);
+        assert_eq!(wrong_device.body["sa818_read_status"], "unavailable");
+        assert!(wrong_device.body["sa818_readback"].is_null());
+        assert!(wrong_device.body["sa818_channel"].is_null());
         runtime
             .commissioning_sa818_offset_hz
             .store(i32::MAX, Ordering::Release);
         let invalid_readback = send(
             "POST",
             session,
-            Some(&unsupported.headers["etag"]),
+            Some(&wrong_device.headers["etag"]),
             Some(read.clone()),
         );
         assert_eq!(invalid_readback.code, 200, "{}", invalid_readback.body);
@@ -839,6 +897,17 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let released = send("GET", session, None, None);
         assert_eq!(released.body["save_state"], "idle");
         assert!(runtime.commissioning.lock().unwrap().is_none());
+        let stale = with_revision_drift(scenario.fixture, &runtime, || {
+            send(
+                "POST",
+                session,
+                Some(&released.headers["etag"]),
+                Some(json!({"action":"measure","kind":"voice"})),
+            )
+        });
+        assert_eq!(stale.code, 409, "{}", stale.body);
+        assert_eq!(stale.body["error"], "conflict");
+        assert!(runtime.commissioning.lock().unwrap().is_none());
         let resumed = send(
             "POST",
             session,
@@ -1148,6 +1217,12 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             };
             if multiport {
                 assert_eq!(second.code, 201, "{}", second.body);
+                assert_eq!(second.body["interface"]["capabilities"]["cos"], false);
+                assert_eq!(
+                    second.body["interface"]["capabilities"]["dsp_squelch"],
+                    false
+                );
+                assert_eq!(second.body["settings"]["cos_source"], "dsp");
                 let lease = &second.headers["location"];
                 assert_eq!(
                     send("DELETE", lease, Some(&second.headers["etag"]), None).code,
@@ -1213,44 +1288,17 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(retired.code, 410, "{}", retired.body);
         assert!(runtime.commissioning.lock().unwrap().is_none());
 
-        let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
-        let (original, advanced) = {
-            let guard = files.try_edit().unwrap();
-            let tx = Transaction::new(&guard, LIMITS);
-            let selected = tx.inspect().unwrap();
-            assert_eq!(selected.status, StartupStatus::Ready);
-            let revision = rptadv_peer_support::working_files::transaction::new_identity()
-                .unwrap()
-                .to_string();
-            // Keep the same verified objects and working baseline under a new desired revision.
-            let mut manifest: Value =
-                serde_json::from_slice(&selected.desired.manifest().encode()).unwrap();
-            manifest["id"] = json!(&revision);
-            manifest["revision"] = json!(&revision);
-            let bytes = serde_json::to_vec(&manifest).unwrap();
-            guard
-                .install_immutable(
-                    &ImmutableTarget::manifest(&revision).unwrap(),
-                    &bytes,
-                    tx.artifact_limits(),
-                )
-                .unwrap();
-            let mut advanced = selected.state.clone();
-            advanced.desired = ManifestRef {
-                manifest: revision.parse().unwrap(),
-                revision: revision.parse().unwrap(),
-                sha256: hash(&bytes),
-            };
-            advanced.activation = Activation::Pending;
-            (selected.state, advanced)
-        };
         let uart_offset = runtime
             .commissioning_sa818_offset_hz
             .load(Ordering::Acquire);
         runtime
             .commissioning_sa818_offset_hz
             .store(-1_000_000, Ordering::Release);
-        for emphasis in [false, true] {
+        for (emphasis, command) in [
+            (false, program.clone()),
+            (true, program.clone()),
+            (true, json!({"action":"save"})),
+        ] {
             let draft = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
             assert_eq!(draft.code, 201, "{}", draft.body);
             let path = &draft.headers["location"];
@@ -1265,29 +1313,15 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             assert_eq!(staged.code, 200, "{}", staged.body);
             assert_eq!(staged.body["settings"]["deemphasis"], emphasis);
             assert_eq!(staged.body["settings"]["tx_preemphasis"], emphasis);
-            *runtime.commissioning_revision_drift.lock().unwrap() =
-                Some((scenario.fixture.0.clone(), advanced.clone()));
             // Enabling emphasis requires a profile compile. An already matching
-            // profile instead reaches the edit-guard revision check before programming.
-            let rejected = send(
-                "POST",
-                path,
-                Some(&staged.headers["etag"]),
-                Some(json!({"action":"program_sa818","channel":{
-                    "device":FIXTURE_SA818_DEVICE,"rx_hz":446_100_000,"offset_hz":0,
-                    "bandwidth":"wide","squelch":4,"rx_tone":"0000","tx_tone":"0000"
-                }})),
-            );
-            {
-                let guard = files.try_edit().unwrap();
-                let tx = Transaction::new(&guard, LIMITS);
-                let selected = tx.inspect().unwrap();
-                assert_eq!(selected.state.desired, advanced.desired);
-                tx.switch(Some(selected.digest), &original, None, None)
-                    .unwrap();
-            }
+            // profile reaches the guarded check before programming. Save checks
+            // the selected revision before releasing the hardware owner.
+            let rejected = with_revision_drift(scenario.fixture, &runtime, || {
+                send("POST", path, Some(&staged.headers["etag"]), Some(command))
+            });
             assert_eq!(rejected.code, 409, "{}", rejected.body);
             assert_eq!(rejected.body["error"], "conflict");
+            assert!(runtime.commissioning.lock().unwrap().is_some());
             assert_eq!(
                 runtime
                     .commissioning_sa818_offset_hz
@@ -1473,5 +1507,26 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             .code,
             409
         );
+
+        fs::remove_file(&late).unwrap();
+        let applied = operation(
+            scenario.client,
+            json!({
+                "submitted":true,
+                "action":{"action":"apply_configuration"},
+                "desired_etag":scenario.client.etag(DESIRED),
+            }),
+        );
+        assert_eq!(
+            applied.body["receipt"]["state"], "completed",
+            "{}",
+            applied.body
+        );
+        scenario.client.ready();
+        let live = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+        assert_eq!(live.code, 201, "{}", live.body);
+        assert!(runtime.commissioning.lock().unwrap().is_some());
     });
+    drop(app);
+    assert!(runtime.commissioning.lock().unwrap().is_none());
 }

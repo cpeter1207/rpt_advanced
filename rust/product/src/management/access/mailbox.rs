@@ -1,7 +1,7 @@
 //! Publish an account's public mailbox association with its sealed PIN in the configuration store.
 use super::super::{
     Activation, Backend, CredentialEdit, CredentialSlot, Fault, Graph, Id, Kind, Runtime, Scope,
-    Snapshot, StartupStatus, Transaction, TransactionError, fresh, lock_error,
+    Snapshot, Transaction, TransactionError, fresh, lock_error,
 };
 use rpt_advanced_core::config::resources::PortKey;
 use rpt_advanced_core::link::MailboxId;
@@ -158,12 +158,7 @@ impl<R: Runtime> Backend<R> {
         if snapshot.revision != expected || !self.runtime.permits_save(expected) {
             return Err(Fault::PreconditionFailed);
         }
-        if selected.status == StartupStatus::SecretsUnavailable {
-            return Err(Fault::Unavailable);
-        }
-        if selected.bookkeeping_fault || selected.status == StartupStatus::StorageFault {
-            return Err(Fault::Storage);
-        }
+        selected.require_available_storage()?;
         let scope = Scope::Site(snapshot.registry.site_id());
         let prior = owned_mailbox(&snapshot, account);
         let mut graph = Graph::selected(&selected.desired);

@@ -304,6 +304,8 @@ impl RuntimeFixture {
         hardware.selected.label = "Auxiliary fixture radio".into();
         hardware.selected.device_identifier = device.into();
         hardware.selected.serial = Some("auxiliary-fixture-radio".into());
+        hardware.selected.capabilities.cos = false;
+        hardware.selected.capabilities.dsp_squelch = false;
         hardware.interface.get_mut("audio").unwrap()["device_identifier"] = json!(device);
         hardware
     }
@@ -502,9 +504,12 @@ impl Runtime for RuntimeFixture {
         if self.commissioning_sa818_unavailable.load(Ordering::Acquire) {
             return Err(Fault::Unavailable);
         }
-        assert_eq!(device, FIXTURE_SA818_DEVICE);
+        assert!(matches!(
+            device,
+            FIXTURE_SA818_DEVICE | FIXTURE_OTHER_SA818_DEVICE
+        ));
         Ok(crate::commissioning_sa818::Channel {
-            device: device.to_owned(),
+            device: FIXTURE_SA818_DEVICE.into(),
             rx_hz: 446_100_000,
             offset_hz: self.commissioning_sa818_offset_hz.load(Ordering::Acquire),
             bandwidth: crate::commissioning_sa818::Bandwidth::Wide,

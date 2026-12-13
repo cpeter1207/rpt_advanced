@@ -613,8 +613,7 @@ mod factory_profile_tests {
     #[test]
     fn commissioning_profiles_use_the_reserved_id_and_resolve_both_audio_paths() {
         use crate::commissioning::{
-            Capabilities, CosSource, CtcssSource, Interface, Mode, PortHardware, Settings,
-            ToneFamily, ToneOutput,
+            CosSource, CtcssSource, Mode, Settings, ToneFamily, ToneOutput,
         };
         use rpt_advanced_core::config::resources::profiles::radio::{
             DuplexMode, OutputRoute, SignalSource,
@@ -644,18 +643,7 @@ mod factory_profile_tests {
             )
             .unwrap();
         let id = fresh().unwrap();
-        let hardware = PortHardware {
-            sa818_restore: None,
-            selected: Interface {
-                id: "usb:1-1".into(), label: "Fixture".into(), available: true,
-                device_identifier: "1-1".into(), serial: None, location: None, audio: None,
-                capabilities: Capabilities { ptt: true, external_ctcss: true, ..Capabilities::default() }, control_pins: Vec::new(),
-                usb_identity: None, presets: Vec::new(), recommended_preset: None, selected_preset: None,
-                control_note: None,
-            },
-            interface: json!({"audio":{"backend":"radio_interface","device_selection":"exact","device_identifier":"1-1",
-                "input_device_channels":1,"output_device_channels":2}, "gpio":{"wiring_profile":"sphusb"}}).as_object().unwrap().clone(),
-        };
+        let hardware = crate::management::commissioning::fixture_hardware();
         let settings = Settings {
             name: "Hilltop repeater".into(),
             callsign: "n0call".into(),
@@ -1417,8 +1405,11 @@ mod factory_profile_tests {
         }
     }
     #[test]
-    fn older_catalog_without_station_id_still_seeds_the_port() {
+    fn commissioning_older_catalog_without_station_id_or_ptt_still_seeds_the_port() {
         use super::super::factory_defaults::{PortProfile, with_test_catalog_path};
+        use crate::commissioning::Settings;
+        use crate::management::commissioning::{fixture_hardware, stage_sections};
+        use rpt_advanced_core::config::resources::profiles::radio::SignalSource;
         use std::{fs, os::unix::fs::DirBuilderExt};
 
         let site = fresh().unwrap();
@@ -1442,6 +1433,13 @@ mod factory_profile_tests {
                 .remove("station_identifier")
                 .is_some()
         );
+        assert!(
+            catalog["port"]["simplex"]["tx-signaling"]
+                .as_object_mut()
+                .unwrap()
+                .remove("ptt")
+                .is_some()
+        );
         fs::write(&path, catalog.to_string()).unwrap();
 
         let mut graph = Graph {
@@ -1460,5 +1458,49 @@ mod factory_profile_tests {
         assert!(graph.slot(port.scope, Kind::Radio).is_some());
         assert!(graph.members(port.scope, Kind::Identifier).is_empty());
         assert!(graph.members(port.scope, Kind::Message).is_empty());
+
+        let mut graph = Graph {
+            site,
+            ports: Vec::new(),
+            members: Vec::new(),
+            rows: BTreeMap::new(),
+        };
+        let metadata = graph
+            .insert(Binding {
+                id: site,
+                scope,
+                kind: Kind::Metadata,
+            })
+            .unwrap();
+        graph
+            .replace(
+                metadata,
+                json!({"name":"Older site", "inherit_from":null})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        let id = fresh().unwrap();
+        let settings = Settings {
+            name: "Ordinary simplex".into(),
+            ptt_pin: Some("4".into()),
+            ptt_inverted: true,
+            ..Settings::default()
+        };
+        with_test_catalog_path(&path, || {
+            stage_sections(&mut graph, id, &settings, &fixture_hardware(), None)
+        })
+        .unwrap();
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let profiles = graph
+            .assemble(&manifest)
+            .unwrap()
+            .resolve_radio_profiles()
+            .unwrap();
+        let ptt = &profiles.port(id).unwrap().signals.tx.ptt;
+        assert_eq!(ptt.source, SignalSource::SoundChipGpio);
+        assert_eq!(ptt.pins, [4]);
+        assert!(ptt.inverted);
     }
 }
