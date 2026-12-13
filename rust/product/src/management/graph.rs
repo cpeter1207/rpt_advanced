@@ -18,19 +18,24 @@ use std::{
 
 pub(crate) fn fresh() -> Result<Id, Fault> {
     #[cfg(test)]
-    if let Some(id) = NEXT_TEST_ID.take() {
-        return Ok(id);
+    if let Some(result) = NEXT_TEST_ID.take() {
+        return result;
     }
     new_identity().map(Id::from).map_err(|_| Fault::Storage)
 }
 
 #[cfg(test)]
 thread_local! {
-    static NEXT_TEST_ID: std::cell::Cell<Option<Id>> = const { std::cell::Cell::new(None) };
+    static NEXT_TEST_ID: std::cell::Cell<Option<Result<Id, Fault>>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 pub(in crate::management) fn with_next_test_id<T>(id: Id, run: impl FnOnce() -> T) -> T {
+    with_next_test_identity(Ok(id), run)
+}
+
+#[cfg(test)]
+fn with_next_test_identity<T>(result: Result<Id, Fault>, run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -38,7 +43,7 @@ pub(in crate::management) fn with_next_test_id<T>(id: Id, run: impl FnOnce() -> 
         }
     }
     assert!(NEXT_TEST_ID.get().is_none());
-    NEXT_TEST_ID.set(Some(id));
+    NEXT_TEST_ID.set(Some(result));
     let _reset = Reset;
     run()
 }
@@ -754,14 +759,27 @@ mod factory_profile_tests {
         };
         let mut hardware = hardware;
         hardware.interface.get_mut("audio").unwrap()["output_a_gain_db"] = json!(-3.0);
-        crate::management::commissioning::stage_sections(
-            &mut graph,
-            id,
-            &settings,
-            &hardware,
-            Some(&initial),
-        )
-        .unwrap();
+        let stage_mixer = |graph: &mut Graph<'_>| {
+            crate::management::commissioning::stage_sections(
+                graph,
+                id,
+                &settings,
+                &hardware,
+                Some(&initial),
+            )
+        };
+        assert_eq!(
+            with_next_test_identity(Err(Fault::Storage), || stage_mixer(&mut graph)),
+            Err(Fault::Storage)
+        );
+        assert!(
+            graph
+                .manifest(fresh().unwrap())
+                .unwrap()
+                .same_configuration(&manifest)
+        );
+        assert_eq!(graph.section_fields(interface).unwrap(), binding);
+        stage_mixer(&mut graph).unwrap();
         assert_eq!(graph.section_fields(general).unwrap(), station);
         assert_eq!(graph.section_fields(signal).unwrap(), rx);
         assert_eq!(graph.section_fields(audio).unwrap(), tx);

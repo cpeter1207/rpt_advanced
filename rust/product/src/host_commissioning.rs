@@ -17,7 +17,7 @@ use crate::{
     commissioning_noise::{DEEMPHASIS_CORNER_HZ, NoiseSpectrum},
     commissioning_presets, commissioning_sa818,
     lifecycle::Engine,
-    radio_feedback::{FRESH_MS, PhysicalTransmit},
+    radio_feedback::{FRESH_MS, PhysicalTransmit, bit},
     services::{Radio, StationBinding, StationFinish, StationStage},
     status_meter::{SpeechCapture, SpeechLevels},
 };
@@ -1127,11 +1127,11 @@ impl ProvisionalRadio {
             }
         }
         while let Ok(packet) = self.pcm.pop() {
+            // The receive probe caps samples before queueing them under each token.
             if let Some(check) = self
                 .measurement
                 .as_mut()
                 .filter(|check| check.token == packet.token)
-                && check.pcm.len() + packet.len <= CAPTURE_SAMPLES
             {
                 if packet.len == 0 {
                     check.dtmf_carrier_ends.push(check.pcm.len());
@@ -1144,11 +1144,7 @@ impl ProvisionalRadio {
         let physical = (last_rx != 0 && now.saturating_sub(last_rx - 1) <= FRESH_MS)
             .then(|| self.radio.physical_status_raw())
             .flatten();
-        let carrier = physical.and_then(|status| match status.carrier_active {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        });
+        let carrier = physical.and_then(|status| bit(status.carrier_active));
         let independent =
             PhysicalTransmit::from_word(self.callbacks.feedback.load(Ordering::Acquire), now);
         let mut observations = Observations {
@@ -1215,11 +1211,7 @@ impl ProvisionalRadio {
                     observations.ctcss_decoder_peak_codes =
                         (peak >= 0.0 && peak.is_finite()).then_some(peak);
                 } else {
-                    observations.ctcss_detected = match physical.subaudible_active {
-                        0 => Some(false),
-                        1 => Some(true),
-                        _ => None,
-                    };
+                    observations.ctcss_detected = bit(physical.subaudible_active);
                 }
             }
         }
@@ -1270,11 +1262,7 @@ impl ProvisionalRadio {
                         last_rx.saturating_sub(1),
                     ),
                     Measurement::Receive => {
-                        let qualified = physical.and_then(|status| match status.receiver_keyed {
-                            0 => Some(false),
-                            1 => Some(true),
-                            _ => None,
-                        });
+                        let qualified = physical.and_then(|status| bit(status.receiver_keyed));
                         if check.transitions < 3
                             && qualified == Some(check.transitions == 1)
                             && (check.transitions != 1
@@ -1814,31 +1802,36 @@ impl Host {
         runtime: &mut Runtime<Audio, GenerationControl>,
         port: &PortKey,
     ) -> bool {
-        let Some(domain) = runtime.modular_configuration() else {
-            return false;
-        };
-        if domain.scopes.values().any(|scope| {
-            scope.metadata.enabled
-                && scope.equipment.settings.fans.iter().any(|fan| {
-                    fan.enabled && fan.mode != FanMode::Temperature && fan.ptt_nodes.contains(port)
+        let enabled = runtime
+            .modular_configuration()
+            .filter(|domain| {
+                !domain.scopes.values().any(|scope| {
+                    scope.metadata.enabled
+                        && scope.equipment.settings.fans.iter().any(|fan| {
+                            fan.enabled
+                                && fan.mode != FanMode::Temperature
+                                && fan.ptt_nodes.contains(port)
+                        })
                 })
-        }) {
-            return false;
-        }
-        let enabled: Vec<_> = domain
-            .scopes
-            .iter()
-            .filter(|(scope, settings)| {
-                matches!(scope, ResourceScope::Site(_)) || settings.metadata.enabled
             })
-            .map(|(scope, _)| match scope {
-                ResourceScope::Site(id) | ResourceScope::Port(id) => id.to_string(),
+            .map(|domain| {
+                domain
+                    .scopes
+                    .iter()
+                    .filter(|(scope, settings)| {
+                        matches!(scope, ResourceScope::Site(_)) || settings.metadata.enabled
+                    })
+                    .map(|(scope, _)| match scope {
+                        ResourceScope::Site(id) | ResourceScope::Port(id) => id.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            });
+        enabled.is_some_and(|scopes| {
+            scopes.into_iter().all(|name| {
+                runtime
+                    .site_controller(&name)
+                    .is_some_and(|site| !site.transmit_inhibited())
             })
-            .collect();
-        enabled.into_iter().all(|name| {
-            runtime
-                .site_controller(&name)
-                .is_some_and(|site| !site.transmit_inhibited())
         })
     }
 
@@ -2979,9 +2972,15 @@ mod tests {
     #[test]
     fn commissioning_dtmf_has_time_for_keypad_and_release_after_a_late_start() {
         let keyed_at = 4_000;
-        let capture_ready = keyed_at + DTMF_KEYPAD_MS + DTMF_IDLE_SETTLE_MS;
+        let release_at = keyed_at + DTMF_KEYPAD_MS;
         for measurement in [Measurement::Dtmf, Measurement::DtmfFull] {
-            assert!(capture_ready < receive_check_window(measurement));
+            let expires = receive_check_window(measurement);
+            let mut check = Check::new(measurement, 0, expires, 4, Some(0));
+            check.observe_carrier(false, 0);
+            check.observe_carrier(true, keyed_at);
+            assert_eq!(check.prompt(release_at - 1), MeasurementPrompt::SendDigits);
+            assert_eq!(check.prompt(release_at), MeasurementPrompt::UnkeyRadio);
+            assert!(release_at + DTMF_IDLE_SETTLE_MS < expires);
         }
     }
 

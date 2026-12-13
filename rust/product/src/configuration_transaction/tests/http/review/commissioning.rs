@@ -1523,6 +1523,18 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             applied.body
         );
         scenario.client.ready();
+        let expiring = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+        assert_eq!(expiring.code, 201, "{}", expiring.body);
+        let now = Instant::now();
+        app.fixture_expire_commissioning_at(now);
+        assert!(runtime.commissioning.lock().unwrap().is_some());
+        app.fixture_expire_commissioning_at(
+            now + Duration::from_secs(crate::commissioning::LEASE_SECONDS),
+        );
+        assert!(runtime.commissioning.lock().unwrap().is_none());
+        let expired = send("GET", &expiring.headers["location"], None, None);
+        assert_eq!(expired.code, 410, "{}", expired.body);
+
         let live = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
         assert_eq!(live.code, 201, "{}", live.body);
         assert!(runtime.commissioning.lock().unwrap().is_some());

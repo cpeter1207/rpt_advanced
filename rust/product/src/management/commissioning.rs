@@ -103,11 +103,8 @@ fn input<T: serde::de::DeserializeOwned>(req: &AdmittedRequest) -> Result<T, Fau
     serde_json::from_value(value).map_err(|_| Fault::Invalid)
 }
 
-fn object(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(fields) => fields,
-        _ => unreachable!("authored section object"),
-    }
+fn object(mut value: Value) -> Map<String, Value> {
+    std::mem::take(value.as_object_mut().expect("authored section object"))
 }
 
 fn overlay(fields: &mut Map<String, Value>, values: Map<String, Value>) {
@@ -1314,7 +1311,10 @@ impl<R: Runtime> Backend<R> {
     }
 
     pub(super) fn expire_commissioning(&self, all: bool) {
-        let now = Instant::now();
+        self.expire_commissioning_at(all, Instant::now());
+    }
+
+    fn expire_commissioning_at(&self, all: bool, now: Instant) {
         let live = self.runtime.observed();
         let mut book = self.commissioning.lock().expect("commissioning sessions");
         let ids: Vec<_> = book
@@ -1351,6 +1351,10 @@ fn owned<'a>(
 
 #[cfg(test)]
 impl<R: Runtime> Coordinator<R> {
+    pub(crate) fn fixture_expire_commissioning_at(&self, now: Instant) {
+        self.backend.expire_commissioning_at(false, now);
+    }
+
     pub(crate) fn fixture_check_disconnected_commissioning_request(&self, req: &AdmittedRequest) {
         assert!(self.backend.runtime.supports_commissioning());
         assert!(!req.connection.is_alive());

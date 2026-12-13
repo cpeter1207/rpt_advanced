@@ -31,6 +31,7 @@ def exchange(master):
     print(f"SA818_PTY {index}", flush=True)
 
     current = ORIGINAL
+    reject_monitor = True
     received = []
     buffer = b""
     while not stopping:
@@ -53,8 +54,13 @@ def exchange(master):
                 reply = b"+DMOREADGROUP=" + current
                 received.append(command)
             elif command.startswith(SET_GROUP):
-                current = command.removeprefix(SET_GROUP)
-                reply = b"+DMOSETGROUP:0"
+                group = command.removeprefix(SET_GROUP)
+                if group == MONITOR and reject_monitor:
+                    reject_monitor = False
+                    reply = b"+DMOSETGROUP:1"
+                else:
+                    current = group
+                    reply = b"+DMOSETGROUP:0"
                 received.append(command)
             elif command == SET_FILTER:
                 reply = b"+DMOSETFILTER:0"
@@ -71,13 +77,17 @@ def exchange(master):
         SET_FILTER,
         SET_GROUP + MONITOR,
         SET_GROUP + PROGRAMMED,
+        b"AT+DMOREADGROUP",
+        SET_GROUP + MONITOR,
+        SET_GROUP + PROGRAMMED,
         SET_GROUP + MONITOR,
         SET_GROUP + PROGRAMMED,
         b"AT+DMOREADGROUP",
     ]
     assert received == expected, received
     print(
-        "Verified SA818 program, COS suspension, DSP resume, and exact restore on cancel",
+        "Verified SA818 program, rejected monitor rollback, COS suspension, "
+        "DSP resume, and exact restore on cancel",
         flush=True,
     )
 

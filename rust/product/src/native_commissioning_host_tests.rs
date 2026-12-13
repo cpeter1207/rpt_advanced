@@ -314,11 +314,12 @@ fn descriptor(driver: &Driver) -> &'static abi::rptadv_host_services_v11 {
 }
 
 fn configuration(driver: &Driver) -> crate::management::PreparedConfiguration {
-    configuration_with(driver, &[])
+    configuration_with(driver, &[(station::LOCAL, "radio", json!({}))], &[])
 }
 
 fn configuration_with(
     driver: &Driver,
+    stations: &[(&str, &str, Value)],
     extra: &[(&str, ResourceKind, &str, Value)],
 ) -> crate::management::PreparedConfiguration {
     let actuator = if driver.radioless {
@@ -347,7 +348,7 @@ fn configuration_with(
         ),
     ];
     sections.extend_from_slice(extra);
-    station::prepare(&[(station::LOCAL, "radio", json!({}))], &sections)
+    station::prepare(stations, &sections)
 }
 
 fn bound(driver: &Driver) -> PortHardware {
@@ -960,17 +961,42 @@ fn commissioning_native_retries_clipped_noise_then_applies_voice_gain() {
     let driver = Driver {
         manual_pcm: true,
         mixer: Mutex::new(Some(650)),
-        meters: Mutex::new(Some(Meters {
-            input_peak: 1.0,
-            clipped: true,
-            ..Meters::default()
-        })),
+        meters: Mutex::new(Some(Meters::default())),
         ..Driver::default()
     };
     let (mut host, session, _) = begin(&driver);
     let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
-    driver.feed(false, [0.0; 480]);
+    let feed_noise = || {
+        let mut seed = 7_u32;
+        for _ in 0..200 {
+            let block = std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 8) as f32 / 16_777_216.0 - 0.5) * 0.25
+            });
+            driver.feed(true, block);
+        }
+    };
+
     send(&mut host, Input::Measure(Measurement::Noise));
+    driver.advance_pcm_clock(&mut host, FRESH_MS + 1);
+    driver.feed(false, [0.0; 480]);
+    feed_noise();
+    let missing_adc = send(&mut host, Input::Keepalive);
+    assert_eq!(
+        missing_adc.result.unwrap().state,
+        MeasurementState::NeedsVerification
+    );
+    assert!(missing_adc.observations.raw_peak_dbfs.is_none());
+    assert!(missing_adc.observations.deemphasized_peak_dbfs.unwrap() < -18.0);
+    assert_eq!(*driver.mixer.lock().unwrap(), Some(650));
+
+    send(&mut host, Input::Measure(Measurement::Noise));
+    *driver.meters.lock().unwrap() = Some(Meters {
+        input_peak: 1.0,
+        clipped: true,
+        ..Meters::default()
+    });
+    driver.feed(false, [0.0; 480]);
     for _ in 0..200 {
         driver.feed(true, [1.0; 480]);
     }
@@ -986,14 +1012,7 @@ fn commissioning_native_retries_clipped_noise_then_applies_voice_gain() {
         input_peak: 0.25,
         ..Meters::default()
     });
-    let mut seed = 7_u32;
-    for _ in 0..200 {
-        let block = std::array::from_fn(|_| {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((seed >> 8) as f32 / 16_777_216.0 - 0.5) * 0.25
-        });
-        driver.feed(true, block);
-    }
+    feed_noise();
     let checked = send(&mut host, Input::Keepalive);
     assert_eq!(
         checked.observations.receiver_noise,
@@ -1697,6 +1716,87 @@ fn commissioning_native_distinguishes_already_open_squelch_from_a_removed_uart()
 }
 
 #[test]
+fn commissioning_native_retires_expired_receive_checks_when_the_uart_is_lost() {
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for kind in [Measurement::Squelch, Measurement::Cos] {
+        let mut meters = Meters {
+            input_peak: 0.25,
+            discriminator_noise: Some(10_000),
+            ..Meters::default()
+        };
+        let driver = Driver {
+            manual_pcm: true,
+            meters: Mutex::new(Some(meters)),
+            ..Driver::default()
+        };
+        let (mut host, session, baseline) = begin(&driver);
+        let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
+        if kind == Measurement::Cos {
+            send(&mut host, Input::Measure(Measurement::Squelch));
+            driver.advance_pcm_clock(&mut host, SQUELCH_SAMPLE_MS + 1);
+            driver.feed(false, [0.0; 480]);
+            send(&mut host, Input::Keepalive);
+            driver.advance_pcm_clock(&mut host, FRESH_MS + 1);
+            for carrier in [false, true, false] {
+                meters.carrier = carrier;
+                *driver.meters.lock().unwrap() = Some(meters);
+                driver.feed(carrier, [0.0; 480]);
+                send(&mut host, Input::Keepalive);
+                driver.advance_pcm_clock(&mut host, SQUELCH_STABLE_MS + 1);
+                driver.feed(carrier, [0.0; 480]);
+                send(&mut host, Input::Keepalive);
+            }
+            assert!(
+                send(&mut host, Input::Keepalive)
+                    .observations
+                    .dsp_squelch_verified
+            );
+        }
+        let started = send(&mut host, Input::Measure(kind));
+        assert_eq!(started.result.unwrap().kind, kind);
+
+        // Retain the acknowledged channel the way the host does when the tty disappears.
+        // The Squelch probe had opened it, while the COS probe had suspended monitoring.
+        let programmed = commissioning_sa818::Channel {
+            device: "/dev/rpt-fixture-removed-uart".into(),
+            rx_hz: 446_150_000,
+            offset_hz: 0,
+            bandwidth: commissioning_sa818::Bandwidth::Narrow,
+            squelch: 5,
+            tx_tone: "0000".into(),
+            rx_tone: "0000".into(),
+        };
+        let owner = host.commissioning.as_mut().unwrap();
+        owner.sa818_monitor = Some(programmed.clone());
+        owner.sa818_monitor_suspended = kind == Measurement::Cos;
+        driver.advance_pcm_clock(&mut host, receive_check_window(kind) + 1);
+        assert!(matches!(
+            host.input_commissioning(session, Input::Keepalive, None),
+            Err(RuntimeError::MissingNode)
+        ));
+        let owner = host.commissioning.as_ref().unwrap();
+        assert!(owner.closing, "{kind:?}");
+        assert_eq!(owner.sa818_monitor.as_ref(), Some(&programmed));
+        assert!(!owner.sa818_monitor_suspended);
+        assert_eq!(render(&host), (0, 0, false));
+        assert_eq!(host.close_commissioning(), Err(RuntimeError::Preparation));
+        assert!(host.commissioning.is_none());
+        assert!(host.suspended_setup_port.is_none());
+        assert_eq!(
+            host.runtime
+                .modular_configuration()
+                .unwrap()
+                .radio
+                .port(baseline.id),
+            Some(&baseline)
+        );
+        assert!(host.fixture_stop(20));
+    }
+}
+
+#[test]
 fn commissioning_native_refuses_unsupported_receive_capabilities_without_opening_uart() {
     let _serial = fixture::LIFECYCLE
         .lock()
@@ -2146,6 +2246,9 @@ fn commissioning_native_replays_preemphasized_keypad_pcm_and_enables_deemphasis(
     assert!(verified.observations.dtmf_deemphasis_changed);
     assert!(verified.settings.dtmf_gain_db > 0.0);
     assert!(verified.settings.deemphasis);
+    let retained = send(&mut host, Input::Keepalive);
+    assert_eq!(retained.settings, verified.settings);
+    assert_eq!(retained.result.unwrap().state, MeasurementState::Passed);
     host.close_commissioning().unwrap();
     assert!(host.fixture_stop(20));
 }
@@ -2181,7 +2284,7 @@ fn commissioning_native_finishes_once_after_pending_retirement_and_restoration()
             bound.clone(),
             Settings::default(),
             profile.clone(),
-            revision,
+            revision.clone(),
         )
         .unwrap();
 
@@ -2232,7 +2335,7 @@ fn commissioning_native_finishes_once_after_pending_retirement_and_restoration()
     );
     let finished = engine.commissioning_finish_native(session).unwrap();
     assert_eq!(finished.interface, bound.interface);
-    assert_eq!(finished.sa818_restore, Some(programmed));
+    assert_eq!(finished.sa818_restore, Some(programmed.clone()));
     assert!(matches!(
         engine.commissioning_finish_native(session),
         Err(RuntimeError::MissingNode)
@@ -2247,8 +2350,125 @@ fn commissioning_native_finishes_once_after_pending_retirement_and_restoration()
                 .port(saved)
                 .cloned()))
             .unwrap(),
-        Some(profile)
+        Some(profile.clone())
     );
+
+    let next_session = "8584b98b-85e8-4732-9938-bba123e25b1c".parse().unwrap();
+    engine
+        .commissioning_open_native(
+            next_session,
+            bound,
+            Settings::default(),
+            profile.clone(),
+            revision,
+        )
+        .unwrap();
+    engine
+        .run(move |host| {
+            let owner = host.commissioning.as_mut().unwrap();
+            // The completed DSP and hardware probes left the original group on the radio.
+            owner.dsp_squelch_verified = true;
+            owner.sa818_monitor = Some(programmed);
+            owner.sa818_monitor_suspended = true;
+            Ok(())
+        })
+        .unwrap();
+    let mut hardware_profile = profile;
+    hardware_profile.settings.signals.rx.squelch.binding.source = SignalSource::SoundChipGpio;
+    let manual = engine
+        .commissioning_input_native(
+            next_session,
+            Input::Settings(Settings {
+                cos_source: CosSource::Hardware,
+                ..Settings::default()
+            }),
+            Some(hardware_profile),
+        )
+        .unwrap();
+    assert_eq!(manual.settings.cos_source, CosSource::Hardware);
+    assert!(manual.observations.dsp_squelch_verified);
+    let finished = engine.commissioning_finish_native(next_session).unwrap();
+    assert!(finished.sa818_restore.is_none());
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[test]
+fn commissioning_native_retires_a_keyed_draft_after_its_revision_changes() {
+    use crate::lifecycle::tests::{fixture_engine, fixture_stop};
+
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let driver = Arc::new(Driver::default());
+    let configuration = configuration(&driver);
+    let saved = station::LOCAL.parse().unwrap();
+    let baseline = configuration.runtime().radio.port(saved).unwrap().clone();
+    // SAFETY: the complete fixture descriptors and shared driver stay live through fixture_stop.
+    let engine = unsafe {
+        fixture_engine(
+            configuration,
+            descriptor(&driver),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let revision = engine
+        .run(|host| Ok(host.radio_preparation.revision.clone().unwrap()))
+        .unwrap();
+    let session = "7584b98b-85e8-4732-9938-bba123e25b1c".parse().unwrap();
+    let selected = bound(&driver);
+    engine
+        .commissioning_open_native(
+            session,
+            selected.clone(),
+            Settings::default(),
+            baseline.clone(),
+            revision.clone(),
+        )
+        .unwrap();
+    let pending = Arc::clone(&driver);
+    engine
+        .run(move |host| {
+            provider_idle(host);
+            host.input_commissioning(session, Input::Test(TestSignal::Reference), None)?;
+            assert_eq!(render(host), (1, 0, true));
+            pending.hold_quiescence.store(true, Ordering::Release);
+            host.radio_preparation.revision = Some("fixture-new-configuration".into());
+            host.maintain_commissioning();
+            assert!(host.commissioning.as_ref().unwrap().closing);
+            assert_eq!(render(host), (0, 0, false));
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        engine.commissioning_finish_native(session),
+        Err(RuntimeError::Busy)
+    ));
+    driver.hold_quiescence.store(false, Ordering::Release);
+    engine
+        .run(move |host| {
+            host.maintain_commissioning();
+            assert!(host.commissioning.is_none());
+            assert!(host.suspended_setup_port.is_none());
+            assert_eq!(
+                host.runtime
+                    .modular_configuration()
+                    .unwrap()
+                    .radio
+                    .port(saved),
+                Some(&baseline)
+            );
+            assert!(matches!(
+                host.open_commissioning(session, selected, Settings::default(), baseline, revision),
+                Err(RuntimeError::Busy)
+            ));
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        engine.commissioning_finish_native(session),
+        Err(RuntimeError::MissingNode)
+    ));
     assert_eq!(fixture_stop(), 0);
 }
 
@@ -2426,26 +2646,65 @@ fn commissioning_native_honors_the_saved_stations_ptt_fan_interlock() {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let _physical = physical_fixture();
-    for protects_radio in [true, false] {
+    for (enabled_scope, enabled, mode, names_radio, protects_radio) in [
+        (true, true, "ptt", true, true),
+        (true, true, "ptt", false, false),
+        (true, false, "ptt", true, false),
+        (true, true, "temperature", true, false),
+        (false, true, "ptt", true, false),
+    ] {
         let driver = Driver::default();
+        let scope_id = if enabled_scope {
+            station::LOCAL
+        } else {
+            station::SECOND_LOCAL
+        };
+        let stations = [
+            (station::LOCAL, "radio", json!({})),
+            (station::SECOND_LOCAL, "standby", json!({"enabled":false})),
+        ];
+        let mut fan = json!({
+            "enabled":enabled,
+            "output":"cooler",
+            "mode":mode,
+            "ptt_nodes":if names_radio {vec!["radio"]} else {vec![]}
+        });
+        if mode == "temperature" {
+            fan["temperature_sensor"] = json!("board-temp");
+            fan["temperature_curve"] = json!([
+                {"temperature":30,"duty":0.25},
+                {"temperature":45,"duty":1.0}
+            ]);
+        }
         let config = configuration_with(
             &driver,
+            if enabled_scope {
+                &stations[..1]
+            } else {
+                &stations
+            },
             &[
                 (
-                    station::LOCAL,
+                    scope_id,
                     ResourceKind::Output,
                     "cooler",
                     json!({"enabled":true,"source":{"type":"hwmon","device":"fixture","channel":"pwm1"}}),
                 ),
                 (
-                    station::LOCAL,
-                    ResourceKind::Fan,
-                    "fan",
-                    json!({"enabled":true,"output":"cooler","mode":"ptt","ptt_nodes":if protects_radio {vec!["radio"]} else {vec![]}}),
+                    scope_id,
+                    ResourceKind::Sensor,
+                    "board-temp",
+                    json!({"enabled":true,"source":{"type":"hwmon","device":"fixture","channel":"temp1_input"}}),
                 ),
+                (scope_id, ResourceKind::Fan, "fan", fan),
             ],
         );
         let id = station::LOCAL.parse().unwrap();
+        if !enabled_scope {
+            let scope = &config.runtime().scopes[&ResourceScope::Port(scope_id.parse().unwrap())];
+            assert!(!scope.metadata.enabled);
+            assert!(scope.equipment.settings.fans.iter().any(|fan| fan.enabled));
+        }
         let profile = config.runtime().radio.port(id).unwrap().clone();
         // SAFETY: the native driver and static callbacks live through the test's complete stop.
         let services = unsafe { HostServices::open(descriptor(&driver)) }.unwrap();
@@ -2692,7 +2951,7 @@ fn commissioning_native_retires_ctcss_after_a_refused_trial_or_restore() {
     let _serial = fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    for refuse_trial in [true, false] {
+    for (refuse_trial, clip) in [(true, false), (false, true), (false, false)] {
         let driver = Driver {
             manual_pcm: true,
             ..Driver::default()
@@ -2728,7 +2987,29 @@ fn commissioning_native_retires_ctcss_after_a_refused_trial_or_restore() {
         if !refuse_trial {
             feedback(&mut host, meters).unwrap();
             assert!(host.commissioning.as_ref().unwrap().temporary);
-            meters.clipped = true;
+            if !clip {
+                let owner = host.commissioning.as_ref().unwrap();
+                let original_gain = owner.settings.ctcss_gain_db;
+                let remaining = owner
+                    .measurement
+                    .as_ref()
+                    .unwrap()
+                    .expires
+                    .saturating_sub(owner.callbacks.now());
+                driver.advance_pcm_clock(&mut host, remaining + 1);
+                let expired = feedback(&mut host, meters).unwrap();
+                assert_eq!(
+                    expired.result.unwrap().state,
+                    MeasurementState::NeedsVerification
+                );
+                assert_eq!(expired.settings.ctcss_gain_db, original_gain);
+                assert!(!host.commissioning.as_ref().unwrap().temporary);
+                assert_eq!(render(&host), (0, 0, false));
+                host.close_commissioning().unwrap();
+                assert!(host.fixture_stop(20));
+                continue;
+            }
+            meters.clipped = clip;
         }
         *driver.stage_replies.lock().unwrap() = VecDeque::from([-1]);
         assert!(matches!(
@@ -3322,6 +3603,10 @@ impl Host {
                 let devices = host.inventory_commissioning(Some(saved)).unwrap();
                 assert!(!device(&devices, "3-1").available);
                 assert!(device(&devices, "3-2").available);
+                assert!(matches!(
+                    host.bind_commissioning(&published),
+                    Err(RuntimeError::Busy)
+                ));
                 host.close_commissioning().unwrap();
                 assert!(
                     host.inventory_commissioning(Some(saved))
@@ -3663,6 +3948,131 @@ fn commissioning_native_rejects_a_complete_wrong_dtmf_sequence_without_tuning_ga
         MeasurementState::NeedsVerification
     );
     host.close_commissioning().unwrap();
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn commissioning_native_rejects_clipped_short_and_full_dtmf_checks() {
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut meters = Meters {
+        input_peak: 0.25,
+        ..Meters::default()
+    };
+    let driver = Driver {
+        manual_pcm: true,
+        meters: Mutex::new(Some(meters)),
+        ..Driver::default()
+    };
+    let (mut host, session, _) = begin(&driver);
+    let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
+    for kind in [Measurement::Dtmf, Measurement::DtmfFull] {
+        meters.clipped = false;
+        *driver.meters.lock().unwrap() = Some(meters);
+        let initial = send(&mut host, Input::Measure(kind));
+        driver.advance_pcm_clock(&mut host, FRESH_MS + 1);
+        driver.feed(false, [0.0; 480]);
+        send(&mut host, Input::Keepalive);
+        let sequence = if kind == Measurement::Dtmf {
+            for (low, high) in [
+                (697.0, 1209.0),
+                (697.0, 1633.0),
+                (941.0, 1633.0),
+                (941.0, 1209.0),
+            ] {
+                driver.digit(low, high);
+            }
+            "1AD*"
+        } else {
+            for low in [697.0, 770.0, 852.0, 941.0] {
+                for high in [1209.0, 1336.0, 1477.0, 1633.0] {
+                    driver.digit(low, high);
+                    send(&mut host, Input::Keepalive);
+                }
+            }
+            "123A456B789C*0#D"
+        };
+        meters.clipped = true;
+        *driver.meters.lock().unwrap() = Some(meters);
+        driver.feed(false, [0.0; 480]);
+        send(&mut host, Input::Keepalive);
+        driver.advance_pcm_clock(&mut host, DTMF_IDLE_SETTLE_MS + 1);
+        driver.feed(false, [0.0; 480]);
+        let result = send(&mut host, Input::Keepalive);
+        assert_eq!(result.settings, initial.settings);
+        let status = result.result.unwrap();
+        assert_eq!(status.received.concat(), sequence);
+        assert_eq!(
+            status.state,
+            if kind == Measurement::Dtmf {
+                MeasurementState::NeedsVerification
+            } else {
+                MeasurementState::Running
+            }
+        );
+    }
+    host.close_commissioning().unwrap();
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn commissioning_native_retires_an_expired_dtmf_probe_after_a_restore_refusal() {
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let driver = Driver {
+        manual_pcm: true,
+        ..Driver::default()
+    };
+    let (mut host, session, baseline) = begin(&driver);
+    let mut profile = baseline.clone();
+    profile.settings.rx_audio.deemphasis.enabled = true;
+    host.input_commissioning(
+        session,
+        Input::Settings(Settings {
+            deemphasis: true,
+            ..Settings::default()
+        }),
+        Some(profile),
+    )
+    .unwrap();
+    let running = host
+        .input_commissioning(session, Input::Measure(Measurement::Dtmf), None)
+        .unwrap();
+    assert_eq!(running.result.unwrap().state, MeasurementState::Running);
+    assert_eq!(
+        host.input_commissioning(session, Input::Keepalive, None)
+            .unwrap()
+            .result
+            .unwrap()
+            .state,
+        MeasurementState::Running
+    );
+    assert!(host.commissioning.as_ref().unwrap().temporary);
+    let stages = driver.staged.load(Ordering::Acquire);
+    *driver.stage_replies.lock().unwrap() = VecDeque::from([-1]);
+    driver.advance_pcm_clock(&mut host, receive_check_window(Measurement::Dtmf) + 1);
+    assert!(matches!(
+        host.input_commissioning(session, Input::Keepalive, None),
+        Err(RuntimeError::MissingNode)
+    ));
+    assert_eq!(driver.staged.load(Ordering::Acquire), stages + 1);
+    let owner = host.commissioning.as_ref().unwrap();
+    assert!(owner.closing);
+    assert_eq!(owner.dtmf_deemphasis, Some(DtmfDeemphasis::Inconclusive));
+    assert_eq!(render(&host), (0, 0, false));
+    host.maintain_commissioning();
+    assert!(host.commissioning.is_none());
+    assert!(host.suspended_setup_port.is_none());
+    assert_eq!(
+        host.runtime
+            .modular_configuration()
+            .unwrap()
+            .radio
+            .port(baseline.id),
+        Some(&baseline)
+    );
     assert!(host.fixture_stop(20));
 }
 

@@ -311,7 +311,23 @@ fn review_serial(
     });
     let programmed = post(&used, json!({"action":"program_sa818","channel":channel}));
     assert_eq!(programmed.body["sa818_channel"], channel);
-    let monitor = post(&programmed, json!({"action":"measure","kind":"noise"}));
+    let noise = json!({"action":"measure","kind":"noise"});
+    let failed_monitor = send(
+        "POST",
+        session,
+        Some(&programmed.headers["etag"]),
+        Some(&noise),
+    );
+    assert_eq!(failed_monitor.code, 503, "{}", failed_monitor.body);
+    let idle = send("GET", session, None, None);
+    assert_eq!(idle.code, 200, "{}", idle.body);
+    assert_eq!(idle.headers["etag"], programmed.headers["etag"]);
+    assert_eq!(idle.body["observations"]["ptt_requested"], false);
+    let restored = post(&idle, read.clone());
+    assert_eq!(restored.body["sa818_read_status"], "verified");
+    assert_eq!(restored.body["sa818_readback"], channel);
+
+    let monitor = post(&restored, noise);
     assert_eq!(monitor.body["result"]["kind"], "noise");
     let hardware_cos = post(&monitor, json!({"action":"measure","kind":"cos"}));
     assert_eq!(hardware_cos.body["result"]["kind"], "cos");

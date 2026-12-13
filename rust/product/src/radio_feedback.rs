@@ -13,7 +13,8 @@ pub(crate) struct PhysicalTransmit {
     pub(crate) observed: Option<bool>,
 }
 
-fn bit(value: u32) -> Option<bool> {
+/// Decode a native flag that can report an unavailable value.
+pub(crate) fn bit(value: u32) -> Option<bool> {
     match value {
         0 => Some(false),
         1 => Some(true),
