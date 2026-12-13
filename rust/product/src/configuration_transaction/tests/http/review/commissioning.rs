@@ -1041,13 +1041,41 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             })),
         );
         assert_eq!(draft.code, 200, "{}", draft.body);
-        let updated = send(
+        let selected_revision = || {
+            let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
+            let guard = files.try_edit().unwrap();
+            let selected = Transaction::new(&guard, LIMITS).inspect().unwrap();
+            (selected.state.desired.revision, selected.digest)
+        };
+        let before = selected_revision();
+        runtime
+            .commissioning_fail_stage_identity
+            .store(true, Ordering::Release);
+        let refused = send(
             "POST",
             path,
             Some(&draft.headers["etag"]),
             Some(json!({"action":"save"})),
         );
+        assert_eq!(refused.code, 503, "{}", refused.body);
+        assert_eq!(refused.body["error"], "storage_fault");
+        assert_eq!(selected_revision(), before);
+        assert!(runtime.commissioning.lock().unwrap().is_none());
+        let retryable = send("GET", path, None, None);
+        assert_eq!(retryable.code, 200, "{}", retryable.body);
+        assert_eq!(retryable.body["save_state"], "idle");
+        assert_eq!(retryable.headers["etag"], draft.headers["etag"]);
+        let updated = send(
+            "POST",
+            path,
+            Some(&retryable.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
         assert_eq!(updated.code, 201, "{}", updated.body);
+        assert_ne!(
+            updated.body["desired_revision"].as_str(),
+            Some(before.0.as_str())
+        );
         assert_eq!(updated.headers["location"], port);
         assert_eq!(
             send("GET", PORTS, None, None).body["configuration"]["members"],

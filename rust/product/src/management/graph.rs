@@ -48,6 +48,11 @@ fn with_next_test_identity<T>(result: Result<Id, Fault>, run: impl FnOnce() -> T
     run()
 }
 
+#[cfg(test)]
+pub(crate) fn fail_next_test_identity() {
+    assert!(NEXT_TEST_ID.replace(Some(Err(Fault::Storage))).is_none());
+}
+
 struct Row<'a> {
     binding: Binding,
     reference: Option<ObjectReference>,

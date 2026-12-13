@@ -184,6 +184,7 @@ pub(crate) struct RuntimeFixture {
     commissioning_claimed: AtomicBool,
     commissioning_external_carrier: AtomicBool,
     commissioning_reopen_radioless: AtomicBool,
+    commissioning_fail_stage_identity: AtomicBool,
     commissioning_storage_unavailable: AtomicBool,
     commissioning_close_refused: AtomicBool,
     commissioning_revision_drift: Mutex<Option<(std::path::PathBuf, StatePointer)>>,
@@ -610,12 +611,21 @@ impl Runtime for RuntimeFixture {
         &self,
         id: ResourceId,
     ) -> Result<commissioning_fixture::PortHardware, Fault> {
-        self.commissioning
+        let hardware = self
+            .commissioning
             .lock()
             .unwrap()
             .take_if(|(owner, _, _)| *owner == id)
             .map(|(_, hardware, _)| hardware)
-            .ok_or(Fault::Gone)
+            .ok_or(Fault::Gone)?;
+        if self
+            .commissioning_fail_stage_identity
+            .swap(false, Ordering::AcqRel)
+        {
+            // Arm the next graph allocation on the writer thread after handing off the lease.
+            crate::management::graph::fail_next_test_identity();
+        }
+        Ok(hardware)
     }
 
     fn commissioning_close(&self, id: ResourceId) -> Result<(), Fault> {
