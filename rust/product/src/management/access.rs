@@ -273,6 +273,17 @@ impl AccountAuthority {
         .all(|permission| self.permits(permission, None))
     }
 
+    pub(super) fn can_commission(&self) -> bool {
+        [
+            Permission::PortManagement,
+            Permission::PortConfiguration,
+            Permission::RadioListen,
+            Permission::RadioPtt,
+        ]
+        .into_iter()
+        .all(|permission| self.permits(permission, None))
+    }
+
     pub(super) fn capabilities(&self) -> Value {
         json!({
             "account_lifecycle": self.permits(Permission::AccountLifecycle, None),
@@ -302,6 +313,12 @@ pub(super) fn route_authority(
 ) -> Result<(), Fault> {
     use rpt_advanced_core::config::resources::candidate::ResourceKind as Kind;
     let permission = match target {
+        target if target.is_commissioning() => {
+            return authority
+                .can_commission()
+                .then_some(())
+                .ok_or(Fault::Forbidden);
+        }
         Target::Collection(Kind::Mailbox)
         | Target::Member(Kind::Mailbox)
         | Target::Credentials(Kind::Mailbox) => {

@@ -14,6 +14,10 @@ const LOCAL: &str = "716701";
 const REMOTE: &str = "716799";
 
 pub(super) fn start(document: &Path) -> Foreground {
+    start_with(document, None)
+}
+
+pub(super) fn start_with(document: &Path, variable: Option<(&str, &str)>) -> Foreground {
     let directory = PathBuf::from(std::env::var_os("RPTADV_TEST_STATION_EDGE").unwrap())
         .canonicalize()
         .unwrap();
@@ -38,6 +42,7 @@ pub(super) fn start(document: &Path) -> Foreground {
             .arg("--foreground")
             .arg(document)
             .env("LD_LIBRARY_PATH", search)
+            .envs(variable)
             .spawn()
             .unwrap(),
     )

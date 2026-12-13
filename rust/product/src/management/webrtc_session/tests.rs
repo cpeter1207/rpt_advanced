@@ -150,7 +150,7 @@ impl BrowserFixture {
     }
 }
 
-pub(super) fn principals() -> [BrowserPrincipal; 2] {
+pub(in crate::management) fn principals() -> [BrowserPrincipal; 2] {
     let mut fixture = browser_fixture();
     ["first-browser", "second-browser"].map(|subject| {
         fixture.request(Some((subject, subject)), "GET", "/", None, |request| {

@@ -430,6 +430,7 @@ impl<P: PeerInput> AudioPeer<P> {
 /// Fixed prepared peer set retained until its generation is detached and reclaimed.
 pub struct LinkAudio<P: PeerInput> {
     media_isolation: Option<Arc<super::MediaIsolation>>,
+    phone_activity: Option<Arc<super::MediaIsolation>>,
     peer_source_active: bool,
     text: Option<Box<dyn LocalTextInput>>,
     text_samples: Vec<f32>,
@@ -687,6 +688,7 @@ impl<P: PeerInput> LinkAudio<P> {
         Ok((
             Self {
                 media_isolation: None,
+                phone_activity: None,
                 peer_source_active: false,
                 text: None,
                 text_samples: vec![0.0; maximum],
@@ -726,6 +728,12 @@ impl<P: PeerInput> LinkAudio<P> {
     ) -> Self {
         dispatcher.media_isolation = Some(Arc::clone(&gate));
         self.media_isolation = Some(gate);
+        self
+    }
+
+    /// Suppress automatic local parrot playback during call setup and attached calls.
+    pub fn with_phone_activity(mut self, activity: Arc<super::MediaIsolation>) -> Self {
+        self.phone_activity = Some(activity);
         self
     }
     /// Clone the read-only status handle before audio ownership is published.
@@ -955,25 +963,45 @@ impl<P: PeerInput> LinkAudio<P> {
                 })
         });
         let any_peer_active = self.peers.iter().any(|peer| peer.active);
-        self.parrot_mix[..count].fill(0.0);
-        if receiving {
-            self.parrot_mix[..count].copy_from_slice(&self.local[..count]);
-        }
-        for peer in &self.peers {
-            if peer.active {
-                for (mixed, input) in self.parrot_mix[..count]
-                    .iter_mut()
-                    .zip(&peer.audio[..count])
-                {
-                    *mixed += input;
+        let local_parrot = controller.local_parrot_only();
+        if local_parrot {
+            let external_connection = self
+                .phone_activity
+                .as_ref()
+                .is_some_and(|activity| activity.epoch() & 1 != 0)
+                || self.peers.iter().any(|peer| {
+                    !matches!(peer.origin, AudioOrigin::Application { .. })
+                        && peer.origin.current()
+                        && !peer.input.signals().ended()
+                });
+            controller.observe_parrot_at_epoch(
+                receiving,
+                &self.local[..count],
+                isolation_epoch,
+                external_connection,
+            );
+        } else {
+            self.parrot_mix[..count].fill(0.0);
+            if receiving {
+                self.parrot_mix[..count].copy_from_slice(&self.local[..count]);
+            }
+            for peer in &self.peers {
+                if peer.active {
+                    for (mixed, input) in self.parrot_mix[..count]
+                        .iter_mut()
+                        .zip(&peer.audio[..count])
+                    {
+                        *mixed += input;
+                    }
                 }
             }
+            controller.observe_parrot_at_epoch(
+                receiving || any_peer_active,
+                &self.parrot_mix[..count],
+                isolation_epoch,
+                false,
+            );
         }
-        controller.observe_parrot_at_epoch(
-            receiving || any_peer_active,
-            &self.parrot_mix[..count],
-            isolation_epoch,
-        );
         let mut parrot_active = false;
         for sample in &mut self.regeneration_samples[..count] {
             *sample = self
@@ -1080,7 +1108,7 @@ impl<P: PeerInput> LinkAudio<P> {
                 peer.input.signals().reply_identity()
             };
             route.enabled = !(ended || outgoing_isolation && route.public_peer)
-                && (parrot_active
+                && (parrot_active && !local_parrot
                     || ((peer.mode.transmits() || peer.group.is_some())
                         && selected
                         && (receiving
@@ -1135,11 +1163,13 @@ impl<P: PeerInput> LinkAudio<P> {
                 }
             }
         }
-        for (output, parrot) in block.audio[..count]
-            .iter_mut()
-            .zip(&self.parrot_output[..count])
-        {
-            *output += parrot;
+        if !local_parrot {
+            for (output, parrot) in block.audio[..count]
+                .iter_mut()
+                .zip(&self.parrot_output[..count])
+            {
+                *output += parrot;
+            }
         }
         for (destination, peer) in self.peers.iter().enumerate() {
             let public_peer = block.routing[destination].public_peer;

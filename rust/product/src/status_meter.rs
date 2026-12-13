@@ -277,6 +277,89 @@ impl KWeight {
     }
 }
 
+/// Complete programme statistics for one bounded commissioning speech sample.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpeechLevels {
+    pub(crate) peak_dbfs: Option<f64>,
+    pub(crate) rms_dbfs: Option<f64>,
+    pub(crate) lufs: Option<f64>,
+}
+
+/// BS.1770 integrated mono speech without retaining PCM. The callback
+/// accumulates 100 ms energy blocks and the controller reads the gated result.
+pub(crate) struct SpeechCapture {
+    weighted_blocks: [f64; SPEECH_BLOCKS],
+    weight: KWeight,
+    frames: usize,
+    peak: f64,
+    square_sum: f64,
+}
+
+const SPEECH_BLOCKS: usize = 30;
+
+impl SpeechCapture {
+    const BLOCK: usize = NATIVE_RATE as usize / 10;
+    pub(crate) const DURATION_MS: u64 = SPEECH_BLOCKS as u64 * 100;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            weighted_blocks: [0.0; SPEECH_BLOCKS],
+            weight: KWeight::new(NATIVE_RATE),
+            frames: 0,
+            peak: 0.0,
+            square_sum: 0.0,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.weighted_blocks.fill(0.0);
+        self.weight.reset();
+        self.frames = 0;
+        self.peak = 0.0;
+        self.square_sum = 0.0;
+    }
+
+    pub(crate) fn observe(&mut self, samples: &[f32]) {
+        let remaining = self.weighted_blocks.len() * Self::BLOCK - self.frames;
+        for &sample in samples.iter().take(remaining) {
+            let pcm = f64::from(sample);
+            let weighted = self.weight.apply(pcm);
+            self.peak = self.peak.max(pcm.abs());
+            self.square_sum += pcm * pcm;
+            self.weighted_blocks[self.frames / Self::BLOCK] += weighted * weighted;
+            self.frames += 1;
+        }
+    }
+
+    pub(crate) fn levels(&self) -> Option<SpeechLevels> {
+        // Allow for PTT and callback block alignment around the three-second prompt.
+        if self.frames < (SPEECH_BLOCKS - 2) * Self::BLOCK {
+            return None;
+        }
+        let windows = self.weighted_blocks[..self.frames / Self::BLOCK]
+            .windows(4)
+            .map(|blocks| blocks.iter().sum::<f64>() / (4 * Self::BLOCK) as f64);
+        let mean_at_or_above = |gate| {
+            let (sum, count) = windows
+                .clone()
+                .filter(|energy| *energy >= gate)
+                .fold((0.0, 0_u32), |(sum, count), energy| {
+                    (sum + energy, count + 1)
+                });
+            (count > 0).then(|| sum / f64::from(count))
+        };
+        let absolute_gate = 10_f64.powf((-70.0 + 0.691) / 10.0);
+        let loudness = mean_at_or_above(absolute_gate)
+            .and_then(|mean| mean_at_or_above(absolute_gate.max(mean / 10.0)))
+            .and_then(|energy| logarithmic(energy, 10.0, -0.691));
+        Some(SpeechLevels {
+            peak_dbfs: logarithmic(self.peak, 20.0, 0.0),
+            rms_dbfs: logarithmic(self.square_sum / self.frames as f64, 10.0, 0.0),
+            lufs: loudness,
+        })
+    }
+}
+
 struct Windows {
     rate: u32,
     block: usize,

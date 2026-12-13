@@ -9,17 +9,20 @@ import shutil
 import signal
 import subprocess
 import tempfile
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 REVIEW = "configuration_transaction::tests::http::authenticated_edits_and_receipts_use_the_selected_store"
 MANAGED_CASE = "standalone-managed"
 TERMINAL_CASE = "standalone-managed-phone-progress-terminal"
 MAINTENANCE_CASE = "native-maintenance-session"
+DEVICE_CLAIMS_CASE = "native-commissioning-device-claims"
 CASES = (
     MANAGED_CASE,
     "standalone-private-pending",
     "standalone-operator-dtmf",
+    "standalone-managed-commissioning",
+    "standalone-managed-commissioning-audio-shapes",
     "standalone-managed-asl-activation",
     "standalone-managed-asl-originate",
     "standalone-managed-asl-permanent",
@@ -43,6 +46,7 @@ CASES = (
     "native-private-unowned-mailbox",
     "native-private-wideband-l16",
     "equipment-inventory",
+    DEVICE_CLAIMS_CASE,
     "native-private-outgoing-publication-retry",
     "native-private-auto-attach",
     "native-private-registration-retirement",
@@ -153,15 +157,34 @@ def review(
     standalone: Path,
     *,
     isolated_echo: bool = False,
+    isolated_sa818: bool = False,
     turn_fixture: Path | None = None,
 ) -> int:
-    if isolated_echo and turn_fixture is not None:
+    if sum((isolated_echo, isolated_sa818, turn_fixture is not None)) > 1:
         raise ValueError("native isolated fixture choices are mutually exclusive")
-    isolated = isolated_echo or turn_fixture is not None
+    isolated = isolated_echo or isolated_sa818 or turn_fixture is not None
+    if isolated_sa818:
+        device = Path(os.environ["RPTADV_TEST_SERIAL_DEVICE"])
+        serial_endpoint = device.resolve(strict=True)
+        if (
+            device != Path("/dev/serial/by-id/rptadv-test-sa818")
+            or serial_endpoint != Path("/dev/ttyUSB127")
+            or not serial_endpoint.is_char_device()
+            or not 136 <= os.major(serial_endpoint.stat().st_rdev) < 144
+        ):
+            raise ValueError("isolated SA818 fixture UART required")
     # Use a parent the dropped user can always traverse.
-    with tempfile.TemporaryDirectory(
-        prefix="rptadv-native-review-", dir="/tmp"
-    ) as temporary:
+    with (
+        tempfile.TemporaryDirectory(
+            prefix="rptadv-native-review-", dir="/tmp"
+        ) as temporary,
+        ExitStack() as uart_fixture,
+    ):
+        if isolated_sa818:
+            # A plausible device name alone cannot make a regular file a UART.
+            decoy = Path("/dev/ttyUSB126")
+            with decoy.open("xb"):
+                uart_fixture.callback(decoy.unlink)
         stage = Path(temporary)
         providers = stage / "providers"
         providers.mkdir()
@@ -177,6 +200,9 @@ def review(
             if uid == 0 or gid == 0:
                 user = pwd.getpwnam("nobody")
                 uid, gid = user.pw_uid, user.pw_gid
+            if isolated_sa818:
+                os.chown(serial_endpoint, uid, gid)
+                serial_endpoint.chmod(0o600)
             stage.chmod(0o711)
             os.chown(work, uid, gid)
             privilege = [
@@ -248,6 +274,8 @@ def review(
             statuses = []
             if isolated_echo:
                 cases = ("standalone-managed-direct-echo",)
+            elif isolated_sa818:
+                cases = ("standalone-managed-commissioning-serial",)
             elif turn_fixture is not None:
                 cases = ("standalone-managed-webrtc-receive-only",)
             else:
@@ -263,13 +291,15 @@ def review(
                     case_environment["LLVM_PROFILE_FILE"] = str(
                         work / f"{case}-{Path(template).name}"
                     )
-                if case == "equipment-inventory":
+                if case in ("equipment-inventory", DEVICE_CLAIMS_CASE):
                     previous = environment.get("LD_LIBRARY_PATH")
                     case_environment["LD_LIBRARY_PATH"] = (
                         os.pathsep.join((str(providers), previous))
                         if previous
                         else str(providers)
                     )
+                if case == DEVICE_CLAIMS_CASE:
+                    case_environment["RPTADV_TEST_COMMISSIONING_AUDIO"] = "claims"
                 if case == MANAGED_CASE:
                     case_environment["RPT_ADVANCED_SERVICE_ACTIONS"] = "1"
                 if case == TERMINAL_CASE:
@@ -311,6 +341,11 @@ if __name__ == "__main__":
             "requires RPTADV_TEST_PARENT_NETNS and RPTADV_TEST_ECHO_PROVIDER"
         ),
     )
+    parser.add_argument(
+        "--isolated-sa818",
+        action="store_true",
+        help="run the managed commissioning review with the supplied isolated SA818 UART",
+    )
     arguments = parser.parse_args()
     signal.signal(signal.SIGTERM, terminate)
     reviewer = arguments.reviewer_binary or cargo_reviewer(
@@ -321,5 +356,6 @@ if __name__ == "__main__":
             reviewer.resolve(strict=True),
             arguments.standalone.resolve(strict=True),
             isolated_echo=arguments.isolated_echo,
+            isolated_sa818=arguments.isolated_sa818,
         )
     )

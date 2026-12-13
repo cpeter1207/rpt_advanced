@@ -701,7 +701,7 @@ fn ambiguous_outgoing_hangup_keeps_each_live_call_until_selection_is_exact() {
         let (io, provider) = private_phone_peer_with_call(LOCAL, call_id, generation);
         provider.lock().unwrap().no_async_thread = true;
         let source = if outgoing {
-            host.phone_calls.admit_outgoing(io, now.now_ms, None)
+            host.phone_calls.admit_outgoing(io, now.now_ms, None, None)
         } else {
             host.phone_calls.admit(io, now.now_ms)
         }
@@ -1468,7 +1468,7 @@ fn failed_radio_attachment_keeps_the_call_and_returns_a_private_prompt() {
         provider.lock().unwrap().no_async_thread = true;
         let source = host
             .phone_calls
-            .admit_outgoing(io, now.now_ms, None)
+            .admit_outgoing(io, now.now_ms, None, None)
             .unwrap();
         let reply = host.phone_calls.reply(&source).unwrap();
         host.phone_calls

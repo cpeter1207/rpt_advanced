@@ -21,6 +21,7 @@ def test_standalone_service_runs_as_dedicated_unprivileged_user() -> None:
     service = (ROOT / "debian/rpt-advanced.service").read_text(encoding="utf-8")
     assert "User=rpt-advanced" in service
     assert "Group=rpt-advanced" in service
+    assert "SupplementaryGroups=audio dialout" in service
     assert (
         "ExecStart=/usr/bin/rpt-advanced --foreground /etc/rpt_advanced/rpt_advanced.service.json"
         in service
@@ -142,21 +143,21 @@ def test_standalone_requires_current_radio_adapters() -> None:
         assert f"{runtime} (>= {minimum})" in standalone
 
 
-def test_standalone_package_grants_service_user_cm119_usb_access() -> None:
+def test_standalone_package_grants_service_user_cmedia_usb_access() -> None:
     rules = (ROOT / "debian/rpt-advanced.udev").read_text(encoding="utf-8")
     assert 'ATTR{idVendor}=="0d8c"' in rules
     assert [
         line.split('ATTR{idProduct}=="')[1].split('"')[0]
         for line in rules.splitlines()
         if "ATTR{idProduct}==" in line
-    ] == ["0013", "013c"]
+    ] == ["0012", "0013", "013c"]
     assert 'GROUP="rpt-advanced"' in rules
     assert 'MODE="0660"' in rules
 
     postinst = (ROOT / "debian/rpt-advanced.postinst").read_text(encoding="utf-8")
     assert "udevadm control --reload-rules" in postinst
     assert "udevadm trigger --action=change --subsystem-match=usb" in postinst
-    assert "for product in 0013 013c; do" in postinst
+    assert "for product in 0012 0013 013c; do" in postinst
     assert '--attr-match=idProduct="$product"' in postinst
     assert "udevadm settle --timeout=10" in postinst
 
@@ -228,7 +229,7 @@ if __name__ == "__main__":
         test_debian_install_manifests_are_not_executable_scripts,
         test_standalone_package_does_not_depend_on_asterisk,
         test_standalone_requires_current_radio_adapters,
-        test_standalone_package_grants_service_user_cm119_usb_access,
+        test_standalone_package_grants_service_user_cmedia_usb_access,
         test_asterisk_adapter_is_separately_installable,
         test_standalone_build_profile_omits_asterisk_build_and_adapter,
         test_standalone_check_builds_the_product_before_loading_it,

@@ -91,6 +91,8 @@ pub struct ResolvedNodeSettings {
     pub full_duplex: bool,
     /// Whether completed local DTMF frames are muted.
     pub dtmf_muting: bool,
+    /// Input gain in dB for the local RF DTMF detector.
+    pub dtmf_gain_db: f64,
     /// Local transmitter signaling generated from eligible addressed peer digits.
     pub dtmf_regeneration: ResolvedDtmfRegenerationSettings,
     /// Whether this node records and replays receive bursts after unkey.

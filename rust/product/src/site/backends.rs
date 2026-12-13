@@ -14,8 +14,8 @@ use std::{collections::BTreeSet, ffi::CStr, mem::size_of, path::Path};
 pub mod endpoint;
 
 /// Complete immutable function table plus the executable code it borrows.
-struct Provider<T> {
-    table: T,
+pub(crate) struct Provider<T> {
+    pub(crate) table: T,
     _library: Library,
 }
 
@@ -35,7 +35,11 @@ impl<T: Copy> Provider<T> {
     }
 
     /// Admit only one complete required descriptor prefix; additive tails are harmless.
-    unsafe fn open_sized(path: &Path, name: &[u8], minimum: usize) -> Result<Self, RuntimeError> {
+    pub(crate) unsafe fn open_sized(
+        path: &Path,
+        name: &[u8],
+        minimum: usize,
+    ) -> Result<Self, RuntimeError> {
         unsafe { Self::open_descriptor(path, name, minimum, false) }
     }
 

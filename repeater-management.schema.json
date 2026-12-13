@@ -480,6 +480,11 @@
             "enabled": {
               "type": "boolean",
               "default": false
+            },
+            "unlinked_only": {
+              "type": "boolean",
+              "default": false,
+              "description": "Capture and replay local receive audio only when there are no external links or phone calls."
             }
           },
           "additionalProperties": false
@@ -766,6 +771,19 @@
             },
             "dcs": {
               "$ref": "#/$defs/rxDcs"
+            },
+            "dtmf": {
+              "type": "object",
+              "properties": {
+                "gain_db": {
+                  "type": "number",
+                  "minimum": -30,
+                  "maximum": 30,
+                  "default": 0,
+                  "description": "Input gain in dB for the local RF DTMF detector."
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false

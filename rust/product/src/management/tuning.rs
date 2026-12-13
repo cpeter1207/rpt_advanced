@@ -4,6 +4,21 @@ use rptadv_peer_support::https::{BrowserPrincipal, canonical_validator};
 
 const LIFETIME: Duration = Duration::from_secs(60);
 
+/// Strip the three physical mixer settings before comparing interface configurations.
+fn interface_without_levels(mut configuration: Value) -> Result<Value, Fault> {
+    let fields = configuration.as_object_mut().ok_or(Fault::Invalid)?;
+    if let Some(audio) = fields.get_mut("audio") {
+        let audio = audio.as_object_mut().ok_or(Fault::Invalid)?;
+        for key in ["input_gain_db", "output_a_gain_db", "output_b_gain_db"] {
+            audio.remove(key);
+        }
+        if audio.is_empty() {
+            fields.remove("audio");
+        }
+    }
+    Ok(configuration)
+}
+
 struct Lease {
     session: Id,
     principal: BrowserPrincipal,
@@ -291,6 +306,12 @@ impl<R: Runtime> Backend<R> {
             .read(section, parameters, relative, Some(&saved), live, None)?;
         if validator(&path, &saved.revision, &body) != base_etag {
             return Err(Fault::PreconditionFailed);
+        }
+        if kind == Kind::Interface
+            && interface_without_levels(draft.clone())?
+                != interface_without_levels(body["configuration"].clone())?
+        {
+            return Err(Fault::Invalid);
         }
         let mut graph = Graph::selected(&selected.desired);
         let binding = graph.ensure_section(Scope::Port(port), kind)?;

@@ -4,6 +4,7 @@ use super::{
     ProfileInputs, Runtime,
 };
 use crate::{
+    commissioning::{Input, Interface, PortHardware, Reading, Selection, Settings},
     configuration_private::{Credentials, RetainedCredential},
     host::RadioTicket,
     lifecycle::Engine,
@@ -13,7 +14,7 @@ use rpt_advanced_core::{
     config::resources::{
         candidate::{ResourceBinding, ResourceId, ResourceKind},
         generation::RuntimeConfiguration,
-        profiles::credentials::CredentialSlot,
+        profiles::{credentials::CredentialSlot, radio::RadioPortProfile},
     },
     runtime::RuntimeError,
 };
@@ -145,6 +146,21 @@ impl NativeRuntime {
         }
     }
 
+    fn await_commissioning_retirement<T>(
+        &self,
+        attempt: impl Fn() -> Result<T, RuntimeError>,
+    ) -> Result<T, Fault> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match attempt() {
+                Err(RuntimeError::Busy) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => return result.map_err(fault),
+            }
+        }
+    }
+
     fn poll_preview(
         &self,
         ticket: &crate::host::preview::PreviewTicket,
@@ -202,6 +218,95 @@ impl Runtime for NativeRuntime {
 
     fn user_activity(&self) -> Option<crate::media::ActivityGuard> {
         Some(self.engine.media_activity.begin())
+    }
+
+    fn supports_commissioning(&self) -> bool {
+        self.engine.commissioning_supports_native()
+    }
+
+    fn commissioning_inventory(&self) -> Result<Vec<Interface>, Fault> {
+        self.engine.commissioning_inventory_native().map_err(fault)
+    }
+
+    fn commissioning_bind(&self, selection: &Selection) -> Result<PortHardware, Fault> {
+        self.engine
+            .commissioning_bind_native(selection.clone())
+            .map_err(fault)
+    }
+
+    fn commissioning_open(
+        &self,
+        id: ResourceId,
+        hardware: &PortHardware,
+        settings: &Settings,
+        revision: &str,
+        profile: &RadioPortProfile,
+    ) -> Result<Reading, Fault> {
+        let opened = self.await_commissioning_retirement(|| {
+            self.engine.commissioning_open_native(
+                id,
+                hardware.clone(),
+                settings.clone(),
+                profile.clone(),
+                revision.to_owned(),
+            )
+        });
+        if opened.is_err() {
+            let _ = self.commissioning_close(id);
+        }
+        opened
+    }
+
+    fn commissioning_snapshot(&self, id: ResourceId) -> Result<Reading, Fault> {
+        self.engine.commissioning_snapshot_native(id).map_err(fault)
+    }
+
+    fn commissioning_sa818_devices(&self) -> Vec<String> {
+        self.engine.commissioning_sa818_devices_native()
+    }
+
+    fn commissioning_read_sa818(
+        &self,
+        id: ResourceId,
+        device: &str,
+    ) -> Result<crate::commissioning_sa818::Channel, Fault> {
+        self.await_commissioning_retirement(|| {
+            self.engine
+                .commissioning_check_sa818_native(id, device.to_owned())
+        })?;
+        crate::commissioning_sa818::read(device).map_err(fault)
+    }
+
+    fn commissioning_program_sa818(
+        &self,
+        id: ResourceId,
+        channel: &crate::commissioning_sa818::Channel,
+    ) -> Result<Reading, Fault> {
+        let idle = self
+            .engine
+            .commissioning_prepare_sa818_native(id, channel.device.clone())
+            .map_err(fault)?;
+        crate::commissioning_sa818::program(channel).map_err(fault)?;
+        Ok(idle)
+    }
+
+    fn commissioning_input(
+        &self,
+        id: ResourceId,
+        input: Input,
+        profile: Option<&RadioPortProfile>,
+    ) -> Result<Reading, Fault> {
+        self.engine
+            .commissioning_input_native(id, input, profile.cloned())
+            .map_err(fault)
+    }
+
+    fn commissioning_finish(&self, id: ResourceId) -> Result<PortHardware, Fault> {
+        self.await_commissioning_retirement(|| self.engine.commissioning_finish_native(id))
+    }
+
+    fn commissioning_close(&self, id: ResourceId) -> Result<(), Fault> {
+        self.await_commissioning_retirement(|| self.engine.commissioning_close_native(id))
     }
     #[cfg(test)]
     fn before_final_inspection(&self) {
@@ -404,6 +509,119 @@ fn native_management_distinguishes_invalid_configuration_from_unavailable_hardwa
         Fault::Invalid,
     );
     assert_eq!(fault(RuntimeError::Preparation), Fault::Unavailable);
+}
+
+#[test]
+fn commissioning_serial_commands_fail_after_the_native_owner_retires() {
+    use crate::{
+        commissioning_sa818::{Bandwidth, Channel},
+        fixture::{self, station},
+        lifecycle::tests::{fixture_engine, fixture_stop},
+    };
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    // SAFETY: the linked fixture descriptors and their callbacks are static.
+    let engine = unsafe {
+        fixture_engine(
+            station::prepare(&[], &[]),
+            fixture::host_descriptor(),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let runtime = NativeRuntime::new(engine);
+    let retired = station::LOCAL.parse().unwrap();
+    runtime.commissioning_close(retired).unwrap();
+    let channel = Channel {
+        device: "/dev/serial/by-id/fixture".into(),
+        rx_hz: 446_125_000,
+        offset_hz: 0,
+        bandwidth: Bandwidth::Narrow,
+        squelch: 4,
+        tx_tone: "0000".into(),
+        rx_tone: "0000".into(),
+    };
+    assert_eq!(
+        runtime.commissioning_read_sa818(retired, &channel.device),
+        Err(Fault::Unavailable)
+    );
+    assert!(matches!(
+        runtime.commissioning_program_sa818(retired, &channel),
+        Err(Fault::Unavailable)
+    ));
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[test]
+fn commissioning_native_retirement_times_out_when_the_revision_stays_superseded() {
+    use crate::{
+        commissioning::Capabilities,
+        fixture::{self, station},
+        lifecycle::tests::{fixture_engine, fixture_stop},
+    };
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    let port = station::LOCAL.parse().unwrap();
+    let prepared = station::prepare(
+        &[(station::LOCAL, "fixture", json!({"enabled":false}))],
+        &[(
+            station::LOCAL,
+            ResourceKind::Interface,
+            "",
+            json!({"audio":{"device_identifier":"usb"}}),
+        )],
+    );
+    let profile = prepared.runtime().radio.port(port).unwrap().clone();
+    // SAFETY: the fixture's immutable descriptors remain live throughout the Engine.
+    let engine = unsafe {
+        fixture_engine(
+            prepared,
+            fixture::host_descriptor(),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let runtime = NativeRuntime::new(engine);
+    let revision = runtime.observed().active_revision.unwrap();
+    let stale = format!("{revision}-superseded");
+    let hardware = PortHardware {
+        selected: Interface {
+            id: "usb".into(),
+            label: "Fixture radio".into(),
+            available: true,
+            device_identifier: "usb".into(),
+            serial: None,
+            location: None,
+            audio: None,
+            capabilities: Capabilities::default(),
+            control_pins: Vec::new(),
+            usb_identity: None,
+            presets: Vec::new(),
+            recommended_preset: None,
+            selected_preset: None,
+            control_note: None,
+        },
+        interface: Default::default(),
+        sa818_restore: None,
+    };
+    let opens = fixture::RADIO_OPENS.load(Ordering::Acquire);
+    assert!(matches!(
+        runtime.commissioning_open(port, &hardware, &Settings::default(), &stale, &profile),
+        Err(Fault::Conflict)
+    ));
+    assert_eq!(
+        runtime.observed().active_revision.as_deref(),
+        Some(revision.as_str())
+    );
+    assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+    assert_eq!(fixture_stop(), 0);
 }
 
 #[test]

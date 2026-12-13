@@ -871,6 +871,41 @@ pub(super) fn response_document(route: &Route) -> Value {
 /// Rooted schema with only transitively used reusable definitions.
 pub(super) fn document(route: &Route, create: bool) -> Value {
     let mut schema = match route.target {
+        Target::Commissioning => json!({"oneOf":[
+            {"type":"object","properties":{"existing_port":{"type":"string","format":"uuid"}},
+             "required":["existing_port"],"additionalProperties":false},
+            {"type":"object","properties":{
+                "interface_id":{"type":"string","minLength":1,"maxLength":128},
+                "preset":{"enum":crate::commissioning::PresetId::ALL}},
+             "required":["interface_id"],"additionalProperties":false},
+            {"type":"object","properties":{"manual":{"type":"object","properties":{
+                "backend":{"enum":["alsa","usb"]},"device_identifier":{"type":"string","minLength":1,"maxLength":128}},
+             "required":["backend","device_identifier"],"additionalProperties":false}},
+             "required":["manual"],"additionalProperties":false}
+        ]}),
+        Target::CommissioningSession => json!({"oneOf":[
+            {"type":"object","properties":{"action":{"const":"settings"},"settings":{"type":"object"}},
+             "required":["action","settings"],"additionalProperties":false},
+            {"type":"object","properties":{"action":{"const":"measure"},"kind":{"enum":["noise","cos","squelch","voice","dtmf","dtmf_full","ctcss","receive"]}},
+             "required":["action","kind"],"additionalProperties":false},
+            {"type":"object","properties":{"action":{"const":"test"},"signal":{"enum":["carrier","reference","signaling","verify"]}},
+             "required":["action","signal"],"additionalProperties":false},
+            {"type":"object","properties":{
+                 "action":{"enum":["read_sa818","use_sa818"]},
+                 "device":{"type":"string","minLength":1,"maxLength":512}},
+             "required":["action","device"],"additionalProperties":false},
+            {"type":"object","properties":{"action":{"const":"program_sa818"},"channel":{
+                "type":"object","properties":{"device":{"type":"string","minLength":1,"maxLength":512},
+                    "rx_hz":{"type":"integer","minimum":134000000,"maximum":480000000,"multipleOf":100},
+                    "offset_hz":{"type":"integer","multipleOf":100},"bandwidth":{"enum":["wide","narrow"]},
+                    "squelch":{"type":"integer","minimum":0,"maximum":8},
+                    "rx_tone":{"type":"string","pattern":"^[0-9]{4}$|^[0-7]{3}[NI]$"},
+                    "tx_tone":{"type":"string","pattern":"^[0-9]{4}$|^[0-7]{3}[NI]$"}},
+                 "required":["device","rx_hz","offset_hz","bandwidth","squelch","rx_tone","tx_tone"],"additionalProperties":false}},
+             "required":["action","channel"],"additionalProperties":false},
+            {"type":"object","properties":{"action":{"enum":["stop","keepalive","save"]}},
+             "required":["action"],"additionalProperties":false}
+        ]}),
         Target::WebRtcSessions => json!({
             "type":"object",
             "properties":{"direction":{"enum":["receive_only","transceive"]},"offer":sdp_offer()},

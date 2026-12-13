@@ -119,6 +119,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
         let access = route.target.is_access();
         let mailbox = route.target.is_voice();
         let radio_preview = matches!(route.target, Target::RadioPreview(_));
+        let commissioning = route.target.is_commissioning();
         let speech_voice = matches!(route.target, Target::SpeechVoices | Target::SpeechVoice);
         let mut item = PathItemBuilder::new();
         let parameters: Vec<_> = route
@@ -174,6 +175,9 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
             if route.target.is_radio_preview() {
                 op = op.description(Some("Requires an authorized browser principal. Changes apply temporarily to one live radio and expire automatically."));
             }
+            if commissioning {
+                op = op.description(Some("Requires an authorized browser operator. Each draft reserves one radio interface. Transmit tests have a separate server deadline."));
+            }
             let created_session = name == "POST" && route.target == Target::WebRtcSessions;
             let created_voice = name == "POST" && route.target == Target::SpeechVoices;
             let status_capture =
@@ -185,12 +189,14 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 ("PUT" | "PATCH", _) if speech_voice => "200",
                 ("PUT" | "PATCH", _) if access => "200",
                 ("DELETE", Target::RadioPreview(_)) => "204",
+                ("DELETE", Target::CommissioningSession) => "204",
                 ("GET", _)
                 | (
                     _,
                     Target::Operation
                     | Target::MaintenanceLease
                     | Target::RadioPreview(_)
+                    | Target::CommissioningSession
                     | Target::WebRtcSession
                     | Target::WebRtcCandidates,
                 ) => "200",
@@ -325,6 +331,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 && !access
                 && !matches!(route.target, Target::RadioPreviews(_)))
                 || (radio_preview && matches!(name, "PUT" | "PATCH"))
+                || (commissioning && name != "DELETE")
                 || (speech_voice && name != "DELETE")
                 || (route.target == Target::VoiceMessage && name != "DELETE")
                 || (account_member && name != "DELETE")
@@ -337,6 +344,9 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
             }
             let result = result.build();
             if name == "PUT" && (route.target == Target::MaintenanceLease || radio_preview) {
+                op = op.response("201", result.clone());
+            }
+            if name == "POST" && route.target == Target::CommissioningSession {
                 op = op.response("201", result.clone());
             }
             op = op.response(success, result);
@@ -356,7 +366,8 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                     continue;
                 }
                 if name == "GET"
-                    && !((browser_signaling || radio_preview) && error == Fault::Gone)
+                    && !((browser_signaling || radio_preview || commissioning)
+                        && error == Fault::Gone)
                     && !matches!(
                         error,
                         Fault::Malformed
@@ -423,6 +434,7 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
                 && (!access || account_member)
                 && (!mailbox || route.target == Target::VoiceMessage)
                 && !created_voice
+                && route.target != Target::Commissioning
             {
                 let create = name == "PUT"
                     && (radio_preview

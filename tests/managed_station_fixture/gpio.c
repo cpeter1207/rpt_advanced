@@ -5,6 +5,7 @@
 #include <rptadv_gpio_adapter/rptadv_gpio_adapter.h>
 
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +45,14 @@ static enum rptadv_gpio_result device_probe(const struct rptadv_gpio_device_conf
 {
     *output = identity;
     const char *path = config->usb_port_path;
-    output->present = (strcmp(path, "3-1") == 0 || strcmp(path, "3-1:1.0") == 0)
+    const char *mode = getenv("RPTADV_TEST_COMMISSIONING_AUDIO");
+    const bool alternate = mode && strcmp(mode, "claims") == 0
+        && (strcmp(path, "3-2") == 0 || strcmp(path, "3-2:1.0") == 0);
+    if (alternate) {
+        output->usb_port_numbers[0] = 2;
+        memcpy(output->serial, "DEF", sizeof("DEF"));
+    }
+    output->present = (alternate || strcmp(path, "3-1") == 0 || strcmp(path, "3-1:1.0") == 0)
         && (config->vendor_id == 0 || config->vendor_id == identity.vendor_id)
         && (config->product_id == 0 || config->product_id == identity.product_id);
     return RPTADV_GPIO_OK;
@@ -59,6 +67,15 @@ static enum rptadv_gpio_result device_discover(struct rptadv_gpio_device_list *o
         .returned_device_count = 1,
         .devices = {identity},
     };
+    const char *mode = getenv("RPTADV_TEST_COMMISSIONING_AUDIO");
+    if (mode && (strcmp(mode, "mono") == 0 || strcmp(mode, "claims") == 0)) {
+        /* The audio fixture pairs the second HID only in device-claims mode. */
+        output->matching_device_count = 2;
+        output->returned_device_count = 2;
+        output->devices[1] = identity;
+        output->devices[1].usb_port_numbers[0] = 2;
+        memcpy(output->devices[1].serial, "DEF", sizeof("DEF"));
+    }
     return RPTADV_GPIO_OK;
 }
 

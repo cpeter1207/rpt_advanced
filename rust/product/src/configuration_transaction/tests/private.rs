@@ -683,6 +683,10 @@ fn account_state_is_atomic_and_missing_key_leaves_public_management_readable() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
     let locked = tx.inspect().unwrap();
     assert_eq!(locked.status, StartupStatus::SecretsUnavailable);
+    assert_eq!(
+        locked.require_available_storage(),
+        Err(TransactionError::SecretsUnavailable)
+    );
     assert_eq!(locked.private.state(), SecretsState::Locked);
     assert_eq!(locked.private.configured(id, slot), None);
     assert!(locked.desired.assemble_candidate().is_ok());

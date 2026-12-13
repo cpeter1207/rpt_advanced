@@ -10,6 +10,15 @@ use crate::config::{
 /// Packaged Amy Low voice and recovery default for unavailable legacy voices.
 pub const DEFAULT_SPEECH_VOICE: &str = "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx";
 
+/// Convert the original factory identifier to speech with one Morse alternative.
+pub fn factory_station_identifier_content(content: &str) -> &str {
+    if content == "{ factory-station-callsign-morse }{ $node-callsign }" {
+        "{ $node-callsign }"
+    } else {
+        content
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
     Identifier,
@@ -515,6 +524,9 @@ impl ScopedTelemetry {
             let binding = *binding;
             let error = PublicMessageError::Definition(binding);
             let mut config = settings(name, fields, &self.speech, &self.morse);
+            if family == Family::Identifier && name == "station-id" {
+                config.content = factory_station_identifier_content(&config.content).to_owned();
+            }
             config.message_id = None;
             config.bindings = localized(fields)?.bindings;
             let timing = |key: &str, default: u64| {

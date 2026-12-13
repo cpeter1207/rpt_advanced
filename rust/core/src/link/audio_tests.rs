@@ -758,6 +758,168 @@ fn regeneration_replaces_rf_not_peer_program_or_parrot_capture() {
 }
 
 #[test]
+fn simplex_parrot_discards_local_capture_for_idle_links_and_calls() {
+    use crate::{
+        audio::{PcmRead, PcmStreamReader},
+        controller::PreparedMedia,
+        link::{PhoneAccountId, PhoneCallId, PhoneSource},
+    };
+
+    struct Recording {
+        samples: [f32; 4],
+        cursor: usize,
+    }
+    impl PcmStreamReader for Recording {
+        fn start(&mut self) {
+            self.cursor = 0;
+        }
+
+        fn render(&mut self, output: &mut [f32]) -> PcmRead {
+            let remaining = &self.samples[self.cursor..];
+            let count = output.len().min(remaining.len());
+            output[..count].copy_from_slice(&remaining[..count]);
+            self.cursor += count;
+            if self.cursor == self.samples.len() {
+                PcmRead::FinalSamples(count)
+            } else {
+                PcmRead::Samples(count)
+            }
+        }
+    }
+
+    let input = |signals| FiniteInput {
+        signals,
+        samples: Default::default(),
+    };
+    let output = || LinkAudioQueue::new(32, 4).unwrap().into_endpoints().0;
+    let direct = AudioPeer::new(
+        "200",
+        Mode::MONITOR,
+        input(PeerSignals::new()),
+        output(),
+        4,
+        0,
+    )
+    .unwrap();
+    let phone = PhoneSource::new(
+        PhoneAccountId::new("account").unwrap(),
+        1,
+        PhoneCallId::new([5; 16]).unwrap(),
+        1,
+        5,
+    )
+    .unwrap();
+    let signals = PeerSignals::for_phone(phone.clone());
+    assert!(signals.authenticate_phone());
+    let reply = signals.reply_target();
+    let caller = AudioPeer::for_phone(
+        &phone,
+        &reply,
+        Mode::phone(false),
+        input(signals),
+        output(),
+        4,
+    )
+    .unwrap();
+    let (mut direct, _) = LinkAudio::new(vec![direct], 4).unwrap();
+    let (mut call, _) = LinkAudio::new(vec![caller], 4).unwrap();
+    let phone_activity = Arc::new(crate::link::MediaIsolation::default());
+    let (disconnected, _) = LinkAudio::new(vec![], 4).unwrap();
+    let mut disconnected = disconnected.with_phone_activity(Arc::clone(&phone_activity));
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings {
+            parrot_enabled: true,
+            parrot_unlinked_only: true,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let mut tick = |graph: &mut LinkAudio<FiniteInput>, receiving| {
+        let mut local = [if receiving { 0.25 } else { 0.0 }; 4];
+        assert!(
+            !graph
+                .process(&mut node, receiving, &mut local, SourcePosition::default())
+                .unwrap()
+        );
+        assert_eq!(local, [0.0; 4]);
+    };
+    for external in [&mut direct, &mut call] {
+        tick(&mut disconnected, true);
+        tick(&mut disconnected, false);
+        tick(external, true);
+        tick(external, false);
+        assert!(control.take_parrot_capture().is_none());
+        tick(&mut disconnected, false);
+    }
+    let dialing = phone_activity.hold().unwrap();
+    let incoming = phone_activity.hold().unwrap();
+    tick(&mut disconnected, true);
+    tick(&mut disconnected, false);
+    assert!(control.take_parrot_capture().is_none());
+    drop(dialing);
+    tick(&mut disconnected, true);
+    tick(&mut disconnected, false);
+    assert!(control.take_parrot_capture().is_none());
+    drop(incoming);
+    tick(&mut disconnected, false);
+    tick(&mut disconnected, true);
+    tick(&mut disconnected, false);
+    let capture = control.take_parrot_capture().unwrap();
+    assert_eq!(capture.samples(), &[0.25; 4]);
+    control.recycle_parrot_capture(capture);
+
+    // A phone can be retired before its audio endpoint is reclaimed.
+    call.peers[0].input.signals.end();
+    tick(&mut call, true);
+    tick(&mut call, false);
+    let capture = control.take_parrot_capture().unwrap();
+    assert_eq!(capture.samples(), &[0.25; 4]);
+    control.recycle_parrot_capture(capture);
+
+    let signals = PeerSignals::for_webrtc(uuid::Uuid::from_u128(1));
+    let (writer, mut listener) = LinkAudioQueue::new(32, 4).unwrap().into_endpoints();
+    let observer = AudioPeer::for_application(
+        &signals.reply_target(),
+        false,
+        Arc::new(AtomicBool::new(true)),
+        input(signals),
+        writer,
+        4,
+    )
+    .unwrap();
+    let (mut application, mut dispatcher) = LinkAudio::new(vec![observer], 4).unwrap();
+    tick(&mut application, true);
+    dispatcher.dispatch(1);
+    tick(&mut application, false);
+    dispatcher.dispatch(1);
+    while listener.read_span(&mut [0.0; 4]).is_some() {}
+
+    // The observer is neither an external RF link nor a phone call. It can
+    // remain attached while the station plays the recording locally.
+    let capture = control.take_parrot_capture().unwrap();
+    let samples = capture.samples().try_into().unwrap();
+    control.recycle_parrot_capture(capture);
+    assert!(
+        control.queue_prepared_parrot(PreparedMedia::new_parrot_stream(
+            None,
+            Box::new(Recording { samples, cursor: 0 }),
+        ))
+    );
+    let mut rf = [0.0; 4];
+    assert!(
+        application
+            .process(&mut node, false, &mut rf, SourcePosition::default())
+            .unwrap()
+    );
+    assert_eq!(rf, [0.25; 4]);
+    dispatcher.dispatch(1);
+    assert!(listener.read_span(&mut [0.0; 4]).is_none());
+}
+
+#[test]
 fn isolated_phone_programme_cannot_replay_after_its_claim_ends() {
     use crate::{
         audio::{PcmRead, PcmStreamReader},

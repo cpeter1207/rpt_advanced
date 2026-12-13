@@ -465,11 +465,23 @@ fn commit_rejects_duplicate_and_mismatched_objects_before_publication() {
         assert!(unpublished.iter().all(|path| !path.try_exists().unwrap()));
     }
 
+    assert_eq!(old.require_available_storage(), Ok(()));
+    guard.set_bookkeeping_fault(true);
+    assert_eq!(
+        tx.inspect().unwrap().require_available_storage(),
+        Err(TransactionError::StorageFault)
+    );
+    guard.set_bookkeeping_fault(false);
+
     let tree = fixture.0.join("working");
     let held = fixture.0.join("held-working");
     fs::rename(&tree, &held).unwrap();
     let interrupted = tx.inspect().unwrap();
     assert_eq!(interrupted.status, StartupStatus::StorageFault);
+    assert_eq!(
+        interrupted.require_available_storage(),
+        Err(TransactionError::StorageFault)
+    );
     assert_eq!(interrupted.digest, old.digest);
     assert_eq!(
         submit(&[(site, bytes.as_slice())]),

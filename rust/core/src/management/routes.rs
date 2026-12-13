@@ -55,6 +55,10 @@ pub enum Target {
     RadioPreviews(Kind),
     /// Conditioned preview owned by one operator for the selected radio.
     RadioPreview(Kind),
+    /// Compatible radio interfaces and provisional setup creation.
+    Commissioning,
+    /// One private, time-limited radio commissioning session.
+    CommissioningSession,
     /// Discover or create authenticated WebRTC sessions on a port.
     WebRtcSessions,
     /// Read, renew, restart or close an exact WebRTC session.
@@ -161,6 +165,11 @@ impl Target {
         matches!(self, Self::RadioPreviews(_) | Self::RadioPreview(_))
     }
 
+    /// Whether the route belongs to an isolated radio setup session.
+    pub fn is_commissioning(self) -> bool {
+        matches!(self, Self::Commissioning | Self::CommissioningSession)
+    }
+
     /// Whether the route uses a browser-owned runtime signaling resource.
     pub fn is_webrtc(self) -> bool {
         matches!(
@@ -200,6 +209,7 @@ impl Route {
                 | Target::AccessRoleGroups
                 | Target::ApiKeys
                 | Target::SpeechVoices
+                | Target::Commissioning
                 | Target::VoiceSessions
                 | Target::VoiceDeposits
                 | Target::VoiceAnnouncements
@@ -216,6 +226,7 @@ impl Route {
             ) => MEMBER,
             (_, Target::ApiKey | Target::VoiceSession) => &["GET", "DELETE"],
             (_, Target::WebRtcSession) => &["GET", "PUT", "DELETE"],
+            (_, Target::CommissioningSession) => &["GET", "POST", "DELETE"],
             (Some(View::Effective | View::Status), _) => READ,
             (_, Target::Collection(kind))
                 if path.contains("{port}") && kind.is_shared_equipment() =>
@@ -282,6 +293,24 @@ impl Route {
         }
         actual.next().is_none().then_some(params)
     }
+}
+
+/// Advertise the private setup endpoints only for a runtime with a native owner.
+pub fn commissioning_routes() -> [Route; 2] {
+    [
+        Route::new(
+            "/commissioning/",
+            None,
+            Target::Commissioning,
+            "commissioning",
+        ),
+        Route::new(
+            "/commissioning/{session}/",
+            None,
+            Target::CommissioningSession,
+            "commissioning-session",
+        ),
+    ]
 }
 
 /// Validate the portable Debian login name accepted by account operations.
@@ -559,6 +588,7 @@ pub fn inventory_with_voice(
     }
     if preview {
         for (kind, section) in [
+            (Kind::Interface, "interface"),
             (Kind::RxAudio, "rx/audio"),
             (Kind::TxAudio, "tx/audio"),
             (Kind::RxSignaling, "rx/signaling"),

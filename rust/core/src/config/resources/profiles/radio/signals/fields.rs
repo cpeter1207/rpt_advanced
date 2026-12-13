@@ -115,6 +115,10 @@ pub(in super::super) const RX: Fields = &[
     ("vad", Rule::Object(RX_VAD)),
     ("ctcss", Rule::Object(RX_CTCSS)),
     ("dcs", Rule::Object(RX_DCS)),
+    (
+        "dtmf",
+        Rule::Object(&[("gain_db", Rule::Number(-30.0, 30.0))]),
+    ),
     ("timing", Rule::Object(RX_TIMING)),
 ];
 const TX_PTT_TIMING: Fields = &[

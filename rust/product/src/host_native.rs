@@ -60,6 +60,7 @@ pub(super) struct PhonePolicy {
 pub(crate) struct RadioPlan {
     pub(super) progress: super::phone_progress::Registry,
     pub(super) media_isolation: Arc<rpt_advanced_core::link::MediaIsolation>,
+    pub(super) phone_activity: Arc<rpt_advanced_core::link::MediaIsolation>,
     pub(super) phone: Option<PhonePolicy>,
     pub(crate) station: PreparedStation,
     pub(crate) incoming: PreparedRole,
@@ -126,6 +127,10 @@ impl Host {
         &mut self,
         configuration: &RuntimeConfiguration,
     ) -> Result<RadioTicket, RuntimeError> {
+        self.maintain_commissioning();
+        if self.commissioning.is_some() || self.suspended_setup_port.is_some() {
+            return Err(RuntimeError::Busy);
+        }
         if self.leases.iter().any(|(_, lease)| {
             lease
                 .lock()
@@ -214,6 +219,11 @@ impl Host {
                         .0
                         .get(&id)
                         .map_or_else(Default::default, |prior| Arc::clone(&prior.media_isolation)),
+                    phone_activity: owner
+                        .active
+                        .0
+                        .get(&id)
+                        .map_or_else(Default::default, |prior| Arc::clone(&prior.phone_activity)),
                     phone,
                     station,
                     incoming,

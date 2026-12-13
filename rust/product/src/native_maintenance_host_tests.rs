@@ -301,6 +301,58 @@ fn unsupported_physical_update_uses_handoff_and_later_failure_aborts_the_retaine
 }
 
 #[test]
+fn commissioning_handoff_releases_and_restores_the_same_saved_station() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let calls = Box::new(Mutex::new(Calls::default()));
+    let mut host = Host::fixture_start(
+        configuration("usb", &[]),
+        media(),
+        tracked_services(&calls),
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    let id = LOCAL.parse().unwrap();
+    let session = "5c9bc062-0a2f-4aec-b769-669d05dacc84".parse().unwrap();
+    let saved = host
+        .runtime
+        .modular_configuration()
+        .unwrap()
+        .radio
+        .port(id)
+        .unwrap()
+        .clone();
+    let device = host
+        .leases
+        .iter()
+        .find(|(name, _)| name == LOCAL)
+        .unwrap()
+        .1
+        .clone();
+    let before = device_counts();
+    calls.lock().unwrap().quiesce_pending = true;
+    assert_eq!(
+        host.suspend_setup_port(session, &saved),
+        Err(RuntimeError::Busy)
+    );
+    assert!(device.lock().unwrap().worker.is_some());
+    assert_eq!(host.suspend_setup_port(id, &saved), Err(RuntimeError::Busy));
+    host.suspend_setup_port(session, &saved).unwrap();
+    assert!(device.lock().unwrap().worker.is_none());
+    assert_eq!(device_counts(), (before.0, before.1 + 1));
+    host.resume_setup_port().unwrap();
+    host.resume_setup_port().unwrap();
+    assert!(device.lock().unwrap().worker.is_some());
+    assert_eq!(device_counts(), (before.0 + 1, before.1 + 1));
+    assert_eq!(
+        host.runtime.modular_configuration().unwrap().radio.port(id),
+        Some(&saved)
+    );
+}
+
+#[test]
 fn radio_preview_uses_only_the_retained_station_and_restores_the_saved_binding() {
     use crate::host::preview::Progress;
     let _serial = crate::fixture::LIFECYCLE
@@ -375,6 +427,20 @@ fn radio_preview_uses_only_the_retained_station_and_restores_the_saved_binding()
         host.stage_radio_plans(candidate.runtime()),
         Err(RuntimeError::Busy)
     ));
+    let installed = host
+        .runtime
+        .modular_configuration()
+        .unwrap()
+        .radio
+        .port(port)
+        .unwrap()
+        .clone();
+    let wizard = "7584b98b-85e8-4732-9938-bba123e25b1c".parse().unwrap();
+    assert!(matches!(
+        host.suspend_setup_port(wizard, &installed),
+        Err(RuntimeError::Rejected)
+    ));
+    assert!(host.suspended_setup_port.is_none());
     let ticket = host
         .begin_radio_preview(port, revision.clone(), generation, None)
         .unwrap()
@@ -454,14 +520,24 @@ fn effective_preview_recovery_restores_same_station_before_durable_adoption() {
     let same = configuration("usb", &[]);
     let disabled = stations(&[(LOCAL, "1000", "usb", json!({"enabled":false}))], &[]);
     let link_dsp = configuration("usb", &[(Kind::PeerAudio, "", json!({"input_gain_db":-6}))]);
-    let preview = configuration("usb", &[(Kind::RxAudio, "", json!({"output_gain_db":-6}))]);
+    let dtmf_gain = configuration(
+        "usb",
+        &[(Kind::RxSignaling, "", json!({"dtmf":{"gain_db":6}}))],
+    );
+    let preview = configuration(
+        "usb",
+        &[
+            (Kind::RxAudio, "", json!({"output_gain_db":-6})),
+            (Kind::RxSignaling, "", json!({"dtmf":{"gain_db":0}})),
+        ],
+    );
     calls.lock().unwrap().operations.clear();
     assert!(
         open_preview(&mut host, Some(same.runtime()))
             .unwrap()
             .is_none()
     );
-    for rejected in [&disabled, &link_dsp] {
+    for rejected in [&disabled, &link_dsp, &dtmf_gain] {
         assert!(matches!(
             open_preview(&mut host, Some(rejected.runtime())),
             Err(RuntimeError::Rejected)

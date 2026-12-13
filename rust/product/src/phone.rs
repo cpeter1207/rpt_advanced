@@ -166,6 +166,7 @@ struct Call {
     login_prompt: Option<Arc<LoginPrompt>>,
     attachment: Attachment,
     _isolation: Option<MediaIsolationClaim>,
+    _activity: Option<MediaIsolationClaim>,
     source: PhoneSource,
     signals: std::sync::Arc<PeerSignals>,
     mailbox: Option<CallerMailbox>,
@@ -231,16 +232,26 @@ impl PhoneCalls {
     /// Adopt a validated private handle without starting any ASL/radio media session.
     /// A duplicate is rejected rather than replacing another live call implicitly.
     pub fn admit(&mut self, io: PeerIo, now_ms: u64) -> Result<PhoneSource, Error> {
-        self.admit_call(io, now_ms, false, None)
+        self.admit_incoming(io, now_ms, None)
     }
-    /// Prepare the answered leg for route installation and retain its exact isolation claim.
+    /// Retain the station's call-activity claim through login and transport retirement.
+    pub(crate) fn admit_incoming(
+        &mut self,
+        io: PeerIo,
+        now_ms: u64,
+        activity: Option<MediaIsolationClaim>,
+    ) -> Result<PhoneSource, Error> {
+        self.admit_call(io, now_ms, false, None, activity)
+    }
+    /// Prepare the answered leg for route installation and retain its existing claims.
     pub(crate) fn admit_outgoing(
         &mut self,
         io: PeerIo,
         now_ms: u64,
         isolation: Option<MediaIsolationClaim>,
+        activity: Option<MediaIsolationClaim>,
     ) -> Result<PhoneSource, Error> {
-        self.admit_call(io, now_ms, true, isolation)
+        self.admit_call(io, now_ms, true, isolation, activity)
     }
     fn admit_call(
         &mut self,
@@ -248,6 +259,7 @@ impl PhoneCalls {
         now_ms: u64,
         outgoing: bool,
         isolation: Option<MediaIsolationClaim>,
+        activity: Option<MediaIsolationClaim>,
     ) -> Result<PhoneSource, Error> {
         let call = io.identity().call_id().ok_or(Error::Admission)?;
         let account = io.phone_account().ok_or(Error::Admission)?.clone();
@@ -293,6 +305,7 @@ impl PhoneCalls {
                 Attachment::Detached
             },
             _isolation: isolation,
+            _activity: activity,
             source: source.clone(),
             signals,
             mailbox: None,

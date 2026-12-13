@@ -80,6 +80,18 @@ impl Api {
         })
     }
 
+    pub(super) fn with_commissioning(mut self, available: bool) -> Self {
+        if available {
+            self.routes.extend(
+                routes::commissioning_routes()
+                    .into_iter()
+                    .map(|route| (route.path.clone(), route)),
+            );
+            self.openapi = super::openapi::document(&self.mount, &self.routes);
+        }
+        self
+    }
+
     pub fn lookup<'a, 'b>(&'a self, path: &'b str) -> Result<(&'a Route, Parameters<'b>), Fault> {
         let relative = path.strip_prefix(&self.mount).ok_or(Fault::Missing)?;
         if let Some(r) = self.routes.get(relative).filter(|r| !r.path.contains('{')) {
@@ -169,6 +181,16 @@ impl Api {
     ) -> Result<Value, Fault> {
         let mut links = self.links(relative, &super::schema::name(r, false));
         let mut body = json!({});
+        if r.view == Some(View::Configuration)
+            && p.port.is_some()
+            && r.target == Target::Metadata
+            && self
+                .routes
+                .values()
+                .any(|route| route.target == Target::Commissioning)
+        {
+            links["rpt:commissioning"] = self.href("/commissioning/");
+        }
         if r.view == Some(View::Configuration)
             && p.port.is_some()
             && let Target::Section(kind) = r.target
@@ -306,6 +328,7 @@ impl Api {
                     ("rpt:access-roles", "/access/roles/"),
                     ("rpt:access-role-groups", "/access/role-groups/"),
                     ("rpt:api-keys", "/access/api-keys/"),
+                    ("rpt:commissioning", "/commissioning/"),
                 ] {
                     if self.routes.contains_key(path) {
                         links[rel] = self.href(path);

@@ -1,6 +1,7 @@
 //! Authenticated HAL management of the durable desired state, outside the media plane.
 pub(crate) mod access;
 mod authoring;
+mod commissioning;
 mod devices;
 pub(crate) mod factory_defaults;
 pub(crate) mod graph;
@@ -287,6 +288,80 @@ pub trait Runtime: Send + Sync + 'static {
     /// Whether this host implements acknowledged volatile station updates.
     fn supports_radio_preview(&self) -> bool {
         false
+    }
+    /// Whether the native host can reserve and verify a new radio interface.
+    fn supports_commissioning(&self) -> bool {
+        false
+    }
+    /// Read the verified hardware pair inventory without claiming a device.
+    fn commissioning_inventory(&self) -> Result<Vec<crate::commissioning::Interface>, Fault> {
+        Err(Fault::Unavailable)
+    }
+    /// Resolve a discovered or manual selector to a draft interface configuration.
+    fn commissioning_bind(
+        &self,
+        _selection: &crate::commissioning::Selection,
+    ) -> Result<crate::commissioning::PortHardware, Fault> {
+        Err(Fault::Unavailable)
+    }
+    /// Reserve an unassigned interface using a normally resolved port profile.
+    fn commissioning_open(
+        &self,
+        _id: Id,
+        _hardware: &crate::commissioning::PortHardware,
+        _settings: &crate::commissioning::Settings,
+        _base_revision: &str,
+        _profile: &rpt_advanced_core::config::resources::profiles::radio::RadioPortProfile,
+    ) -> Result<crate::commissioning::Reading, Fault> {
+        Err(Fault::Unavailable)
+    }
+    /// Observe the existing test owner without extending its lease or TX test.
+    fn commissioning_snapshot(&self, _id: Id) -> Result<crate::commissioning::Reading, Fault> {
+        Err(Fault::Unavailable)
+    }
+    /// List local serial ports that are unassigned and available to setup.
+    fn commissioning_sa818_devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Read the complete active SA818 channel from the selected idle interface.
+    fn commissioning_read_sa818(
+        &self,
+        _id: Id,
+        _device: &str,
+    ) -> Result<crate::commissioning_sa818::Channel, Fault> {
+        Err(Fault::Unavailable)
+    }
+    /// Program a complete SA818 channel while the current setup interface is idle.
+    fn commissioning_program_sa818(
+        &self,
+        _id: Id,
+        _channel: &crate::commissioning_sa818::Channel,
+    ) -> Result<crate::commissioning::Reading, Fault> {
+        Err(Fault::Unavailable)
+    }
+    /// Retune the admitted radio during publication after the setup owner releases it.
+    fn commissioning_retune_sa818(
+        &self,
+        channel: &crate::commissioning_sa818::Channel,
+    ) -> Result<(), Fault> {
+        crate::commissioning_sa818::retune(channel).map_err(|_| Fault::Conflict)
+    }
+    /// Execute one operation under the existing native test owner.
+    fn commissioning_input(
+        &self,
+        _id: Id,
+        _input: crate::commissioning::Input,
+        _profile: Option<&rpt_advanced_core::config::resources::profiles::radio::RadioPortProfile>,
+    ) -> Result<crate::commissioning::Reading, Fault> {
+        Err(Fault::Unavailable)
+    }
+    /// Deassert PTT, release the interface and return durable settings for the port.
+    fn commissioning_finish(&self, _id: Id) -> Result<crate::commissioning::PortHardware, Fault> {
+        Err(Fault::Unavailable)
+    }
+    /// Stop and release a provisional interface, restoring temporary changes.
+    fn commissioning_close(&self, _id: Id) -> Result<(), Fault> {
+        Err(Fault::Unavailable)
     }
     /// Apply one same-radio update, or restore the accepted binding with no candidate.
     fn apply_radio_preview(
@@ -651,6 +726,7 @@ struct Backend<R> {
     ledger: RwLock<Option<Arc<operations::Ledger>>>,
     maintenance: std::sync::Mutex<maintenance::Book>,
     tuning: Mutex<tuning::Book>,
+    commissioning: Mutex<commissioning::Book>,
     store: Arc<ManagedStore>,
     key: KeyId,
     inputs: Arc<ProfileInputs>,
@@ -1272,6 +1348,11 @@ impl<R: Runtime> Backend<R> {
             req.respond(reply);
             return;
         }
+        if r.target.is_commissioning() {
+            let session = p.session;
+            self.process_commissioning(req, r, session);
+            return;
+        }
         let progress = self.save_progress.track();
         let result = self.mutate(&req, r, p, relative, &progress);
         match result {
@@ -1583,13 +1664,16 @@ impl<R: Runtime> Coordinator<R> {
         }: ServiceOwners,
     ) -> Result<Self, Fault> {
         let accounts_available = access.is_some();
-        let api = Arc::new(Api::with_service_owners(
-            mount,
-            owner.is_some(),
-            runtime.supports_radio_preview(),
-            accounts_available,
-            accounts_available && voicemail.is_some(),
-        )?);
+        let api = Arc::new(
+            Api::with_service_owners(
+                mount,
+                owner.is_some(),
+                runtime.supports_radio_preview(),
+                accounts_available,
+                accounts_available && voicemail.is_some(),
+            )?
+            .with_commissioning(accounts_available && runtime.supports_commissioning()),
+        );
         let cached = Arc::new(RwLock::new(None));
         let boot = fresh()?;
         let webrtc = owner.map(|transport| {
@@ -1611,6 +1695,7 @@ impl<R: Runtime> Coordinator<R> {
             ledger: RwLock::new(initial),
             maintenance: Default::default(),
             tuning: Default::default(),
+            commissioning: Default::default(),
             store,
             key,
             inputs,
@@ -1647,6 +1732,7 @@ impl<R: Runtime> Coordinator<R> {
                     match recv.recv_timeout(Duration::from_secs(1)) {
                         Ok(WriteRequest::Http(req)) => {
                             let _ = writer.clear_radio_previews(true);
+                            writer.expire_commissioning(false);
                             writer.process(*req);
                         }
                         Ok(WriteRequest::HostReload(reply)) => {
@@ -1659,6 +1745,7 @@ impl<R: Runtime> Coordinator<R> {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             let _ = writer.clear_radio_previews(true);
+                            writer.expire_commissioning(false);
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1666,6 +1753,7 @@ impl<R: Runtime> Coordinator<R> {
                     pending.store(false, std::sync::atomic::Ordering::Release);
                 }
                 let _ = writer.clear_radio_previews(false);
+                writer.expire_commissioning(true);
             })
             .map_err(|_| Fault::Unavailable)?;
         let send = Arc::new(send);
@@ -1892,6 +1980,7 @@ impl<R: Runtime> Coordinator<R> {
                     if route.target.is_access()
                         || route.target.is_webrtc()
                         || route.target.is_voice()
+                        || route.target.is_commissioning()
                         || status_upgrade
                     {
                         return Err(Fault::Forbidden);
@@ -1906,6 +1995,7 @@ impl<R: Runtime> Coordinator<R> {
                     browser_permissions = Some((
                         authority.capabilities(),
                         authority.permits(access::Permission::AccountAdministration, None),
+                        authority.can_commission(),
                     ));
                 }
                 access::browser_actor(&authority).map(Some)
@@ -2029,6 +2119,12 @@ impl<R: Runtime> Coordinator<R> {
             if matches!(route.target, Target::Maintenance | Target::MaintenanceLease) {
                 return self.backend.lease_request(&req, route, params).map(Some);
             }
+            if req.method == Method::GET && route.target.is_commissioning() {
+                return self
+                    .backend
+                    .read_commissioning(&req, route, params)
+                    .map(Some);
+            }
             if req.method != Method::GET {
                 return Ok(None);
             }
@@ -2072,7 +2168,13 @@ impl<R: Runtime> Coordinator<R> {
                     page,
                 )?
             };
-            if let Some((permissions, administers_accounts)) = browser_permissions {
+            if let Some((permissions, administers_accounts, can_commission)) = browser_permissions {
+                if !can_commission {
+                    body["_links"]
+                        .as_object_mut()
+                        .expect("root HAL links")
+                        .remove("rpt:commissioning");
+                }
                 body["permissions"] = permissions;
                 if !administers_accounts {
                     let links = body["_links"].as_object_mut().expect("root HAL links");

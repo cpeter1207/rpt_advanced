@@ -34,11 +34,12 @@ RUST_OUTPUT := $(abspath $(CARGO_TARGET_DIR))/release
 TEST_ENV = LIBRARY_PATH="$(RUST_OUTPUT):$$LIBRARY_PATH" LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH" RPT_ADVANCED_LIBDIR="$(CURDIR)/build"
 NATIVE_REVIEW_TEST := tests/managed_station_fixture/run_reviews.py
 NATIVE_REVIEW_SPEECH := tests/managed_station_fixture/terminal_speech_worker.py
+NATIVE_REVIEW_SERIAL := tests/managed_station_fixture/sa818_peer.py
 MANUALS := README.md QUALITY.md AGENTS.md WISHLIST.md COPYING $(wildcard doc/*.md doc/architecture/*.md doc/architecture/decisions/*.md)
 DIST_FILES := Makefile COPYING AGENTS.md Doxyfile .clang-format .gitignore .github/dependencies.json Cargo.toml Cargo.lock rust-toolchain.toml rust $(LOADER) $(wildcard tests/*.py) tests/radio_fixture.c tests/asterisk_station_fixture.c tests/test_loader.c tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c examples doc debian messages README.md QUALITY.md WISHLIST.md
 DIST_FILES += tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
 DIST_FILES += tests/managed_station_fixture/audio.c tests/managed_station_fixture/gpio.c \
-	$(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH)
+	$(NATIVE_REVIEW_SERIAL) $(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH)
 DIST_FILES += repeater-management.schema.json
 
 .PHONY: all rust-build standalone-build standalone-check standalone-install artifacts quality lint static-analysis docs dependency-boundary product-surface product-abi-check rust-quality rust-check rust-coverage loader-check loader-coverage check coverage install install-check integration dist distcheck platform-verify ci clean
@@ -136,8 +137,8 @@ lint:
 	$(CARGO) fmt --manifest-path rust/sherpa-speech/Cargo.toml -- --check
 	clang-format --dry-run --Werror $(LOADER) $(HEADERS) tests/radio_fixture.c tests/asterisk_station_fixture.c tests/test_loader.c tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c
 	clang-format --dry-run --Werror tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
-	ruff check tests/*.py $(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH)
-	ruff format --check tests/*.py $(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH)
+	ruff check tests/*.py $(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH) $(NATIVE_REVIEW_SERIAL)
+	ruff format --check tests/*.py $(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH) $(NATIVE_REVIEW_SERIAL)
 
 static-analysis: dependency-boundary product-surface
 	# AST_MODULE_INFO is external declaration machinery, not a callable API.
@@ -197,6 +198,11 @@ rust-coverage: | build
 			$(MAKE) -o rust-build CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" coverage-integration || integration_status=$$?; \
 			if [ -n "$${RPTADV_ECHO_COVERAGE_RUNNER:-}" ]; then \
 				sh "$$RPTADV_ECHO_COVERAGE_RUNNER" "$(CARGO)" || integration_status=$$?; \
+			fi; \
+			if [ -n "$${RPTADV_SA818_COVERAGE_RUNNER:-}" ]; then \
+				sh "$$RPTADV_SA818_COVERAGE_RUNNER" "$$reviewer" || integration_status=$$?; \
+			elif [ -n "$${RPTADV_COVERAGE_JOB_CONTAINER:-}" ]; then \
+				echo 'Missing hosted SA818 coverage runner' >&2; integration_status=1; \
 			fi; \
 		fi; \
 		if [ "$$integration_status" -ne 0 ]; then echo "Exporting partial coverage after integration failure" >&2; fi; \

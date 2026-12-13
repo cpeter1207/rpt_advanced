@@ -108,6 +108,10 @@ pub(crate) mod preview;
 #[path = "host_maintenance.rs"]
 mod maintenance;
 
+#[cfg(target_os = "linux")]
+#[path = "host_commissioning.rs"]
+mod commissioning;
+
 struct Lease {
     maintenance: Option<Arc<crate::management::maintenance::Grant>>,
     #[cfg(target_os = "linux")]
@@ -356,6 +360,10 @@ pub struct Host {
     activated_revision: u64,
     #[cfg(target_os = "linux")]
     radio_preparation: native::RadioPreparation,
+    #[cfg(target_os = "linux")]
+    commissioning: Option<commissioning::ProvisionalRadio>,
+    #[cfg(target_os = "linux")]
+    suspended_setup_port: Option<commissioning::SuspendedPort>,
     #[cfg(target_os = "linux")]
     target_selections: Vec<selection::Pending>,
     remote_pending: Vec<remote::Pending>,
@@ -632,7 +640,9 @@ fn prepared(
     #[cfg(target_os = "linux")]
     {
         let StationAudio::Modular(plan) = source;
-        audio = audio.with_media_isolation(&mut dispatcher, Arc::clone(&plan.media_isolation));
+        audio = audio
+            .with_media_isolation(&mut dispatcher, Arc::clone(&plan.media_isolation))
+            .with_phone_activity(Arc::clone(&plan.phone_activity));
     }
     #[cfg(target_os = "linux")]
     let (progress_readers, progress) = match source {
@@ -760,6 +770,10 @@ impl Host {
             activated_revision: 0,
             #[cfg(target_os = "linux")]
             radio_preparation: Default::default(),
+            #[cfg(target_os = "linux")]
+            commissioning: None,
+            #[cfg(target_os = "linux")]
+            suspended_setup_port: None,
             #[cfg(target_os = "linux")]
             target_selections: Vec::new(),
             remote_pending: Vec::new(),
@@ -1076,9 +1090,18 @@ impl Host {
                 io.phone_account().ok_or(RuntimeError::Rejected)?,
                 io.generations().0,
             )?;
+            #[cfg(target_os = "linux")]
+            let activity = self
+                .radio_preparation
+                .active_plan(&local)
+                .ok()
+                .map(|plan| plan.phone_activity.hold().ok_or(RuntimeError::Busy))
+                .transpose()?;
+            #[cfg(not(target_os = "linux"))]
+            let activity = None;
             let source = self
                 .phone_calls
-                .admit(io, clock.now_ms)
+                .admit_incoming(io, clock.now_ms, activity)
                 .map_err(|_| RuntimeError::Rejected)?;
             let reply = self
                 .phone_calls
@@ -2304,6 +2327,8 @@ impl Host {
         self.report_text_failures(clock.now_ms);
         self.advance_sites(clock);
         #[cfg(target_os = "linux")]
+        self.maintain_commissioning();
+        #[cfg(target_os = "linux")]
         self.maintain_speech_cache(clock);
         self.runtime.prepare_messages(clock);
         for (local, lease) in &self.leases {
@@ -2685,6 +2710,8 @@ impl Host {
         #[cfg(target_os = "linux")]
         {
             self.cancel_target_selections();
+            self.close_commissioning()
+                .map_err(|_| "commissioning radio retirement has not completed")?;
             if let Some(warm) = &self.speech_prewarm {
                 warm.request_stop();
             }

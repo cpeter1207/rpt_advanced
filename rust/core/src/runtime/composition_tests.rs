@@ -1580,24 +1580,16 @@ fn media_rejects_a_morse_reference_missing_from_the_playback_catalog() {
 }
 
 #[test]
-fn factory_station_identifier_prepares_morse_then_spoken_callsign() {
+fn station_identifier_has_one_spoken_callsign_and_one_morse_alternative() {
     let (_, messages, _) = projected_telemetry(&[]).unwrap();
-    let recipe = registered_recipe(
-        "{ factory-station-callsign-morse }{ $node-callsign }",
-        &[(
-            "factory-station-callsign-morse",
-            json!({"morse":{"text":"{ $node-callsign }"}}),
-        )],
-    );
+    let recipe = registered_recipe("{ $node-callsign }", &[]);
     for callsign in ["N0ACT", "K9ALT"] {
         let mut values = snapshot();
         values.callsign = callsign.to_owned();
         let p = recipe.prepare(&messages.catalog, &values).unwrap();
-        assert_eq!(p.primary.len(), 2);
-        assert!(p.primary[0].speech.is_none());
-        assert_eq!(p.primary[0].morse.as_ref().unwrap().text.trim(), callsign);
+        assert_eq!(p.primary.len(), 1);
         assert_eq!(
-            p.primary[1]
+            p.primary[0]
                 .speech
                 .as_ref()
                 .unwrap()
@@ -1605,8 +1597,7 @@ fn factory_station_identifier_prepares_morse_then_spoken_callsign() {
                 .trim_matches(['\u{2066}', '\u{2069}']),
             spelled(callsign)
         );
-        // Existing receive interruption replaces each segment with its Morse equivalent.
-        assert_eq!(p.morse.len(), 2);
-        assert!(p.morse.iter().all(|m| m.text.trim() == callsign));
+        assert_eq!(p.morse.len(), 1);
+        assert_eq!(p.morse[0].text.trim(), callsign);
     }
 }

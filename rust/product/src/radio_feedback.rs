@@ -13,7 +13,8 @@ pub(crate) struct PhysicalTransmit {
     pub(crate) observed: Option<bool>,
 }
 
-fn bit(value: u32) -> Option<bool> {
+/// Decode a native flag that can report an unavailable value.
+pub(crate) fn bit(value: u32) -> Option<bool> {
     match value {
         0 => Some(false),
         1 => Some(true),
@@ -55,27 +56,42 @@ impl PhysicalTransmit {
     /// # Safety
     /// A non-null pointer lends a readable SDK size/version and its advertised storage.
     pub(crate) unsafe fn read(message: *const abi::UrpRadioFeedback, at_ms: u64) -> Option<Self> {
-        const PHYSICAL: usize = offset_of!(abi::UrpRadioFeedback, programme_buffering);
-        if message.is_null() {
-            return None;
-        }
-        // SAFETY: a conforming provider lends the size/version prefix on each callback.
-        let [size, version] = unsafe { message.cast::<[u32; 2]>().read_unaligned() };
-        if (size as usize) < PHYSICAL || version != abi::URP_RADIO_FEEDBACK_ABI_VERSION {
-            return None;
-        }
-        // SAFETY: the flat SDK record is scalar-only. Read exactly the verified prefix.
-        let mut feedback: abi::UrpRadioFeedback = unsafe { std::mem::zeroed() };
-        unsafe {
-            ptr::copy_nonoverlapping(
-                message.cast::<u8>(),
-                ptr::from_mut(&mut feedback).cast(),
-                PHYSICAL,
-            );
-        }
-        if feedback.generation_id == 0 {
-            return None;
-        }
+        // SAFETY: the caller lends the complete advertised wire prefix.
+        let feedback = unsafe { physical_prefix(message) }?;
+        Some(Self::from_feedback(&feedback, at_ms))
+    }
+
+    /// Check whether commissioning can begin a new explicitly requested test.
+    ///
+    /// CM119 reports completed GPIO service without a request ID. It qualifies
+    /// idle admission only with a fresh, idle software request and render, and
+    /// it is never exposed as request-correlated service or electrical readback.
+    ///
+    /// # Safety
+    /// A non-null pointer lends a readable SDK size/version and its advertised storage.
+    pub(crate) unsafe fn read_commissioning(
+        message: *const abi::UrpRadioFeedback,
+        at_ms: u64,
+        allow_cached_gpio: bool,
+    ) -> (Option<Self>, bool) {
+        // SAFETY: the caller lends the complete advertised wire prefix.
+        let Some(feedback) = (unsafe { physical_prefix(message) }) else {
+            return (None, false);
+        };
+        let observation = Self::from_feedback(&feedback, at_ms);
+        let cached_gpio_idle = allow_cached_gpio
+            && feedback.flags & abi::URP_RADIO_FEEDBACK_SERVICE_VALID != 0
+            && feedback.service_generation == feedback.generation_id
+            && feedback.service_request_id == 0
+            && feedback.serviced_ptt == 0;
+        let ready = feedback.requested_ptt == 0
+            && observation.rendered == Some(false)
+            && observation.observed != Some(true)
+            && (observation.serviced == Some(false) || cached_gpio_idle);
+        (Some(observation), ready)
+    }
+
+    fn from_feedback(feedback: &abi::UrpRadioFeedback, at_ms: u64) -> Self {
         let active = |flag: u32| feedback.flags & flag != 0;
         let valid_request =
             active(abi::URP_RADIO_FEEDBACK_REQUEST_VALID) && feedback.request_id != 0;
@@ -98,13 +114,36 @@ impl PhysicalTransmit {
                 == Some(feedback.acquisition_age_frames))
         .then(|| bit(feedback.observed_ptt))
         .flatten();
-        Some(Self {
+        Self {
             at_ms,
             rendered,
             serviced,
             observed,
-        })
+        }
     }
+}
+
+/// SAFETY: a non-null pointer lends the advertised record prefix.
+unsafe fn physical_prefix(message: *const abi::UrpRadioFeedback) -> Option<abi::UrpRadioFeedback> {
+    const PHYSICAL: usize = offset_of!(abi::UrpRadioFeedback, programme_buffering);
+    if message.is_null() {
+        return None;
+    }
+    // SAFETY: a conforming provider lends the size and ABI version on each callback.
+    let [size, version] = unsafe { message.cast::<[u32; 2]>().read_unaligned() };
+    if (size as usize) < PHYSICAL || version != abi::URP_RADIO_FEEDBACK_ABI_VERSION {
+        return None;
+    }
+    // SAFETY: the flat SDK record is scalar-only. Read exactly the verified prefix.
+    let mut feedback: abi::UrpRadioFeedback = unsafe { std::mem::zeroed() };
+    unsafe {
+        ptr::copy_nonoverlapping(
+            message.cast::<u8>(),
+            ptr::from_mut(&mut feedback).cast(),
+            PHYSICAL,
+        );
+    }
+    (feedback.generation_id != 0).then_some(feedback)
 }
 
 /// Latest normalized peak and RMS copied from the physical provider's audio block.
@@ -228,6 +267,58 @@ mod tests {
         wire.rendered_ptt = 1;
         wire.serviced_ptt = 1;
         wire
+    }
+
+    #[test]
+    fn commissioning_admits_completed_idle_cm119_service_without_claiming_readback() {
+        let mut wire = transmit_feedback();
+        wire.flags &=
+            !(abi::URP_RADIO_FEEDBACK_READBACK_VALID | abi::URP_RADIO_FEEDBACK_ACQUISITION_VALID);
+        wire.service_request_id = 0;
+        wire.rendered_ptt = 0;
+        wire.serviced_ptt = 0;
+        let read = |wire: &abi::UrpRadioFeedback, allow_cached_gpio| {
+            // SAFETY: the initialized fixture lends a complete released prefix.
+            unsafe { PhysicalTransmit::read_commissioning(wire, 20, allow_cached_gpio) }
+        };
+        // SAFETY: the provider can report that no feedback record is available yet.
+        assert_eq!(
+            unsafe { PhysicalTransmit::read_commissioning(ptr::null(), 20, true) },
+            (None, false)
+        );
+        wire.flags &= !abi::URP_RADIO_FEEDBACK_SERVICE_VALID;
+        let (rendered_only, idle) = read(&wire, true);
+        assert_eq!(rendered_only.unwrap().rendered, Some(false));
+        assert!(
+            !idle,
+            "an idle render does not confirm completed GPIO service"
+        );
+        wire.flags |= abi::URP_RADIO_FEEDBACK_SERVICE_VALID;
+        let (observed, idle) = read(&wire, true);
+        assert!(idle);
+        assert_eq!(observed.unwrap().serviced, None);
+        assert_eq!(observed.unwrap().observed, None);
+        assert!(!read(&wire, false).1);
+        wire.requested_ptt = 1;
+        assert!(!read(&wire, true).1);
+        wire.requested_ptt = 0;
+        wire.rendered_ptt = 1;
+        assert!(!read(&wire, true).1);
+        wire.rendered_ptt = 0;
+        wire.serviced_ptt = 1;
+        assert!(!read(&wire, true).1);
+        wire.serviced_ptt = 0;
+        wire.service_generation -= 1;
+        assert!(!read(&wire, true).1);
+        wire.service_generation += 1;
+        wire.service_request_id = wire.request_id - 1;
+        assert!(!read(&wire, true).1);
+        wire.service_request_id = wire.request_id;
+        assert!(read(&wire, false).1);
+        wire.flags |=
+            abi::URP_RADIO_FEEDBACK_READBACK_VALID | abi::URP_RADIO_FEEDBACK_ACQUISITION_VALID;
+        wire.observed_ptt = 1;
+        assert!(!read(&wire, true).1);
     }
 
     #[test]

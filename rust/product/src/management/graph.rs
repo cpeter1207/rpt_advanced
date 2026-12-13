@@ -18,19 +18,24 @@ use std::{
 
 pub(crate) fn fresh() -> Result<Id, Fault> {
     #[cfg(test)]
-    if let Some(id) = NEXT_TEST_ID.take() {
-        return Ok(id);
+    if let Some(result) = NEXT_TEST_ID.take() {
+        return result;
     }
     new_identity().map(Id::from).map_err(|_| Fault::Storage)
 }
 
 #[cfg(test)]
 thread_local! {
-    static NEXT_TEST_ID: std::cell::Cell<Option<Id>> = const { std::cell::Cell::new(None) };
+    static NEXT_TEST_ID: std::cell::Cell<Option<Result<Id, Fault>>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 pub(in crate::management) fn with_next_test_id<T>(id: Id, run: impl FnOnce() -> T) -> T {
+    with_next_test_identity(Ok(id), run)
+}
+
+#[cfg(test)]
+fn with_next_test_identity<T>(result: Result<Id, Fault>, run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -38,9 +43,14 @@ pub(in crate::management) fn with_next_test_id<T>(id: Id, run: impl FnOnce() -> 
         }
     }
     assert!(NEXT_TEST_ID.get().is_none());
-    NEXT_TEST_ID.set(Some(id));
+    NEXT_TEST_ID.set(Some(result));
     let _reset = Reset;
     run()
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_test_identity() {
+    assert!(NEXT_TEST_ID.replace(Some(Err(Fault::Storage))).is_none());
 }
 
 struct Row<'a> {
@@ -158,7 +168,7 @@ impl<'a> Graph<'a> {
         self.slot(scope, kind).map(|b| b.id).into_iter().collect()
     }
 
-    fn slot(&self, scope: Scope, kind: Kind) -> Option<Binding> {
+    pub(super) fn slot(&self, scope: Scope, kind: Kind) -> Option<Binding> {
         self.rows
             .values()
             .map(|row| row.binding)
@@ -202,19 +212,7 @@ impl<'a> Graph<'a> {
         }
         if kind == Kind::Metadata {
             let key = key.ok_or(Fault::Invalid)?;
-            if self.ports.iter().any(|(_, existing)| *existing == key) {
-                return Err(Fault::Conflict);
-            }
-            let id = fresh()?;
-            let scope = Scope::Port(id);
-            let binding = self.insert(Binding { id, scope, kind })?;
-            self.ports.push((id, key));
-            for ordinary in
-                Kind::catalog().filter(|k| *k != Kind::Metadata && !k.has_optional_presence())
-            {
-                self.ensure_section(scope, ordinary)?;
-            }
-            return Ok(binding);
+            return self.create_port(key, None);
         }
         if kind.is_named() {
             let key = key.ok_or(Fault::Invalid)?;
@@ -244,13 +242,38 @@ impl<'a> Graph<'a> {
         Ok(binding)
     }
 
-    /// Seed the selected portable radio settings within the new port's creation transaction.
+    /// Reserve the same port identity in each draft and in final adoption.
+    pub(super) fn create_port(
+        &mut self,
+        key: PortKey,
+        reserved: Option<Id>,
+    ) -> Result<Binding, Fault> {
+        if self.ports.iter().any(|(_, existing)| *existing == key) {
+            return Err(Fault::Conflict);
+        }
+        let id = reserved.map_or_else(fresh, Ok)?;
+        let scope = Scope::Port(id);
+        let binding = self.insert(Binding {
+            id,
+            scope,
+            kind: Kind::Metadata,
+        })?;
+        self.ports.push((id, key));
+        for ordinary in
+            Kind::catalog().filter(|kind| *kind != Kind::Metadata && !kind.has_optional_presence())
+        {
+            self.ensure_section(scope, ordinary)?;
+        }
+        Ok(binding)
+    }
+
+    /// Seed the portable settings and return the same catalog for any setup overrides.
     pub(super) fn seed_port(
         &mut self,
         scope: Scope,
         profile: super::factory_defaults::PortProfile,
         has_callsign: bool,
-    ) -> Result<(), Fault> {
+    ) -> Result<super::factory_defaults::Catalog, Fault> {
         use super::factory_defaults as defaults;
         let catalog = defaults::Catalog::load().ok_or(Fault::Unavailable)?;
         for (kind, fields) in profile.sections(&catalog) {
@@ -258,25 +281,15 @@ impl<'a> Graph<'a> {
             self.replace(binding, fields)?;
         }
         let site = Scope::Site(self.site);
-        let morse_key = "factory-station-callsign-morse";
         if has_callsign
             && self.members(site, Kind::Identifier).is_empty()
-            && !self.members.iter().any(|(id, key)| {
-                let b = self.rows[id].binding;
-                b.kind == Kind::Message && b.scope == site && key.as_str() == morse_key
-            })
-            && let Some([morse, mut station]) = catalog.station_identifier()
+            && let Some(mut station) = catalog.station_identifier()
         {
             defaults::new_member(&catalog, Kind::Identifier, &mut station);
-            for (kind, key, fields) in [
-                (Kind::Message, morse_key, morse),
-                (Kind::Identifier, "station-id", station),
-            ] {
-                let binding = self.create(scope, kind, Some(PortKey::new(key)))?;
-                self.replace(binding, fields)?;
-            }
+            let binding = self.create(scope, Kind::Identifier, Some(PortKey::new("station-id")))?;
+            self.replace(binding, station)?;
         }
-        Ok(())
+        Ok(catalog)
     }
 
     /// Keep a legacy multiport site enabled when its port count stops implying the mode.
@@ -394,6 +407,18 @@ impl<'a> Graph<'a> {
             row.envelope = Some(Cow::Owned(bytes));
         }
         Ok(())
+    }
+
+    pub(super) fn section_fields(&self, binding: Binding) -> Result<Map<String, Value>, Fault> {
+        let row = self.rows.get(&binding.id).ok_or(Fault::Missing)?;
+        let Some(bytes) = row.envelope.as_deref() else {
+            return Ok(Map::new());
+        };
+        let value = rptadv_json::decode_value(bytes).map_err(|_| Fault::Invalid)?;
+        value["configuration"]
+            .as_object()
+            .cloned()
+            .ok_or(Fault::Invalid)
     }
 
     /// Move pre-rename physical selectors into their new persisted vocabulary.
@@ -596,6 +621,590 @@ mod factory_profile_tests {
     use super::*;
 
     #[test]
+    fn commissioning_profiles_use_the_reserved_id_and_resolve_both_audio_paths() {
+        use crate::commissioning::{
+            CosSource, CtcssSource, Mode, Settings, ToneFamily, ToneOutput,
+        };
+        use rpt_advanced_core::config::resources::profiles::radio::{
+            DuplexMode, OutputRoute, SignalSource,
+        };
+        let site = fresh().unwrap();
+        let mut graph = Graph {
+            site,
+            ports: Vec::new(),
+            members: Vec::new(),
+            rows: BTreeMap::new(),
+        };
+        let metadata = graph
+            .insert(Binding {
+                id: site,
+                scope: Scope::Site(site),
+                kind: Kind::Metadata,
+            })
+            .unwrap();
+        assert!(graph.section_fields(metadata).unwrap().is_empty());
+        graph
+            .replace(
+                metadata,
+                json!({"name":"Repeater","inherit_from":null})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        let id = fresh().unwrap();
+        let hardware = crate::management::commissioning::fixture_hardware();
+        let settings = Settings {
+            name: "Hilltop repeater".into(),
+            callsign: "n0call".into(),
+            mode: Mode::Repeater,
+            tone_family: ToneFamily::Ctcss,
+            rx_tone_enabled: true,
+            tx_tone_enabled: true,
+            tone_output: ToneOutput::B,
+            cos_source: CosSource::Hardware,
+            cos_pin: Some("3".into()),
+            cos_inverted: true,
+            rx_ctcss_source: CtcssSource::External,
+            rx_ctcss_inverted: false,
+            deemphasis: false,
+            squelch_level: 844,
+            rx_gain_db: -2.0,
+            dtmf_gain_db: 3.0,
+            ctcss_gain_db: 4.0,
+            ptt_pin: Some("4".into()),
+            ..Settings::default()
+        };
+        crate::management::commissioning::stage_sections(
+            &mut graph, id, &settings, &hardware, None,
+        )
+        .unwrap();
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let candidate = graph.assemble(&manifest).unwrap();
+        let profiles = candidate.resolve_radio_profiles().unwrap();
+        let profile = profiles.port(id).unwrap();
+        assert_eq!(profile.metadata.callsign, "N0CALL");
+        assert_eq!(profile.interface.audio.device_identifier, "1-1");
+        assert_eq!(profile.general.duplex_mode, DuplexMode::Full);
+        assert_eq!(profile.signals.tx.ptt.source, SignalSource::SoundChipGpio);
+        assert_eq!(
+            profile.tx_audio.routes,
+            [OutputRoute::Voice, OutputRoute::Tone]
+        );
+        assert!(!profile.rx_audio.deemphasis.enabled);
+        assert_eq!(profile.rx_audio.input_gain_db, -2.0);
+        assert_eq!(profile.signals.rx.squelch.level, 844);
+        assert_eq!(profile.signals.rx.squelch.binding.pins.len(), 1);
+        assert!(profile.signals.rx.squelch.binding.inverted);
+        assert!(profile.signals.rx.ctcss.binding.pins.is_empty());
+        assert!(!profile.signals.rx.ctcss.binding.inverted);
+        assert_eq!(profile.signals.rx.dtmf_gain_db, 3.0);
+        assert_eq!(profile.signals.rx.ctcss.gain_db, 4.0);
+        assert!(profile.signals.tx.ctcss.enabled);
+        assert!(!profile.signals.tx.dcs.enabled);
+        assert!(profile.processing.voice_telemetry.is_some());
+        let repeater =
+            crate::management::commissioning::seed_existing(&mut Settings::default(), profile);
+        assert_eq!(repeater.settings.mode, Mode::Repeater);
+        assert_eq!(repeater.settings.tone_output, ToneOutput::B);
+        assert!(
+            candidate
+                .registry()
+                .port_keys()
+                .any(|(key, port)| port == id && key.as_str().starts_with("hilltop-repeater-"))
+        );
+
+        let scope = Scope::Port(id);
+        let general = graph.slot(scope, Kind::Radio).unwrap();
+        let mut station = graph.section_fields(general).unwrap();
+        station.remove("duplex_mode");
+        station.insert(
+            "parrot".into(),
+            json!({"enabled":true,"unlinked_only":false}),
+        );
+        graph.replace(general, station.clone()).unwrap();
+
+        let signal = graph.slot(scope, Kind::RxSignaling).unwrap();
+        let mut rx = graph.section_fields(signal).unwrap();
+        rx.insert("vad".into(), json!({"enabled":true}));
+        graph.replace(signal, rx.clone()).unwrap();
+
+        let audio = graph.slot(scope, Kind::TxAudio).unwrap();
+        let mut tx = graph.section_fields(audio).unwrap();
+        tx.insert("output_a_assignment".into(), json!("disabled"));
+        tx.insert("output_b_assignment".into(), json!("voice"));
+        tx.insert(
+            "processing".into(),
+            json!({"peak_limiter":{"enabled":false,"ceiling_dbfs":-7.0}}),
+        );
+        graph.replace(audio, tx.clone()).unwrap();
+
+        let tx_signaling = graph.slot(scope, Kind::TxSignaling).unwrap();
+        let mut signal_fields = graph.section_fields(tx_signaling).unwrap();
+        signal_fields.get_mut("ctcss").unwrap()["enabled"] = json!(false);
+        graph.replace(tx_signaling, signal_fields).unwrap();
+
+        let interface = graph.slot(scope, Kind::Interface).unwrap();
+        let mut binding = graph.section_fields(interface).unwrap();
+        binding.get_mut("audio").unwrap()["device_identifier"] = json!("1-3");
+        graph.replace(interface, binding.clone()).unwrap();
+
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let candidate = graph.assemble(&manifest).unwrap();
+        let profiles = candidate.resolve_radio_profiles().unwrap();
+        let initial = crate::management::commissioning::seed_existing(
+            &mut Settings::default(),
+            profiles.port(id).unwrap(),
+        );
+        assert_eq!(initial.settings.mode, Mode::Simplex);
+        assert_eq!(initial.settings.tone_output, ToneOutput::Shared);
+        let settings = Settings {
+            rx_gain_db: -1.0,
+            ..initial.settings.clone()
+        };
+        let mut hardware = hardware;
+        hardware.interface.get_mut("audio").unwrap()["output_a_gain_db"] = json!(-3.0);
+        let stage_mixer = |graph: &mut Graph<'_>| {
+            crate::management::commissioning::stage_sections(
+                graph,
+                id,
+                &settings,
+                &hardware,
+                Some(&initial),
+            )
+        };
+        assert_eq!(
+            with_next_test_identity(Err(Fault::Storage), || stage_mixer(&mut graph)),
+            Err(Fault::Storage)
+        );
+        assert!(
+            graph
+                .manifest(fresh().unwrap())
+                .unwrap()
+                .same_configuration(&manifest)
+        );
+        assert_eq!(graph.section_fields(interface).unwrap(), binding);
+        stage_mixer(&mut graph).unwrap();
+        assert_eq!(graph.section_fields(general).unwrap(), station);
+        assert_eq!(graph.section_fields(signal).unwrap(), rx);
+        assert_eq!(graph.section_fields(audio).unwrap(), tx);
+        binding.get_mut("audio").unwrap()["output_a_gain_db"] = json!(-3.0);
+        assert_eq!(graph.section_fields(interface).unwrap(), binding);
+        let mut incomplete_hardware = hardware.clone();
+        incomplete_hardware
+            .interface
+            .insert("audio".into(), Value::Null);
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &settings,
+            &incomplete_hardware,
+            Some(&initial),
+        )
+        .unwrap();
+        assert_eq!(graph.section_fields(interface).unwrap(), binding);
+        let rx_audio = graph.slot(scope, Kind::RxAudio).unwrap();
+        assert_eq!(
+            graph.section_fields(rx_audio).unwrap()["input_gain_db"],
+            -1.0
+        );
+
+        let mut settings = settings;
+        settings.set_tone_families(settings.receive_tone_family(), ToneFamily::Ctcss);
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &settings,
+            &hardware,
+            Some(&initial),
+        )
+        .unwrap();
+        tx.insert("output_b_assignment".into(), json!("composite"));
+        assert_eq!(graph.section_fields(audio).unwrap(), tx);
+
+        settings.mode = Mode::SimplexRepeater;
+        settings.tone_output = ToneOutput::A;
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &settings,
+            &hardware,
+            Some(&initial),
+        )
+        .unwrap();
+        station.insert(
+            "parrot".into(),
+            json!({"enabled":true,"unlinked_only":true}),
+        );
+        assert_eq!(graph.section_fields(general).unwrap(), station);
+        tx.insert("output_a_assignment".into(), json!("tone"));
+        tx.insert("output_b_assignment".into(), json!("voice"));
+        assert_eq!(graph.section_fields(audio).unwrap(), tx);
+
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let candidate = graph.assemble(&manifest).unwrap();
+        let profiles = candidate.resolve_radio_profiles().unwrap();
+        let simplex_repeater = crate::management::commissioning::seed_existing(
+            &mut Settings::default(),
+            profiles.port(id).unwrap(),
+        );
+        assert_eq!(simplex_repeater.settings.mode, Mode::SimplexRepeater);
+        assert_eq!(simplex_repeater.settings.tone_output, ToneOutput::A);
+        let mut settings = Settings {
+            mode: Mode::Simplex,
+            cos_pin: None,
+            ptt_pin: None,
+            tx_dcs_code: "023I".into(),
+            tx_signaling_level_dbfs: -25.0,
+            ..simplex_repeater.settings.clone()
+        };
+        settings.set_tone_families(settings.receive_tone_family(), ToneFamily::Dcs);
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &settings,
+            &hardware,
+            Some(&simplex_repeater),
+        )
+        .unwrap();
+        let new_radio = graph.section_fields(general).unwrap();
+        assert_eq!(
+            new_radio["parrot"],
+            json!({"enabled":false,"unlinked_only":false})
+        );
+        let new_rx = graph.section_fields(signal).unwrap();
+        assert_eq!(new_rx["squelch"]["pin"], json!([]));
+        let new_tx = graph.section_fields(tx_signaling).unwrap();
+        assert_eq!(new_tx["ptt"]["pin"], json!([]));
+        assert_eq!(new_tx["dcs"]["level_dbfs"], -25.0);
+        assert_ne!(new_tx["ctcss"]["level_dbfs"], -25.0);
+
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let candidate = graph.assemble(&manifest).unwrap();
+        let profiles = candidate.resolve_radio_profiles().unwrap();
+        let dcs = crate::management::commissioning::seed_existing(
+            &mut Settings::default(),
+            profiles.port(id).unwrap(),
+        );
+        assert_eq!(dcs.settings.transmit_tone_family(), ToneFamily::Dcs);
+        assert_eq!(dcs.settings.tx_signaling_level_dbfs, -25.0);
+        assert_eq!(dcs.settings.tx_dcs_code, "023I");
+        let refined = Settings {
+            tx_signaling_level_dbfs: -23.0,
+            rx_ctcss_source: CtcssSource::Dsp,
+            callsign: "W1XYZ".into(),
+            ..dcs.settings.clone()
+        };
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &refined,
+            &hardware,
+            Some(&dcs),
+        )
+        .unwrap();
+        let refined_tx = graph.section_fields(tx_signaling).unwrap();
+        assert_eq!(refined_tx["dcs"]["level_dbfs"], -23.0);
+        assert_eq!(refined_tx["ctcss"], new_tx["ctcss"]);
+        let refined_rx = graph.section_fields(signal).unwrap();
+        assert_eq!(refined_rx["ctcss"]["source"], "dsp");
+        assert_eq!(
+            refined_rx["ctcss"]["tones_hz"],
+            json!([refined.rx_ctcss_hz])
+        );
+        let metadata = graph.slot(scope, Kind::Metadata).unwrap();
+        assert_eq!(graph.section_fields(metadata).unwrap()["callsign"], "W1XYZ");
+
+        let duplex = Settings {
+            mode: Mode::Repeater,
+            ..dcs.settings.clone()
+        };
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &duplex,
+            &hardware,
+            Some(&dcs),
+        )
+        .unwrap();
+        assert_eq!(
+            graph.section_fields(general).unwrap()["duplex_mode"],
+            "full"
+        );
+        let simplex = Settings {
+            mode: Mode::Simplex,
+            ..repeater.settings.clone()
+        };
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &simplex,
+            &hardware,
+            Some(&repeater),
+        )
+        .unwrap();
+        assert_eq!(
+            graph.section_fields(general).unwrap()["duplex_mode"],
+            "half"
+        );
+
+        let fresh_port = fresh().unwrap();
+        assert!(matches!(
+            crate::management::commissioning::stage_sections(
+                &mut graph,
+                fresh_port,
+                &settings,
+                &hardware,
+                Some(&repeater),
+            ),
+            Err(Fault::Conflict)
+        ));
+        let simplex_repeater = Settings {
+            name: "".into(),
+            mode: Mode::SimplexRepeater,
+            ..settings
+        };
+        assert!(matches!(
+            crate::management::commissioning::stage_sections(
+                &mut graph,
+                id,
+                &simplex_repeater,
+                &hardware,
+                None,
+            ),
+            Err(Fault::Conflict)
+        ));
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            fresh_port,
+            &simplex_repeater,
+            &hardware,
+            None,
+        )
+        .unwrap();
+        let fresh_scope = Scope::Port(fresh_port);
+        let general = graph.slot(fresh_scope, Kind::Radio).unwrap();
+        let metadata = graph.slot(fresh_scope, Kind::Metadata).unwrap();
+        assert_eq!(
+            graph.section_fields(general).unwrap()["parrot"],
+            json!({"enabled":true,"unlinked_only":true})
+        );
+        assert_eq!(
+            graph.section_fields(metadata).unwrap()["name"],
+            "Radio setup"
+        );
+
+        let missing_catalog = std::env::temp_dir().join(fresh().unwrap().to_string());
+        let result =
+            super::super::factory_defaults::with_test_catalog_path(&missing_catalog, || {
+                crate::management::commissioning::stage_sections(
+                    &mut graph,
+                    fresh().unwrap(),
+                    &simplex_repeater,
+                    &hardware,
+                    None,
+                )
+            });
+        assert_eq!(result, Err(Fault::Unavailable));
+    }
+
+    #[test]
+    fn commissioning_radioless_persists_gpio_microphone_and_speaker_audio() {
+        use crate::commissioning::{
+            AudioPair, Capabilities, CosSource, Interface, Mode, PortHardware, PresetId, Settings,
+            ToneFamily, ToneOutput,
+        };
+        use crate::management::commissioning::stage_sections;
+        use rpt_advanced_core::config::resources::profiles::radio::{
+            AudioBackend, DuplexMode, OutputRoute, SignalSource,
+        };
+
+        for (preset, playback_channels, inverted, routes) in [
+            (
+                PresetId::AllScanRadioless,
+                1,
+                true,
+                [OutputRoute::Voice, OutputRoute::Voice],
+            ),
+            (
+                PresetId::ClearRls,
+                2,
+                false,
+                [OutputRoute::Voice, OutputRoute::Disabled],
+            ),
+        ] {
+            let site = fresh().unwrap();
+            let id = fresh().unwrap();
+            let mut graph = Graph {
+                site,
+                ports: Vec::new(),
+                members: Vec::new(),
+                rows: BTreeMap::new(),
+            };
+            let metadata = graph
+                .insert(Binding {
+                    id: site,
+                    scope: Scope::Site(site),
+                    kind: Kind::Metadata,
+                })
+                .unwrap();
+            graph
+                .replace(
+                    metadata,
+                    json!({"name":"Test site","inherit_from":null})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+
+            let topology = "1-2.3";
+            let hardware = PortHardware {
+                sa818_restore: None,
+                selected: Interface {
+                    id: format!("usb:{topology}"),
+                    label: preset.describe().name.into(),
+                    available: true,
+                    device_identifier: topology.into(),
+                    serial: None,
+                    location: Some(topology.into()),
+                    audio: Some(AudioPair {
+                        alsa_card: 1,
+                        capture_index: 3,
+                        playback_index: 4,
+                        capture_channels: 1,
+                        playback_channels,
+                    }),
+                    // Generic USB GPIO detection must not make this preset an RF actuator.
+                    capabilities: Capabilities {
+                        cos: true,
+                        ptt: true,
+                        ..Capabilities::default()
+                    },
+                    control_pins: Vec::new(),
+                    usb_identity: None,
+                    presets: vec![preset.describe()],
+                    recommended_preset: Some(preset),
+                    selected_preset: Some(preset),
+                    control_note: None,
+                },
+                interface: json!({
+                    "audio": {
+                        "backend":"radio_interface", "device_selection":"exact",
+                        "device_identifier":topology, "input_device_channels":1,
+                        "output_device_channels":playback_channels
+                    },
+                    "gpio": {"wiring_profile":preset.wiring()}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            };
+            let mut settings = Settings {
+                name: "Local console".into(),
+                ..Settings::default()
+            };
+            preset.seed(&mut settings);
+            settings.ptt_pin = Some("3".into());
+            let invalid_settings = [
+                Settings {
+                    mode: Mode::Repeater,
+                    ..settings.clone()
+                },
+                Settings {
+                    cos_source: CosSource::Dsp,
+                    ..settings.clone()
+                },
+                Settings {
+                    deemphasis: true,
+                    ..settings.clone()
+                },
+                Settings {
+                    tx_preemphasis: true,
+                    ..settings.clone()
+                },
+                Settings {
+                    tone_output: ToneOutput::B,
+                    ..settings.clone()
+                },
+                Settings {
+                    tone_family: ToneFamily::Ctcss,
+                    rx_tone_enabled: true,
+                    ..settings.clone()
+                },
+                Settings {
+                    tone_family: ToneFamily::Dcs,
+                    tx_tone_enabled: true,
+                    ..settings.clone()
+                },
+            ];
+            for invalid in &invalid_settings {
+                assert_eq!(
+                    stage_sections(&mut graph, id, invalid, &hardware, None),
+                    Err(Fault::Invalid)
+                );
+                assert!(graph.ports.is_empty());
+            }
+            stage_sections(&mut graph, id, &settings, &hardware, None).unwrap();
+
+            let manifest = graph.manifest(fresh().unwrap()).unwrap();
+            let candidate = graph.assemble(&manifest).unwrap();
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let profile = profiles.port(id).unwrap();
+            for kind in [
+                Kind::Interface,
+                Kind::RxAudio,
+                Kind::RxSignaling,
+                Kind::TxAudio,
+                Kind::TxSignaling,
+            ] {
+                let binding = candidate.registry().binding(Scope::Port(id), kind).unwrap();
+                assert!(manifest.reference(binding.id).is_some(), "{kind:?}");
+            }
+            assert_eq!(profile.interface.audio.backend, AudioBackend::SoundChip);
+            assert_eq!(profile.interface.audio.device_identifier, topology);
+            assert_eq!(
+                profile.interface.audio.output_device_channels,
+                playback_channels
+            );
+            assert_eq!(profile.general.duplex_mode, DuplexMode::Half);
+            let rx = &profile.signals.rx;
+            let tx = &profile.signals.tx;
+            assert!(rx.squelch.enabled);
+            assert_eq!(rx.squelch.binding.source, SignalSource::SoundChipGpio);
+            assert_eq!(rx.squelch.binding.inverted, inverted);
+            assert!(rx.squelch.binding.pins.is_empty());
+            assert!(!rx.vad_enabled);
+            assert_eq!(tx.ptt.source, SignalSource::NoActuator);
+            assert!(tx.ptt.pins.is_empty());
+            assert!(!tx.ptt.inverted);
+            assert!(!rx.ctcss.enabled && !rx.dcs.enabled && !tx.ctcss.enabled && !tx.dcs.enabled);
+            assert!(profile.rx_audio.enabled && profile.tx_audio.enabled);
+            assert!(!profile.rx_audio.deemphasis.enabled && !profile.tx_audio.preemphasis.enabled);
+            assert_eq!(profile.tx_audio.routes, routes);
+
+            let saved =
+                crate::management::commissioning::seed_existing(&mut Settings::default(), profile);
+            for invalid in &invalid_settings {
+                assert_eq!(
+                    stage_sections(&mut graph, id, invalid, &hardware, Some(&saved)),
+                    Err(Fault::Invalid)
+                );
+            }
+            let calibrated = Settings {
+                rx_gain_db: 3.0,
+                ..saved.settings.clone()
+            };
+            stage_sections(&mut graph, id, &calibrated, &hardware, Some(&saved)).unwrap();
+            let rx_audio = graph.slot(Scope::Port(id), Kind::RxAudio).unwrap();
+            assert_eq!(
+                graph.section_fields(rx_audio).unwrap()["input_gain_db"],
+                3.0
+            );
+        }
+    }
+
+    #[test]
     fn first_port_profiles_resolve_without_a_copied_identity_or_output() {
         use rpt_advanced_core::config::resources::profiles::radio::{DuplexMode, SignalSource};
 
@@ -753,12 +1362,12 @@ mod factory_profile_tests {
     }
 
     #[test]
-    fn factory_identifier_does_not_replace_inherited_identifiers_or_message_keys() {
+    fn factory_identifier_has_one_callsign_and_preserves_existing_messages() {
         use super::super::factory_defaults::PortProfile;
         for (custom_kind, other_port, suppresses) in [
             (None, false, false),
             (Some(Kind::Identifier), false, true),
-            (Some(Kind::Message), false, true),
+            (Some(Kind::Message), false, false),
             (Some(Kind::Courtesy), false, false),
             (Some(Kind::Message), true, false),
         ] {
@@ -806,18 +1415,24 @@ mod factory_profile_tests {
                 graph.members(port.scope, Kind::Identifier).len(),
                 usize::from(!suppresses)
             );
-            assert_eq!(
-                graph.members(port.scope, Kind::Message).len(),
-                usize::from(!suppresses)
-            );
+            assert!(graph.members(port.scope, Kind::Message).is_empty());
+            if !suppresses {
+                let id = graph.members(port.scope, Kind::Identifier)[0];
+                let body: Value =
+                    serde_json::from_slice(graph.rows[&id].envelope.as_deref().unwrap()).unwrap();
+                assert_eq!(body["configuration"]["content"], "{ $node-callsign }");
+            }
             if let Some(b) = custom {
                 assert_eq!(Some(graph.rows[&b.id].envelope.clone()), authored);
             }
         }
     }
     #[test]
-    fn older_catalog_without_station_id_still_seeds_the_port() {
+    fn commissioning_older_catalog_without_station_id_or_ptt_still_seeds_the_port() {
         use super::super::factory_defaults::{PortProfile, with_test_catalog_path};
+        use crate::commissioning::Settings;
+        use crate::management::commissioning::{fixture_hardware, stage_sections};
+        use rpt_advanced_core::config::resources::profiles::radio::SignalSource;
         use std::{fs, os::unix::fs::DirBuilderExt};
 
         let site = fresh().unwrap();
@@ -841,6 +1456,13 @@ mod factory_profile_tests {
                 .remove("station_identifier")
                 .is_some()
         );
+        assert!(
+            catalog["port"]["simplex"]["tx-signaling"]
+                .as_object_mut()
+                .unwrap()
+                .remove("ptt")
+                .is_some()
+        );
         fs::write(&path, catalog.to_string()).unwrap();
 
         let mut graph = Graph {
@@ -859,5 +1481,49 @@ mod factory_profile_tests {
         assert!(graph.slot(port.scope, Kind::Radio).is_some());
         assert!(graph.members(port.scope, Kind::Identifier).is_empty());
         assert!(graph.members(port.scope, Kind::Message).is_empty());
+
+        let mut graph = Graph {
+            site,
+            ports: Vec::new(),
+            members: Vec::new(),
+            rows: BTreeMap::new(),
+        };
+        let metadata = graph
+            .insert(Binding {
+                id: site,
+                scope,
+                kind: Kind::Metadata,
+            })
+            .unwrap();
+        graph
+            .replace(
+                metadata,
+                json!({"name":"Older site", "inherit_from":null})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        let id = fresh().unwrap();
+        let settings = Settings {
+            name: "Ordinary simplex".into(),
+            ptt_pin: Some("4".into()),
+            ptt_inverted: true,
+            ..Settings::default()
+        };
+        with_test_catalog_path(&path, || {
+            stage_sections(&mut graph, id, &settings, &fixture_hardware(), None)
+        })
+        .unwrap();
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let profiles = graph
+            .assemble(&manifest)
+            .unwrap()
+            .resolve_radio_profiles()
+            .unwrap();
+        let ptt = &profiles.port(id).unwrap().signals.tx.ptt;
+        assert_eq!(ptt.source, SignalSource::SoundChipGpio);
+        assert_eq!(ptt.pins, [4]);
+        assert!(ptt.inverted);
     }
 }

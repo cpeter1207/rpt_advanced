@@ -1,6 +1,7 @@
 //! Actual store and mTLS regressions for mutable dependencies and typed response contracts.
 use super::*;
 mod account_profile;
+mod commissioning;
 mod equipment_inventory;
 mod live_status;
 mod maintenance;
@@ -49,6 +50,7 @@ mod cases {
         audio,
         equipment_devices,
         account_profile,
+        commissioning,
         mailbox_plaintext_pin,
         operation_contention,
         operation_generation_changes,
@@ -3825,7 +3827,11 @@ pub(super) fn run(
         "audio" => scenario.serve(inputs(), |c, _| audio(c)),
         "equipment-devices" => scenario.serve(inputs(), |c, _| equipment_devices(c)),
         "equipment-inventory" => scenario.serve(inputs(), |c, _| equipment_inventory::read(c)),
+        "native-commissioning-device-claims" => {
+            crate::host::Host::fixture_commissioning_device_claims()
+        }
         "account-profile" => account_profile::run(&mut scenario),
+        "commissioning" => commissioning::run(&mut scenario),
         "operation-contention" => operation_contention(&mut scenario),
         "operation-generation-changes" => scenario.serve(inputs(), operation_generation_changes),
         "public-operation-drafts-preserve-receipts-at-storage-limits" => scenario.serve(
@@ -3871,6 +3877,11 @@ pub(super) fn run(
         "maintenance-lease" => scenario.serve(inputs(), maintenance::read),
         "native-maintenance-session" => native::run(&mut scenario, case),
         "standalone-operator-dtmf" => native::operator_dtmf::run(&scenario),
+        "standalone-managed-commissioning"
+        | "standalone-managed-commissioning-audio-shapes"
+        | "standalone-managed-commissioning-serial" => {
+            native::managed_commissioning::run(&scenario, case)
+        }
         "poll" => scenario.serve(inputs(), |c, rt| poll(c, fixture, rt)),
         "asterisk-managed" | "asterisk-private-pending" => {
             native::asterisk(&scenario, case == "asterisk-private-pending")

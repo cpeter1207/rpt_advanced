@@ -102,6 +102,8 @@ pub struct ControllerSettings {
     pub transmit_disabled: bool,
     /// Enable fixed-capacity receive burst capture for parrot playback.
     pub parrot_enabled: bool,
+    /// Use the parrot as a local simplex repeater only while disconnected.
+    pub parrot_unlinked_only: bool,
     /// Allow local receive while transmitting and repeat local receive audio.
     pub full_duplex: bool,
     /// Ordinary transmitter hang time.
@@ -300,6 +302,7 @@ pub struct NodeController {
     voice_capture: voice_capture::Writer,
     private_rf_receiving: bool,
     parrot_capture: Option<parrot::ParrotCapture>,
+    parrot_media_epoch: u64,
     parrot_lifecycle: ParrotLifecycle,
     parrot_enabled_flag: Arc<AtomicBool>,
     parrot_pending_ack: Option<ParrotAck>,
@@ -474,6 +477,7 @@ impl NodeController {
                 voice_capture,
                 private_rf_receiving: false,
                 parrot_capture,
+                parrot_media_epoch: 0,
                 parrot_lifecycle,
                 parrot_enabled_flag,
                 parrot_pending_ack: None,
@@ -589,26 +593,36 @@ impl NodeController {
 
     /// Feed the already mixed receive tap to the preallocated parrot capture owner.
     pub fn observe_parrot(&mut self, active: bool, samples: &[f32]) {
-        self.observe_parrot_at_epoch(
-            active,
-            samples,
-            self.telemetry.parrot_epoch.load(Ordering::Acquire),
-        );
+        self.observe_parrot_at_epoch(active, samples, self.parrot_media_epoch, false);
+    }
+
+    /// Whether the station's parrot is dedicated to local simplex playback.
+    pub(crate) fn local_parrot_only(&self) -> bool {
+        self.settings.parrot_unlinked_only
     }
 
     /// Cut parrot capture and playback at station isolation boundaries with no PCM handoff.
-    pub(crate) fn observe_parrot_at_epoch(&mut self, active: bool, samples: &[f32], epoch: u64) {
+    pub(crate) fn observe_parrot_at_epoch(
+        &mut self,
+        active: bool,
+        samples: &[f32],
+        media_epoch: u64,
+        external_connection: bool,
+    ) {
         self.sync_parrot_lifecycle();
-        let changed = self.telemetry.parrot_epoch.load(Ordering::Relaxed) != epoch;
+        let suspended = media_epoch & 1 != 0 || (self.local_parrot_only() && external_connection);
+        let mut epoch = self.telemetry.parrot_epoch.load(Ordering::Relaxed);
+        let changed = self.parrot_media_epoch != media_epoch || (epoch & 1 != 0) != suspended;
         if changed {
+            self.parrot_media_epoch = media_epoch;
+            epoch = (epoch & !1).wrapping_add(2) | u64::from(suspended);
             self.telemetry.parrot_epoch.store(epoch, Ordering::Release);
         }
-        let suspended = changed || epoch & 1 != 0;
-        if suspended {
+        if changed || suspended {
             self.telemetry.disable_parrot(self.now);
         }
         if let Some(capture) = &mut self.parrot_capture {
-            if suspended {
+            if changed || suspended {
                 capture.discard(active);
             } else {
                 capture.observe_at_epoch(active, samples, epoch);

@@ -89,10 +89,17 @@ impl DtmfPublisher {
     }
 }
 
+/// Preallocated copy of RF samples for the adjusted detector branch.
+struct DetectorInputGain {
+    multiplier: f32,
+    scratch: Box<[f32]>,
+}
+
 /// Receive-private detector and bounded SPSC producer. Construct before audio starts.
 pub struct DtmfWorker {
     detector: DtmfDetector,
     publisher: DtmfPublisher,
+    input_gain: Option<DetectorInputGain>,
     receive_mute: Option<Arc<AtomicU64>>,
 }
 impl DtmfWorker {
@@ -103,21 +110,50 @@ impl DtmfWorker {
             Self {
                 detector: DtmfDetector::new(muting)?,
                 publisher,
+                input_gain: None,
                 receive_mute: None,
             },
             dispatcher,
         ))
     }
+    /// Prepare the RF detector branch before the receive callback owns it.
+    pub(super) fn set_input_gain(&mut self, gain_db: f64, receive_maximum: usize) {
+        self.input_gain = (gain_db != 0.0).then(|| DetectorInputGain {
+            multiplier: 10_f64.powf(gain_db / 20.0) as f32,
+            scratch: vec![0.0; receive_maximum.max(1)].into_boxed_slice(),
+        });
+    }
+
     pub(super) fn bind_receive_mute(&mut self, gate: Arc<AtomicU64>) {
         self.receive_mute = Some(gate);
     }
     /// Decode every digit completion and publish without allocation, submission, or locks.
     pub fn process(&mut self, receiving: bool, audio: &mut [f32], now_ms: u64) {
         let mut emitted = false;
-        self.detector.process(receiving, audio, |digit| {
+        let mut publish = |digit| {
             self.publisher.decoded(digit, now_ms);
             emitted = true;
-        });
+        };
+        if let Some(gain) = &mut self.input_gain
+            && receiving
+        {
+            for original in audio.chunks_mut(gain.scratch.len()) {
+                let adjusted = &mut gain.scratch[..original.len()];
+                for (sample, adjusted) in original.iter().zip(adjusted.iter_mut()) {
+                    *adjusted = *sample * gain.multiplier;
+                }
+                self.detector.process(true, adjusted, &mut publish);
+                // The detector's only PCM write is to mute a sample. Keep every
+                // other sample at the original programme level.
+                for (sample, adjusted) in original.iter_mut().zip(adjusted.iter()) {
+                    if *adjusted == 0.0 && *sample * gain.multiplier != 0.0 {
+                        *sample = 0.0;
+                    }
+                }
+            }
+        } else {
+            self.detector.process(receiving, audio, publish);
+        }
         self.publisher.finish_frame(receiving, now_ms, emitted);
         if self.receive_epoch() & 1 != 0 {
             audio.fill(0.0);

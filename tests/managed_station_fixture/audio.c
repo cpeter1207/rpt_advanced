@@ -19,6 +19,31 @@ enum { FRAMES = 960, SAMPLE_COUNT = FRAMES * RPTADV_AUDIO_CANONICAL_CHANNELS };
 static const char topology[] = "3-1";
 static const char interface[] = "3-1:1.0";
 static const char serial[] = "ABC";
+static const struct rptadv_audio_usb_device_selection endpoint_pair = {
+    .struct_size = sizeof(endpoint_pair),
+    .abi_version = RPTADV_AUDIO_ADAPTER_ABI_VERSION,
+    .alsa_card_index = 1,
+    .input_device_index = 2,
+    .output_device_index = 3,
+};
+static const struct rptadv_audio_usb_device_selection alternate_pair = {
+    .struct_size = sizeof(alternate_pair),
+    .abi_version = RPTADV_AUDIO_ADAPTER_ABI_VERSION,
+    .alsa_card_index = 2,
+    .input_device_index = 4,
+    .output_device_index = 5,
+};
+
+static bool commissioning_fixture_is(const char *mode)
+{
+    const char *actual = getenv("RPTADV_TEST_COMMISSIONING_AUDIO");
+    return actual && strcmp(mode, actual) == 0;
+}
+
+static bool commissioning_mono_audio(void)
+{
+    return commissioning_fixture_is("mono") || commissioning_fixture_is("claims");
+}
 
 /** @brief Stream owns one callback thread while the control owner retains its contexts. */
 struct rptadv_audio_stream {
@@ -129,6 +154,9 @@ static void *run_audio(void *context)
 static enum rptadv_audio_result stream_create(const struct rptadv_audio_stream_config *config,
                                               struct rptadv_audio_stream **output)
 {
+    if (commissioning_fixture_is("unavailable-stream")) {
+        return RPTADV_AUDIO_UNSUPPORTED;
+    }
     if (config->struct_size < sizeof(*config)
         || config->abi_version != RPTADV_AUDIO_ADAPTER_ABI_VERSION
         || config->native_sample_rate_hz != RPTADV_AUDIO_NATIVE_SAMPLE_RATE_HZ
@@ -336,30 +364,32 @@ static enum rptadv_audio_result device_select(const struct rptadv_audio_usb_devi
                                               struct rptadv_audio_usb_device_match *output)
 {
     const char *id = selector->device_identifier;
-    if ((id && strcmp(id, topology) != 0 && strcmp(id, interface) != 0)
-        || (selector->usb_serial && strcmp(selector->usb_serial, serial) != 0)) {
+    const char *requested_serial = selector->usb_serial;
+    const bool alternate = commissioning_fixture_is("claims")
+        && ((id && (strcmp(id, "3-2") == 0 || strcmp(id, "3-2:1.0") == 0))
+            || (!id && requested_serial && strcmp(requested_serial, "DEF") == 0));
+    const char *port = alternate ? "3-2" : topology;
+    const char *path = alternate ? "3-2:1.0" : interface;
+    const char *serial_number = alternate ? "DEF" : serial;
+    if ((id && strcmp(id, port) != 0 && strcmp(id, path) != 0)
+        || (requested_serial && strcmp(requested_serial, serial_number) != 0)
+        || (commissioning_mono_audio() && selector->output_device_channels > 1)) {
         return RPTADV_AUDIO_UNSUPPORTED;
     }
     *output = (struct rptadv_audio_usb_device_match){
         .struct_size = sizeof(*output),
         .abi_version = RPTADV_AUDIO_ADAPTER_ABI_VERSION,
-        .selection = {
-            .struct_size = sizeof(output->selection),
-            .abi_version = RPTADV_AUDIO_ADAPTER_ABI_VERSION,
-            .alsa_card_index = 1,
-            .input_device_index = 2,
-            .output_device_index = 3,
-        },
+        .selection = alternate ? alternate_pair : endpoint_pair,
     };
-    memcpy(output->usb_interface_path, interface, sizeof(interface));
-    memcpy(output->usb_serial, serial, sizeof(serial));
+    memcpy(output->usb_interface_path, path, strlen(path) + 1);
+    memcpy(output->usb_serial, serial_number, strlen(serial_number) + 1);
     return RPTADV_AUDIO_OK;
 }
 
 static enum rptadv_audio_result mixer_paths(const char *path,
                                             struct rptadv_audio_cm119_mixer_paths *output)
 {
-    if (strcmp(path, interface) != 0) {
+    if (strcmp(path, interface) != 0 || commissioning_mono_audio()) {
         return RPTADV_AUDIO_UNSUPPORTED;
     }
     const uint32_t volume_switch =
@@ -386,6 +416,19 @@ static enum rptadv_audio_result mixer_paths(const char *path,
              .capabilities = RPTADV_AUDIO_CM119_MIXER_PATH_SWITCH},
         },
     };
+    return RPTADV_AUDIO_OK;
+}
+
+static enum rptadv_audio_result resolve_exact_pcm(
+    const char *native_name, uint32_t input_channels, uint32_t output_channels,
+    struct rptadv_audio_usb_device_selection *selection)
+{
+    const bool alternate = commissioning_fixture_is("claims") && strcmp(native_name, "hw:2,0") == 0;
+    if ((!alternate && strcmp(native_name, "hw:1,0") != 0)
+        || input_channels != 1 || output_channels != 1) {
+        return RPTADV_AUDIO_UNSUPPORTED;
+    }
+    *selection = alternate ? alternate_pair : endpoint_pair;
     return RPTADV_AUDIO_OK;
 }
 
@@ -420,9 +463,35 @@ static const struct rptadv_audio_adapter_descriptor AUDIO = {
     .cm119_mixer_paths_resolve = mixer_paths,
 };
 
+static struct rptadv_audio_adapter_descriptor commissioning_audio;
+static pthread_once_t commissioning_audio_once = PTHREAD_ONCE_INIT;
+
+static void describe_commissioning_audio(void)
+{
+    commissioning_audio = AUDIO;
+    if (commissioning_mono_audio()) {
+        commissioning_audio.alsa_device_resolve = resolve_exact_pcm;
+    } else if (commissioning_fixture_is("missing-mixers")) {
+        commissioning_audio.cm119_mixer_paths_resolve = NULL;
+    } else if (commissioning_fixture_is("old-abi")) {
+        commissioning_audio.struct_size = offsetof(struct rptadv_audio_adapter_descriptor,
+                                                  alsa_device_resolve);
+    } else if (commissioning_fixture_is("wrong-abi")) {
+        commissioning_audio.abi_version = 1;
+    } else if (commissioning_fixture_is("missing-capability")) {
+        commissioning_audio.capability_name = NULL;
+    } else if (commissioning_fixture_is("wrong-capability")) {
+        commissioning_audio.capability_name = "rptadv.other-audio";
+    }
+}
+
 /** @brief Immutable fixture descriptor for the loaded object's lifetime. */
 __attribute__((visibility("default")))
 const struct rptadv_audio_adapter_descriptor *rptadv_portaudio_alsa_adapter_descriptor(void)
 {
+    if (getenv("RPTADV_TEST_COMMISSIONING_AUDIO")) {
+        pthread_once(&commissioning_audio_once, describe_commissioning_audio);
+        return &commissioning_audio;
+    }
     return &AUDIO;
 }

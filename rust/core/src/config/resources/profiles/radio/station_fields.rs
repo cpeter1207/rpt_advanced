@@ -116,7 +116,7 @@ pub(in super::super) const INTERFACE: Fields = &[
     ("keyboard", Rule::Object(&[("device", Rule::Value(device))])),
     ("gpio", Rule::Object(INTERFACE_GPIO)),
 ];
-const GENERAL_PARROT: Fields = &[("enabled", Rule::Bool)];
+const GENERAL_PARROT: Fields = &[("enabled", Rule::Bool), ("unlinked_only", Rule::Bool)];
 const GENERAL_TIMING: Fields = &[
     ("status_snapshot_interval_ms", Rule::Unsigned(1, 4294967295)),
     ("scan_slow_ms", Rule::Unsigned(1, 4294967295)),

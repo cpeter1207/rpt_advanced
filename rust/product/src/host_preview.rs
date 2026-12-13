@@ -119,9 +119,12 @@ impl Host {
                 .modular_configuration()
                 .and_then(|domain| domain.radio.port(port))
                 .ok_or(RuntimeError::MissingNode)?;
-            // Link DSP runs on separate per-peer callbacks. Controller admission policy
-            // also requires a normal generation switch rather than a physical-only edit.
-            if !profile.metadata.enabled || profile.processing.link != installed.processing.link {
+            // Peer DSP, RF DTMF gain and controller admission policy require
+            // a normal generation switch.
+            if !profile.metadata.enabled
+                || profile.processing.link != installed.processing.link
+                || profile.signals.rx.dtmf_gain_db != installed.signals.rx.dtmf_gain_db
+            {
                 return Err(RuntimeError::Rejected);
             }
             let radio = &self.radio_preparation;

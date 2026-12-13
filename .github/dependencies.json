@@ -1,7 +1,7 @@
 [
   {
     "repository": "librptadvradio",
-    "sha": "ee2a843cf987e378d1fceb0a389602cf0df25757",
+    "sha": "1fad34db27b77804fdef2d6a98e572c770590d6f",
     "packages": ["librptadvradio5", "librptadvradio-dev"]
   },
   {
@@ -45,7 +45,7 @@
   },
   {
     "repository": "rptadv-samplerate-adapter",
-    "sha": "7c2081290fbaa6b23d8a46270b4a4797b7c94477",
+    "sha": "129963cda95806f7fabb3b28a4cfa7a8d32dcd62",
     "packages": ["librptadv-samplerate-adapter2", "librptadv-samplerate-adapter-dev"]
   },
   {
@@ -60,7 +60,7 @@
   },
   {
     "repository": "USBRadioPlus",
-    "sha": "bf480d42e819a670787185a53f7ec9a1f1dd9c7b",
+    "sha": "b2d7e53905ed68f0a3c6e7862acb92e54d3851ba",
     "packages": ["libusbradioplus-product1", "libusbradioplus-product-dev"]
   },
   {

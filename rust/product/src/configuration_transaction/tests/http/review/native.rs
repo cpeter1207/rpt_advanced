@@ -550,6 +550,9 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                                     ),
                                     Effect::Rejected
                                 ));
+                                host.fixture_commissioning_respects_pending_maintenance_clear(
+                                    port_id,
+                                );
                                 let preview =
                                     host.begin_radio_preview(port_id, revision, generation, None);
                                 Ok((preview.map(|_| ()), host.poll_stop(now_ms)))
@@ -3569,6 +3572,8 @@ mod phone_positive;
 pub(super) use phone_positive::positive_phone;
 #[path = "native_managed_asl.rs"]
 pub(super) mod managed_asl;
+#[path = "native_managed_commissioning.rs"]
+pub(super) mod managed_commissioning;
 #[path = "native_managed_echo.rs"]
 pub(super) mod managed_echo;
 #[path = "native_operator_dtmf.rs"]

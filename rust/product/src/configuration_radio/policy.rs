@@ -11,6 +11,7 @@ pub struct ControllerRadioPolicy {
     /// Allows the local owner to submit transmit programme and PTT demand.
     pub transmit_enabled: bool,
     parrot: bool,
+    parrot_unlinked_only: bool,
     full_duplex: bool,
     hang: u32,
     timeout: u32,
@@ -24,6 +25,7 @@ impl ControllerRadioPolicy {
             receive_enabled: p.rx_audio.enabled,
             transmit_enabled: p.tx_audio.enabled,
             parrot: p.general.parrot_enabled,
+            parrot_unlinked_only: p.general.parrot_unlinked_only,
             full_duplex: p.general.full_duplex(),
             hang: p.signals.tx.hang_ms,
             timeout: p.signals.tx.timeout_ms,
@@ -37,6 +39,7 @@ impl ControllerRadioPolicy {
         settings.receive_disabled = !self.receive_enabled;
         settings.transmit_disabled = !self.transmit_enabled;
         settings.parrot_enabled = self.parrot;
+        settings.parrot_unlinked_only = self.parrot_unlinked_only;
         settings.full_duplex = self.full_duplex;
         settings.hang_ms = u64::from(self.hang);
         settings.ctcss_encode_on_input = self.ctcss_on_input;

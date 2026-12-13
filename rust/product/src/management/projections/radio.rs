@@ -61,6 +61,7 @@ fn rx_signals(s: &RxSignals) -> Value {
     ctcss["override"] = json!(s.ctcss.override_enabled);
     json!({"squelch":squelch,"ctcss":ctcss,"vad":{"enabled":s.vad_enabled,"mode":s.vad_mode.as_str(),"timing":{"hang_ms":s.vad_hang_ms}},
         "dcs":{"enabled":s.dcs.enabled,"source":s.dcs.source.as_str(),"code":digital(s.dcs.code)},
+        "dtmf":{"gain_db":s.dtmf_gain_db},
         "timing":{"on_delay_ms":s.on_delay_ms,"squelch_delay_ms":s.squelch_delay_ms,"kerchunk_max_ms":s.kerchunk_max_ms}})
 }
 fn tx_signals(s: &TxSignals) -> Value {
@@ -150,7 +151,9 @@ fn scan(
     s
 }
 fn general(s: &RadioGeneral) -> Value {
-    let mut j = json!({"duplex_mode":s.duplex_mode.as_str(),"parrot":{"enabled":s.parrot_enabled},"timing":{"status_snapshot_interval_ms":s.status_snapshot_interval_ms,"tune_duration_ms":s.tune_duration_ms}});
+    let mut j = json!({"duplex_mode":s.duplex_mode.as_str(),
+        "parrot":{"enabled":s.parrot_enabled,"unlinked_only":s.parrot_unlinked_only},
+        "timing":{"status_snapshot_interval_ms":s.status_snapshot_interval_ms,"tune_duration_ms":s.tune_duration_ms}});
     for (key, value) in ["scan_slow_ms", "scan_medium_ms", "scan_fast_ms"]
         .into_iter()
         .zip(s.scan_presets_ms)

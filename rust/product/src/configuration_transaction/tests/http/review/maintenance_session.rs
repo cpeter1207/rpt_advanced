@@ -79,6 +79,7 @@ pub(super) fn disconnected_acquisition(
     assert!(!request.connection.is_alive());
     assert!(!curl.wait().unwrap().success());
     coordinator.fixture_check_disconnected_maintenance_request(&request);
+    coordinator.fixture_check_disconnected_commissioning_request(&request);
     assert_eq!(client.get(&lease).code, 404);
 }
 
