@@ -1599,31 +1599,30 @@ impl ProvisionalRadio {
     }
 
     fn persist_mixers(&mut self) {
-        if let Some(audio) = self
+        let audio = self
             .hardware
             .interface
             .get_mut("audio")
             .and_then(Value::as_object_mut)
+            .expect("bound audio settings");
+        for (index, (field, level)) in [
+            ("input_gain_db", self.settings.capture_gain),
+            ("output_a_gain_db", self.settings.tx_a_gain),
+            ("output_b_gain_db", self.settings.tx_b_gain),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            for (index, (field, level)) in [
-                ("input_gain_db", self.settings.capture_gain),
-                ("output_a_gain_db", self.settings.tx_a_gain),
-                ("output_b_gain_db", self.settings.tx_b_gain),
-            ]
-            .into_iter()
-            .enumerate()
+            if self.id != self.profile.id
+                && level == self.original_mixers[index].map(|level| level.max(16))
             {
-                if self.id != self.profile.id
-                    && level == self.original_mixers[index].map(|level| level.max(16))
-                {
-                    continue;
-                }
-                if let Some(level) = level {
-                    audio.insert(
-                        field.into(),
-                        json!(20.0 * (f64::from(level) / 500.0).log10()),
-                    );
-                }
+                continue;
+            }
+            if let Some(level) = level {
+                audio.insert(
+                    field.into(),
+                    json!(20.0 * (f64::from(level) / 500.0).log10()),
+                );
             }
         }
     }
@@ -1889,16 +1888,20 @@ impl Host {
             }
         }
         if let Some(current) = &self.commissioning {
-            if let Some(pair) = &current.hardware.selected.audio {
-                for interface in &mut devices {
-                    if interface
-                        .audio
-                        .as_ref()
-                        .is_some_and(|other| pair.alsa_card == other.alsa_card)
-                    {
-                        interface.available = false;
-                        interface.control_note = None;
-                    }
+            let pair = current
+                .hardware
+                .selected
+                .audio
+                .as_ref()
+                .expect("bound audio pair");
+            for interface in &mut devices {
+                if interface
+                    .audio
+                    .as_ref()
+                    .is_some_and(|other| pair.alsa_card == other.alsa_card)
+                {
+                    interface.available = false;
+                    interface.control_note = None;
                 }
             }
         }

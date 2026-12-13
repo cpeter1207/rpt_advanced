@@ -3035,7 +3035,7 @@ fn commissioning_native_uses_hardware_cos_directly_after_inconclusive_filtered_n
 }
 
 #[test]
-fn commissioning_native_keeps_verified_dsp_when_probing_hardware_cos() {
+fn commissioning_native_keeps_verified_dsp_during_cos_probe_and_rejects_uart_loss() {
     let _serial = fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -3048,7 +3048,7 @@ fn commissioning_native_keeps_verified_dsp_when_probing_hardware_cos() {
         meters: Mutex::new(Some(meters)),
         ..Driver::default()
     };
-    let (mut host, session, _) = begin(&driver);
+    let (mut host, session, saved) = begin(&driver);
     let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
     let sense = |host: &mut Host, observation: Meters| {
         *driver.meters.lock().unwrap() = Some(observation);
@@ -3104,7 +3104,73 @@ fn commissioning_native_keeps_verified_dsp_when_probing_hardware_cos() {
         owner.profile.signals.rx.squelch.binding.source,
         SignalSource::Dsp
     );
-    host.close_commissioning().unwrap();
+    let dsp_profile = owner.profile.clone();
+
+    let programmed = commissioning_sa818::Channel {
+        device: "/dev/rpt-fixture-removed-uart".into(),
+        rx_hz: 446_150_000,
+        offset_hz: 0,
+        bandwidth: commissioning_sa818::Bandwidth::Narrow,
+        squelch: 5,
+        tx_tone: "0000".into(),
+        rx_tone: "0000".into(),
+    };
+    assert!(matches!(
+        host.input_commissioning(
+            session,
+            Input::Sa818Measure(Measurement::Noise, programmed.clone()),
+            None,
+        ),
+        Err(RuntimeError::Rejected)
+    ));
+    let owner = host.commissioning.as_ref().unwrap();
+    assert!(owner.dsp_squelch_verified);
+    assert_eq!(owner.sa818_monitor.as_ref(), Some(&programmed));
+    let voice = send(&mut host, Input::Measure(Measurement::Voice));
+    assert_eq!(voice.result.unwrap().kind, Measurement::Voice);
+    assert!(voice.observations.dsp_squelch_verified);
+    assert_eq!(voice.settings, kept.settings);
+    let outsider = station::SECOND_LOCAL.parse().unwrap();
+    assert!(matches!(
+        host.input_commissioning(outsider, Input::Stop, None),
+        Err(RuntimeError::MissingNode)
+    ));
+    let owner = host.commissioning.as_ref().unwrap();
+    assert_eq!(owner.measurement.as_ref().unwrap().kind, Measurement::Voice);
+    assert_eq!(owner.sa818_monitor.as_ref(), Some(&programmed));
+    assert!(!owner.sa818_monitor_suspended);
+    let stages = driver.staged.load(Ordering::Acquire);
+    let changed = kept
+        .settings
+        .update(
+            json!({"cos_source":"hardware"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+    let mut hardware_profile = dsp_profile.clone();
+    hardware_profile.settings.signals.rx.squelch.binding.source = SignalSource::SoundChipGpio;
+    assert!(matches!(
+        host.input_commissioning(session, Input::Settings(changed), Some(hardware_profile)),
+        Err(RuntimeError::Rejected)
+    ));
+    assert_eq!(driver.staged.load(Ordering::Acquire), stages + 1);
+    let owner = host.commissioning.as_ref().unwrap();
+    assert!(owner.closing);
+    assert_eq!(owner.settings, kept.settings);
+    assert_eq!(owner.profile, dsp_profile);
+    assert_eq!(render(&host), (0, 0, false));
+    assert_eq!(host.close_commissioning(), Err(RuntimeError::Preparation));
+    assert!(host.suspended_setup_port.is_none());
+    assert_eq!(
+        host.runtime
+            .modular_configuration()
+            .unwrap()
+            .radio
+            .port(saved.id),
+        Some(&saved)
+    );
     assert!(host.fixture_stop(20));
 }
 
@@ -3141,6 +3207,22 @@ impl Host {
             interface_id: selector.into(),
             preset,
         };
+
+        {
+            let driver = Driver::default();
+            // SAFETY: the fixture driver remains live until the host completes shutdown.
+            let services = unsafe { HostServices::open(descriptor(&driver)) }.unwrap();
+            let runtime = Runtime::idle();
+            runtime.configuration_gate().store(true, Ordering::Release);
+            let mut host =
+                Host::management_only(media(), services, Instant::now(), runtime).unwrap();
+            assert!(host.runtime.modular_configuration().is_none());
+            let devices = host.inventory_commissioning(None).unwrap();
+            assert_eq!(devices.len(), 2);
+            assert!(device(&devices, "3-1").available);
+            assert!(device(&devices, "3-2").available);
+            assert!(host.fixture_stop(20));
+        }
 
         for (backend, mode, selector, serial, enabled) in [
             ("radio_interface", "exact", "3-1", "", true),
@@ -3250,6 +3332,26 @@ impl Host {
             }
             assert!(host.fixture_stop(20));
         }
+    }
+
+    pub(crate) fn fixture_commissioning_respects_pending_maintenance_clear(
+        &mut self,
+        port: ResourceId,
+    ) {
+        let saved = self
+            .runtime
+            .modular_configuration()
+            .unwrap()
+            .radio
+            .port(port)
+            .unwrap()
+            .clone();
+        let session = "7584b98b-85e8-4732-9938-bba123e25b1c".parse().unwrap();
+        assert_eq!(
+            self.suspend_setup_port(session, &saved),
+            Err(RuntimeError::Rejected)
+        );
+        assert!(self.suspended_setup_port.is_none());
     }
 }
 

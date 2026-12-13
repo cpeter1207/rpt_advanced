@@ -1213,6 +1213,104 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(retired.code, 410, "{}", retired.body);
         assert!(runtime.commissioning.lock().unwrap().is_none());
 
+        let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
+        let (original, advanced) = {
+            let guard = files.try_edit().unwrap();
+            let tx = Transaction::new(&guard, LIMITS);
+            let selected = tx.inspect().unwrap();
+            assert_eq!(selected.status, StartupStatus::Ready);
+            let revision = rptadv_peer_support::working_files::transaction::new_identity()
+                .unwrap()
+                .to_string();
+            // Keep the same verified objects and working baseline under a new desired revision.
+            let mut manifest: Value =
+                serde_json::from_slice(&selected.desired.manifest().encode()).unwrap();
+            manifest["id"] = json!(&revision);
+            manifest["revision"] = json!(&revision);
+            let bytes = serde_json::to_vec(&manifest).unwrap();
+            guard
+                .install_immutable(
+                    &ImmutableTarget::manifest(&revision).unwrap(),
+                    &bytes,
+                    tx.artifact_limits(),
+                )
+                .unwrap();
+            let mut advanced = selected.state.clone();
+            advanced.desired = ManifestRef {
+                manifest: revision.parse().unwrap(),
+                revision: revision.parse().unwrap(),
+                sha256: hash(&bytes),
+            };
+            advanced.activation = Activation::Pending;
+            (selected.state, advanced)
+        };
+        let uart_offset = runtime
+            .commissioning_sa818_offset_hz
+            .load(Ordering::Acquire);
+        runtime
+            .commissioning_sa818_offset_hz
+            .store(-1_000_000, Ordering::Release);
+        for emphasis in [false, true] {
+            let draft = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+            assert_eq!(draft.code, 201, "{}", draft.body);
+            let path = &draft.headers["location"];
+            let staged = send(
+                "POST",
+                path,
+                Some(&draft.headers["etag"]),
+                Some(json!({"action":"settings","settings":{
+                    "mode":"simplex","deemphasis":emphasis,"tx_preemphasis":emphasis
+                }})),
+            );
+            assert_eq!(staged.code, 200, "{}", staged.body);
+            assert_eq!(staged.body["settings"]["deemphasis"], emphasis);
+            assert_eq!(staged.body["settings"]["tx_preemphasis"], emphasis);
+            *runtime.commissioning_revision_drift.lock().unwrap() =
+                Some((scenario.fixture.0.clone(), advanced.clone()));
+            // Enabling emphasis requires a profile compile. An already matching
+            // profile instead reaches the edit-guard revision check before programming.
+            let rejected = send(
+                "POST",
+                path,
+                Some(&staged.headers["etag"]),
+                Some(json!({"action":"program_sa818","channel":{
+                    "device":FIXTURE_SA818_DEVICE,"rx_hz":446_100_000,"offset_hz":0,
+                    "bandwidth":"wide","squelch":4,"rx_tone":"0000","tx_tone":"0000"
+                }})),
+            );
+            {
+                let guard = files.try_edit().unwrap();
+                let tx = Transaction::new(&guard, LIMITS);
+                let selected = tx.inspect().unwrap();
+                assert_eq!(selected.state.desired, advanced.desired);
+                tx.switch(Some(selected.digest), &original, None, None)
+                    .unwrap();
+            }
+            assert_eq!(rejected.code, 409, "{}", rejected.body);
+            assert_eq!(rejected.body["error"], "conflict");
+            assert_eq!(
+                runtime
+                    .commissioning_sa818_offset_hz
+                    .load(Ordering::Acquire),
+                -1_000_000
+            );
+            let unchanged = send("GET", path, None, None);
+            assert_eq!(unchanged.code, 200, "{}", unchanged.body);
+            assert_eq!(unchanged.headers["etag"], staged.headers["etag"]);
+            assert_eq!(unchanged.body["settings"], staged.body["settings"]);
+            assert_eq!(
+                unchanged.body["sa818_channel"],
+                staged.body["sa818_channel"]
+            );
+            assert_eq!(
+                send("DELETE", path, Some(&unchanged.headers["etag"]), None).code,
+                204
+            );
+        }
+        runtime
+            .commissioning_sa818_offset_hz
+            .store(uart_offset, Ordering::Release);
+
         let storage = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
         assert_eq!(storage.code, 201, "{}", storage.body);
         let storage_path = &storage.headers["location"];

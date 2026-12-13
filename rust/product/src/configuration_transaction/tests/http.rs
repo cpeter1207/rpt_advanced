@@ -186,6 +186,7 @@ pub(crate) struct RuntimeFixture {
     commissioning_reopen_radioless: AtomicBool,
     commissioning_storage_unavailable: AtomicBool,
     commissioning_close_refused: AtomicBool,
+    commissioning_revision_drift: Mutex<Option<(std::path::PathBuf, StatePointer)>>,
     inhibit_after_save_admission: AtomicBool,
     commissioning_sa818_unavailable: AtomicBool,
     commissioning_sa818_offset_hz: AtomicI32,
@@ -684,7 +685,15 @@ impl Runtime for RuntimeFixture {
             .push(configuration.is_some());
         Ok(())
     }
-    fn permits_save(&self, _: &str) -> bool {
+    fn permits_save(&self, revision: &str) -> bool {
+        if let Some((path, next)) = self.commissioning_revision_drift.lock().unwrap().take() {
+            let files = WorkingFiles::open(&path).unwrap();
+            let guard = files.try_edit().unwrap();
+            let tx = Transaction::new(&guard, LIMITS);
+            let selected = tx.inspect().unwrap();
+            assert_eq!(selected.state.desired.revision.as_str(), revision);
+            tx.switch(Some(selected.digest), &next, None, None).unwrap();
+        }
         if self
             .inhibit_after_save_admission
             .swap(false, Ordering::AcqRel)

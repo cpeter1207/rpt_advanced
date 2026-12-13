@@ -550,6 +550,9 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                                     ),
                                     Effect::Rejected
                                 ));
+                                host.fixture_commissioning_respects_pending_maintenance_clear(
+                                    port_id,
+                                );
                                 let preview =
                                     host.begin_radio_preview(port_id, revision, generation, None);
                                 Ok((preview.map(|_| ()), host.poll_stop(now_ms)))
