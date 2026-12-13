@@ -386,7 +386,7 @@ fn expect_sa818_uart_admission(
 
     let permissions = FixtureUartPermissions(&serial, serial.metadata().unwrap().permissions());
     serial
-        .set_permissions(fs::Permissions::from_mode(0))
+        .set_permissions(fs::Permissions::from_mode(0o000))
         .unwrap();
     let denied = send("POST", session, Some(initial_tag), Some(read));
     drop(permissions);
