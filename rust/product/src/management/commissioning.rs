@@ -25,6 +25,21 @@ enum Save {
     Saved(Value),
 }
 
+impl Save {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Pending => "pending",
+            Self::Uncertain(_) => "uncertain",
+            Self::Saved(_) => "saved",
+        }
+    }
+
+    fn expired(&self, until: Instant, now: Instant) -> bool {
+        until <= now && !matches!(self, Self::Pending)
+    }
+}
+
 struct Lease {
     principal: BrowserPrincipal,
     port: Id,
@@ -65,15 +80,6 @@ impl Lease {
                 .sa818_channel
                 .as_ref()
                 .is_none_or(|channel| self.channel_matches_mode(channel))
-    }
-
-    fn status(&self) -> &'static str {
-        match self.save {
-            Save::Idle => "idle",
-            Save::Pending => "pending",
-            Save::Uncertain(_) => "uncertain",
-            Save::Saved(_) => "saved",
-        }
     }
 }
 
@@ -703,7 +709,7 @@ impl<R: Runtime> Backend<R> {
             "reference_heartbeat_seconds":radio::REFERENCE_HEARTBEAT_SECONDS,
             "sa818_devices":lease.sa818_devices,"sa818_channel":lease.sa818_channel,
             "sa818_program_uncertain":lease.sa818_program_uncertain,
-            "lease_seconds":remaining,"save_state":lease.status(),"saved":saved,
+            "lease_seconds":remaining,"save_state":lease.save.status(),"saved":saved,
             "_links":self.commissioning_links(id)})
     }
 
@@ -822,7 +828,8 @@ impl<R: Runtime> Backend<R> {
         session: Option<Id>,
     ) -> Result<WriteReceipt<R::Prepared>, Fault> {
         let principal = self.require_commissioning(req)?;
-        if route.target == Target::Commissioning && req.method == Method::POST {
+        // The coordinator checks the route's methods and serves GET before queuing writes.
+        if route.target == Target::Commissioning {
             return self
                 .start_commissioning(req, route, principal)
                 .map(|reply| (reply, None));
@@ -841,9 +848,6 @@ impl<R: Runtime> Backend<R> {
             *reply.status_mut() = StatusCode::NO_CONTENT;
             return Ok((reply, None));
         }
-        if req.method != Method::POST {
-            return Err(Fault::Method);
-        }
         let command: Command = input(req)?;
         if !matches!(lease.save, Save::Idle) {
             return Err(Fault::Conflict);
@@ -856,120 +860,11 @@ impl<R: Runtime> Backend<R> {
         if matches!(command, Command::Test { .. }) && !lease.sa818_ready() {
             return Err(Fault::Conflict);
         }
-        if let Command::ReadSa818 { device } | Command::UseSa818 { device } = &command {
-            if !lease.open || !lease.sa818_devices.contains(device) {
-                return Err(Fault::Invalid);
-            }
-            if matches!(command, Command::ReadSa818 { .. }) {
-                lease.sa818_readback = match self.runtime.commissioning_read_sa818(id, device) {
-                    Ok(channel) if channel.device == *device && channel.valid() => {
-                        Sa818Readback::Verified(channel)
-                    }
-                    Ok(_) | Err(Fault::Unavailable) => Sa818Readback::Unavailable,
-                    Err(fault) => return Err(fault),
-                };
-            } else {
-                let Sa818Readback::Verified(channel) = &lease.sa818_readback else {
-                    return Err(Fault::Conflict);
-                };
-                if channel.device != *device || lease.sa818_program_uncertain {
-                    return Err(Fault::Conflict);
-                }
-                if !lease.channel_matches_mode(channel) {
-                    return Err(Fault::Invalid);
-                }
-                if lease.sa818_channel.as_ref() != Some(channel) {
-                    lease.hardware.sa818_restore = None;
-                    lease.sa818_channel = Some(channel.clone());
-                }
-            }
-            lease.version = lease.version.wrapping_add(1);
-            lease.until = Instant::now() + LIFETIME;
-            return Ok((
-                self.commissioning_resource(id, lease, path, route, StatusCode::OK),
-                None,
-            ));
-        }
-        if let Command::ProgramSa818 { channel } = command {
-            if !lease.open
-                || !lease.sa818_devices.contains(&channel.device)
-                || !channel.valid()
-                || !lease.channel_matches_mode(&channel)
-            {
-                return Err(Fault::Invalid);
-            }
-            let mut settings = lease.reading.settings.clone();
-            settings.deemphasis = true;
-            settings.tx_preemphasis = true;
-            let profile = if settings != lease.reading.settings {
-                Some(self.compile_commissioning(
-                    lease.port,
-                    &lease.revision,
-                    &settings,
-                    &lease.hardware,
-                    lease.initial_settings.as_ref(),
-                )?)
-            } else {
-                None
-            };
-            let guard = self.store.files.try_edit().map_err(lock_error)?;
-            if Transaction::new(&guard, self.store.limits)
-                .inspect()?
-                .state
-                .desired
-                .revision
-                .as_str()
-                != lease.revision
-            {
-                return Err(Fault::Conflict);
-            }
-            match self.runtime.commissioning_program_sa818(id, &channel) {
-                Ok(reading) => {
-                    lease.hardware.sa818_restore = None;
-                    lease.sa818_readback = Sa818Readback::Idle;
-                    lease.reading = if let Some(profile) = profile.as_ref() {
-                        match self.runtime.commissioning_input(
-                            id,
-                            Input::Settings(settings),
-                            Some(profile),
-                        ) {
-                            Ok(reading) => reading,
-                            Err(fault) => {
-                                lease.sa818_channel = None;
-                                lease.sa818_program_uncertain = true;
-                                lease.version = lease.version.wrapping_add(1);
-                                return Err(fault);
-                            }
-                        }
-                    } else {
-                        reading
-                    };
-                    lease.sa818_channel = Some(channel);
-                    lease.sa818_program_uncertain = false;
-                    lease.version = lease.version.wrapping_add(1);
-                    lease.until = Instant::now() + LIFETIME;
-                    return Ok((
-                        self.commissioning_resource(id, lease, path, route, StatusCode::OK),
-                        None,
-                    ));
-                }
-                Err(Fault::Unavailable) => {
-                    lease.hardware.sa818_restore = None;
-                    lease.sa818_channel = None;
-                    lease.sa818_readback = Sa818Readback::Idle;
-                    lease.sa818_program_uncertain = true;
-                    lease.version = lease.version.wrapping_add(1);
-                    return Err(Fault::Unavailable);
-                }
-                Err(fault) => return Err(fault),
-            }
-        }
-        if matches!(command, Command::Save {}) {
-            drop(book);
-            return self.save_commissioning(id, route);
-        }
-
-        if !lease.open && !matches!(command, Command::Stop {} | Command::Keepalive {}) {
+        let needs_owner = matches!(
+            command,
+            Command::Settings { .. } | Command::Measure { .. } | Command::Test { .. }
+        );
+        if !lease.open && needs_owner {
             let profile = self.compile_commissioning(
                 lease.port,
                 &lease.revision,
@@ -987,64 +882,170 @@ impl<R: Runtime> Backend<R> {
             lease.open = true;
         }
         let renewing = matches!(command, Command::Keepalive {});
-        if lease.open {
-            let mut tx_signaling_level_explicit = lease.tx_signaling_level_explicit;
-            let (input, candidate) = match command {
-                Command::Settings { settings } => {
-                    let current = &lease.reading.settings;
-                    let (next, level_explicit) =
-                        current.update_with_tx_start(settings, tx_signaling_level_explicit)?;
-                    tx_signaling_level_explicit = level_explicit;
-                    if !lease.set_site_mode && next.multiport != current.multiport {
-                        return Err(Fault::Forbidden);
-                    }
-                    let profile = if current.same_except_output_gains(&next) {
-                        None
-                    } else {
-                        Some(self.compile_commissioning(
-                            lease.port,
-                            &lease.revision,
-                            &next,
-                            &lease.hardware,
-                            lease.initial_settings.as_ref(),
-                        )?)
-                    };
-                    (Input::Settings(next), profile)
+        let mut tx_signaling_level_explicit = lease.tx_signaling_level_explicit;
+        let (input, candidate) = match command {
+            Command::ReadSa818 { ref device } | Command::UseSa818 { ref device } => {
+                if !lease.open || !lease.sa818_devices.contains(device) {
+                    return Err(Fault::Invalid);
                 }
-                Command::Measure { kind } => {
-                    if lease
-                        .hardware
-                        .selected
-                        .selected_preset
-                        .is_some_and(radio::PresetId::radioless)
-                        && kind != radio::Measurement::Voice
-                    {
+                if matches!(command, Command::ReadSa818 { .. }) {
+                    lease.sa818_readback = match self.runtime.commissioning_read_sa818(id, device) {
+                        Ok(channel) if channel.device == *device && channel.valid() => {
+                            Sa818Readback::Verified(channel)
+                        }
+                        Ok(_) | Err(Fault::Unavailable) => Sa818Readback::Unavailable,
+                        Err(fault) => return Err(fault),
+                    };
+                } else {
+                    let Sa818Readback::Verified(channel) = &lease.sa818_readback else {
+                        return Err(Fault::Conflict);
+                    };
+                    if channel.device != *device || lease.sa818_program_uncertain {
+                        return Err(Fault::Conflict);
+                    }
+                    if !lease.channel_matches_mode(channel) {
                         return Err(Fault::Invalid);
                     }
-                    let input = match &lease.sa818_channel {
-                        Some(channel)
-                            if lease.hardware.selected.capabilities.dsp_squelch
-                                && matches!(
-                                    kind,
-                                    radio::Measurement::Noise | radio::Measurement::Squelch
-                                ) =>
-                        {
-                            Input::Sa818Measure(kind, channel.clone())
-                        }
-                        _ => Input::Measure(kind),
-                    };
-                    (input, None)
+                    if lease.sa818_channel.as_ref() != Some(channel) {
+                        lease.hardware.sa818_restore = None;
+                        lease.sa818_channel = Some(channel.clone());
+                    }
                 }
-                Command::Test { signal } => (Input::Test(signal), None),
-                Command::Stop {} => (Input::Stop, None),
-                Command::Keepalive {} => (Input::Keepalive, None),
-                Command::ReadSa818 { .. }
-                | Command::UseSa818 { .. }
-                | Command::ProgramSa818 { .. } => {
-                    unreachable!("hardware programming handled before settings")
+                lease.version = lease.version.wrapping_add(1);
+                lease.until = Instant::now() + LIFETIME;
+                return Ok((
+                    self.commissioning_resource(id, lease, path, route, StatusCode::OK),
+                    None,
+                ));
+            }
+            Command::ProgramSa818 { channel } => {
+                if !lease.open
+                    || !lease.sa818_devices.contains(&channel.device)
+                    || !channel.valid()
+                    || !lease.channel_matches_mode(&channel)
+                {
+                    return Err(Fault::Invalid);
                 }
-                Command::Save {} => unreachable!("durable operation handled separately"),
-            };
+                let mut settings = lease.reading.settings.clone();
+                settings.deemphasis = true;
+                settings.tx_preemphasis = true;
+                let profile = if settings != lease.reading.settings {
+                    Some(self.compile_commissioning(
+                        lease.port,
+                        &lease.revision,
+                        &settings,
+                        &lease.hardware,
+                        lease.initial_settings.as_ref(),
+                    )?)
+                } else {
+                    None
+                };
+                let guard = self.store.files.try_edit().map_err(lock_error)?;
+                if Transaction::new(&guard, self.store.limits)
+                    .inspect()?
+                    .state
+                    .desired
+                    .revision
+                    .as_str()
+                    != lease.revision
+                {
+                    return Err(Fault::Conflict);
+                }
+                match self.runtime.commissioning_program_sa818(id, &channel) {
+                    Ok(reading) => {
+                        lease.hardware.sa818_restore = None;
+                        lease.sa818_readback = Sa818Readback::Idle;
+                        lease.reading = if let Some(profile) = profile.as_ref() {
+                            match self.runtime.commissioning_input(
+                                id,
+                                Input::Settings(settings),
+                                Some(profile),
+                            ) {
+                                Ok(reading) => reading,
+                                Err(fault) => {
+                                    lease.sa818_channel = None;
+                                    lease.sa818_program_uncertain = true;
+                                    lease.version = lease.version.wrapping_add(1);
+                                    return Err(fault);
+                                }
+                            }
+                        } else {
+                            reading
+                        };
+                        lease.sa818_channel = Some(channel);
+                        lease.sa818_program_uncertain = false;
+                        lease.version = lease.version.wrapping_add(1);
+                        lease.until = Instant::now() + LIFETIME;
+                        return Ok((
+                            self.commissioning_resource(id, lease, path, route, StatusCode::OK),
+                            None,
+                        ));
+                    }
+                    Err(Fault::Unavailable) => {
+                        lease.hardware.sa818_restore = None;
+                        lease.sa818_channel = None;
+                        lease.sa818_readback = Sa818Readback::Idle;
+                        lease.sa818_program_uncertain = true;
+                        lease.version = lease.version.wrapping_add(1);
+                        return Err(Fault::Unavailable);
+                    }
+                    Err(fault) => return Err(fault),
+                }
+            }
+            Command::Save {} => {
+                drop(book);
+                return self.save_commissioning(id, route);
+            }
+            Command::Settings { settings } => {
+                let current = &lease.reading.settings;
+                let (next, level_explicit) =
+                    current.update_with_tx_start(settings, tx_signaling_level_explicit)?;
+                tx_signaling_level_explicit = level_explicit;
+                if !lease.set_site_mode && next.multiport != current.multiport {
+                    return Err(Fault::Forbidden);
+                }
+                let profile = if current.same_except_output_gains(&next) {
+                    None
+                } else {
+                    Some(self.compile_commissioning(
+                        lease.port,
+                        &lease.revision,
+                        &next,
+                        &lease.hardware,
+                        lease.initial_settings.as_ref(),
+                    )?)
+                };
+                (Input::Settings(next), profile)
+            }
+            Command::Measure { kind } => {
+                if lease
+                    .hardware
+                    .selected
+                    .selected_preset
+                    .is_some_and(radio::PresetId::radioless)
+                    && kind != radio::Measurement::Voice
+                {
+                    return Err(Fault::Invalid);
+                }
+                let input = match &lease.sa818_channel {
+                    Some(channel)
+                        if lease.hardware.selected.capabilities.dsp_squelch
+                            && matches!(
+                                kind,
+                                radio::Measurement::Noise | radio::Measurement::Squelch
+                            ) =>
+                    {
+                        Input::Sa818Measure(kind, channel.clone())
+                    }
+                    _ => Input::Measure(kind),
+                };
+                (input, None)
+            }
+            Command::Test { signal } => (Input::Test(signal), None),
+            Command::Stop {} => (Input::Stop, None),
+            Command::Keepalive {} => (Input::Keepalive, None),
+        };
+        if lease.open {
             lease.reading = self
                 .runtime
                 .commissioning_input(id, input, candidate.as_ref())?;
@@ -1216,8 +1217,8 @@ impl<R: Runtime> Backend<R> {
                 .insert("serial".into(), json!({"device":channel.device}));
         }
         let mut graph = Graph::selected(&selected.desired);
+        // set_site_mode already checked that this desired revision had no ports.
         if lease.set_site_mode
-            && snapshot.registry.port_keys().next().is_none()
             && lease.reading.settings.multiport != Self::commissioning_multiport(&snapshot)?
         {
             let site = snapshot.registry.site_id();
@@ -1254,7 +1255,7 @@ impl<R: Runtime> Backend<R> {
         lease.save = Save::Pending;
         drop(book);
 
-        let mut attempted_monitor = false;
+        let mut attempted_monitor = None;
         let prepared = self.publish_graph(
             (&transaction, &selected),
             (&graph, &manifest),
@@ -1263,22 +1264,21 @@ impl<R: Runtime> Backend<R> {
             zone.as_deref(),
             || {
                 if let Some(channel) = &monitor_baseline {
-                    attempted_monitor = true;
-                    crate::commissioning_sa818::retune(&channel.monitor())
+                    attempted_monitor = Some(channel);
+                    self.runtime
+                        .commissioning_retune_sa818(&channel.monitor())
                         .map_err(|_| TransactionError::Conflict)?;
                 }
                 Ok(())
             },
         );
-        let rollback = attempted_monitor
-            && prepared.is_err()
-            && transaction
-                .inspect()
-                .is_ok_and(|state| state.state.desired.revision.as_str() == snapshot.revision);
-        let restore_failed = rollback
-            && monitor_baseline
-                .as_ref()
-                .is_some_and(|channel| crate::commissioning_sa818::retune(channel).is_err());
+        let restore_failed = attempted_monitor.is_some_and(|channel| {
+            prepared.is_err()
+                && transaction
+                    .inspect()
+                    .is_ok_and(|state| state.state.desired.revision.as_str() == snapshot.revision)
+                && self.runtime.commissioning_retune_sa818(channel).is_err()
+        });
         drop(guard);
         #[cfg(test)]
         if prepared.is_ok() {
@@ -1348,7 +1348,7 @@ fn owned<'a>(
     if lease.principal != *principal {
         return Err(Fault::Missing);
     }
-    if lease.until <= Instant::now() && !matches!(lease.save, Save::Pending) {
+    if lease.save.expired(lease.until, Instant::now()) {
         return Err(Fault::Gone);
     }
     Ok(lease)
@@ -1360,7 +1360,83 @@ mod tests {
     use radio::ToneOutput::{A, B, Shared};
 
     #[test]
+    fn commissioning_pending_save_outlives_its_hardware_lease() {
+        let expires = Instant::now();
+        for (save, label, expired) in [
+            (Save::Idle, "idle", true),
+            (Save::Pending, "pending", false),
+            (Save::Uncertain("selected".into()), "uncertain", true),
+            (
+                Save::Saved(json!({"desired_revision":"selected"})),
+                "saved",
+                true,
+            ),
+        ] {
+            assert_eq!(save.status(), label);
+            assert!(!save.expired(expires + Duration::from_secs(1), expires));
+            assert_eq!(save.expired(expires, expires), expired);
+        }
+    }
+
+    #[test]
+    fn commissioning_changes_preserve_unspecified_nested_fields() {
+        let initial = json!({
+            "squelch":{"pin":["1"],"inverted":true,"level":300},
+            "dtmf":{"gain_db":0.0},
+            "limiter":true,
+        });
+        let mut changed = json!({
+            "squelch":{"pin":null,"level":300},
+            "dtmf":{"gain_db":0.0},
+            "limiter":{"enabled":false},
+            "deemphasis":{"enabled":true},
+        });
+        changed_fields(&mut changed, &initial);
+        assert_eq!(
+            changed,
+            json!({
+                "squelch":{"pin":null},
+                "limiter":{"enabled":false},
+                "deemphasis":{"enabled":true},
+            })
+        );
+        let mut unchanged = json!(false);
+        changed_fields(&mut unchanged, &initial);
+        assert_eq!(unchanged, false);
+        let mut saved = object(initial);
+        overlay(&mut saved, object(changed));
+        assert_eq!(
+            Value::Object(saved),
+            json!({
+                "squelch":{"inverted":true,"level":300},
+                "dtmf":{"gain_db":0.0},
+                "limiter":{"enabled":false},
+                "deemphasis":{"enabled":true},
+            })
+        );
+    }
+
+    #[test]
+    fn commissioning_slug_uses_a_bounded_ascii_prefix() {
+        let id = fresh().unwrap();
+        let name = "   RÉPEATER / EAST --- 1234567890 1234567890 1234567890 tail";
+        let suffix = id.to_string();
+        assert_eq!(
+            slug(name, id).as_str(),
+            format!("r-peater-east-1234567890-1234567890-1234-{}", &suffix[..8])
+        );
+        assert_eq!(
+            slug("  / + *  ", id).as_str(),
+            format!("radio-{}", &suffix[..8])
+        );
+    }
+
+    #[test]
     fn commissioning_reference_and_signaling_keep_the_same_voice_lane() {
+        assert_eq!(
+            transmit_routes(Some(2), Shared, true),
+            Ok(("composite", "disabled"))
+        );
         assert_eq!(
             transmit_routes(Some(2), A, false),
             Ok(("disabled", "voice"))

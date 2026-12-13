@@ -118,8 +118,50 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             json!(["simplex", "simplex_repeater", "repeater"])
         );
         assert_eq!(inventory.body["interfaces"][0]["available"], true);
+        let media =
+            scenario
+                .client
+                .send_raw_with_identity("POST", COLLECTION, None, None, true, |curl| {
+                    curl.args([
+                        "--header",
+                        "Origin: https://console.local",
+                        "--header",
+                        "X-Rpt-Advanced-Oidc-Issuer: https://fixture.local/realms/test",
+                        "--header",
+                        "X-Rpt-Advanced-Oidc-Subject: console-commissioner",
+                        "--header",
+                        &format!("X-Rpt-Advanced-Linux-Username: {browser}"),
+                        "--header",
+                        "Content-Type: APPLICATION/HAL+JSON",
+                        "--data-binary",
+                        "{}",
+                    ]);
+                });
+        assert_eq!(media.code, 415);
+        let error: Value = serde_json::from_slice(&media.body).unwrap();
+        assert_eq!(error["error"], "unsupported_media_type");
         let selector = inventory.body["interfaces"][0]["id"].as_str().unwrap();
         let unknown = "f49c24c3-6c52-4a6b-942f-a8bd4eb56c50";
+        runtime
+            .commissioning_enabled
+            .store(false, Ordering::Release);
+        let disabled = send("GET", COLLECTION, None, None);
+        assert_eq!(disabled.code, 503, "{}", disabled.body);
+        runtime.commissioning_enabled.store(true, Ordering::Release);
+        runtime.saves_inhibited.store(true, Ordering::Release);
+        assert_eq!(send("GET", COLLECTION, None, None).code, 409);
+        runtime.saves_inhibited.store(false, Ordering::Release);
+        runtime.commissioning_claimed.store(true, Ordering::Release);
+        let unavailable = send(
+            "POST",
+            COLLECTION,
+            None,
+            Some(json!({"interface_id":selector})),
+        );
+        assert_eq!(unavailable.code, 409, "{}", unavailable.body);
+        runtime
+            .commissioning_claimed
+            .store(false, Ordering::Release);
         for (selection, status) in [
             (json!({"interface_id":""}), 422),
             (json!({"interface_id":"unknown-radio"}), 404),
@@ -186,6 +228,62 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             [(commissioning_fixture::Measurement::Voice, false)],
         );
 
+        runtime
+            .commissioning_external_carrier
+            .store(true, Ordering::Release);
+        let hardware_carrier = send(
+            "POST",
+            COLLECTION,
+            None,
+            Some(json!({"interface_id":selector})),
+        );
+        assert_eq!(hardware_carrier.code, 201, "{}", hardware_carrier.body);
+        assert_eq!(hardware_carrier.body["settings"]["cos_source"], "hardware");
+        let hardware_path = &hardware_carrier.headers["location"];
+        let read = send(
+            "POST",
+            hardware_path,
+            Some(&hardware_carrier.headers["etag"]),
+            Some(json!({"action":"read_sa818","device":FIXTURE_SA818_DEVICE})),
+        );
+        assert_eq!(read.body["sa818_read_status"], "verified");
+        let used = send(
+            "POST",
+            hardware_path,
+            Some(&read.headers["etag"]),
+            Some(json!({"action":"use_sa818","device":FIXTURE_SA818_DEVICE})),
+        );
+        assert_eq!(used.code, 200, "{}", used.body);
+        let measured = send(
+            "POST",
+            hardware_path,
+            Some(&used.headers["etag"]),
+            Some(json!({"action":"measure","kind":"noise"})),
+        );
+        assert_eq!(measured.code, 200, "{}", measured.body);
+        assert_eq!(
+            runtime
+                .commissioning_measurements
+                .lock()
+                .unwrap()
+                .drain(..)
+                .collect::<Vec<_>>(),
+            [(commissioning_fixture::Measurement::Noise, false)],
+        );
+        assert_eq!(
+            send(
+                "DELETE",
+                hardware_path,
+                Some(&measured.headers["etag"]),
+                None
+            )
+            .code,
+            204
+        );
+        runtime
+            .commissioning_external_carrier
+            .store(false, Ordering::Release);
+
         let opened = send(
             "POST",
             COLLECTION,
@@ -195,7 +293,10 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(opened.code, 201, "{}", opened.body);
         assert_eq!(opened.body["reference_heartbeat_seconds"], 6);
         assert_eq!(opened.body["settings"]["tx_signaling_level_dbfs"], -24.0);
-        assert_eq!(opened.body["sa818_devices"], json!([FIXTURE_SA818_DEVICE]));
+        assert_eq!(
+            opened.body["sa818_devices"],
+            json!([FIXTURE_SA818_DEVICE, FIXTURE_OTHER_SA818_DEVICE])
+        );
         assert!(opened.body["sa818_channel"].is_null());
         let session = &opened.headers["location"];
         let first_etag = &opened.headers["etag"];
@@ -269,10 +370,54 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             .code,
             412
         );
-        let mut staged = send("POST", session, Some(first_etag), Some(draft));
+        let incomplete = send(
+            "POST",
+            session,
+            Some(first_etag),
+            Some(json!({"action":"settings","settings":{"name":"Radio draft"}})),
+        );
+        assert_eq!(incomplete.code, 200, "{}", incomplete.body);
+        let no_callsign = send(
+            "POST",
+            session,
+            Some(&incomplete.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
+        assert_eq!(no_callsign.code, 422, "{}", no_callsign.body);
+        let mut staged = send(
+            "POST",
+            session,
+            Some(&incomplete.headers["etag"]),
+            Some(draft),
+        );
         assert_eq!(staged.code, 200, "{}", staged.body);
         assert_ne!(staged.headers["etag"], *first_etag);
         assert_eq!(staged.body["settings"]["name"], "Fixture Commissioned");
+        runtime
+            .inhibit_after_save_admission
+            .store(true, Ordering::Release);
+        let inhibited = send(
+            "POST",
+            session,
+            Some(&staged.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
+        assert_eq!(inhibited.code, 409, "{}", inhibited.body);
+        assert!(runtime.saves_inhibited.swap(false, Ordering::AcqRel));
+        assert!(runtime.commissioning.lock().unwrap().is_some());
+        assert_eq!(
+            send("GET", session, None, None).headers["etag"],
+            staged.headers["etag"],
+        );
+        let unsupported = send(
+            "POST",
+            session,
+            Some(&staged.headers["etag"]),
+            Some(json!({"action":"settings","settings":{
+                "rx_tone_family":"ctcss","rx_ctcss_source":"external"
+            }})),
+        );
+        assert_eq!(unsupported.code, 422, "{}", unsupported.body);
         staged = send(
             "POST",
             session,
@@ -339,25 +484,66 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         runtime
             .commissioning_sa818_unavailable
             .store(false, Ordering::Release);
-        let verified = send(
+        runtime
+            .commissioning_sa818_offset_hz
+            .store(i32::MAX, Ordering::Release);
+        let invalid_readback = send(
             "POST",
             session,
             Some(&unsupported.headers["etag"]),
+            Some(read.clone()),
+        );
+        assert_eq!(invalid_readback.code, 200, "{}", invalid_readback.body);
+        assert_eq!(invalid_readback.body["sa818_read_status"], "unavailable");
+        runtime
+            .commissioning_sa818_offset_hz
+            .store(0, Ordering::Release);
+        let verified = send(
+            "POST",
+            session,
+            Some(&invalid_readback.headers["etag"]),
             Some(read),
         );
         assert_eq!(verified.code, 200, "{}", verified.body);
         assert_eq!(verified.body["sa818_read_status"], "verified");
         assert_eq!(verified.body["sa818_readback"], program["channel"]);
         assert!(verified.body["sa818_channel"].is_null());
+        let different_uart = send(
+            "POST",
+            session,
+            Some(&verified.headers["etag"]),
+            Some(json!({"action":"use_sa818","device":FIXTURE_OTHER_SA818_DEVICE})),
+        );
+        assert_eq!(different_uart.code, 409, "{}", different_uart.body);
         let used = send(
             "POST",
             session,
             Some(&verified.headers["etag"]),
-            Some(use_readback),
+            Some(use_readback.clone()),
         );
         assert_eq!(used.code, 200, "{}", used.body);
         assert_eq!(used.body["sa818_channel"], verified.body["sa818_readback"]);
-        let staged_etag = &used.headers["etag"];
+        let used_again = send(
+            "POST",
+            session,
+            Some(&used.headers["etag"]),
+            Some(use_readback.clone()),
+        );
+        assert_eq!(used_again.code, 200, "{}", used_again.body);
+        runtime
+            .commissioning_reject_settings
+            .store(true, Ordering::Release);
+        let interrupted = send(
+            "POST",
+            session,
+            Some(&used_again.headers["etag"]),
+            Some(program.clone()),
+        );
+        assert_eq!(interrupted.code, 503, "{}", interrupted.body);
+        let interrupted = send("GET", session, None, None);
+        assert_eq!(interrupted.body["sa818_program_uncertain"], true);
+        assert!(interrupted.body["sa818_channel"].is_null());
+        let staged_etag = &interrupted.headers["etag"];
         let mut programmed = send("POST", session, Some(staged_etag), Some(program.clone()));
         assert_eq!(programmed.code, 200, "{}", programmed.body);
         assert_eq!(programmed.body["sa818_channel"], program["channel"]);
@@ -467,7 +653,27 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         runtime
             .commissioning_sa818_unavailable
             .store(false, Ordering::Release);
-        let retried = send("POST", session, Some(uncertain_etag), Some(program.clone()));
+        let late_readback = send(
+            "POST",
+            session,
+            Some(uncertain_etag),
+            Some(json!({"action":"read_sa818","device":FIXTURE_SA818_DEVICE})),
+        );
+        assert_eq!(late_readback.code, 200, "{}", late_readback.body);
+        assert_eq!(late_readback.body["sa818_read_status"], "verified");
+        let untrusted = send(
+            "POST",
+            session,
+            Some(&late_readback.headers["etag"]),
+            Some(use_readback),
+        );
+        assert_eq!(untrusted.code, 409, "{}", untrusted.body);
+        let retried = send(
+            "POST",
+            session,
+            Some(&late_readback.headers["etag"]),
+            Some(program.clone()),
+        );
         assert_eq!(retried.code, 200, "{}", retried.body);
         assert_eq!(retried.body["sa818_channel"], program["channel"]);
         assert_eq!(retried.body["sa818_program_uncertain"], false);
@@ -508,7 +714,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             assert_eq!(rejected.code, 422, "{}", rejected.body);
         }
         program["channel"]["offset_hz"] = json!(0);
-        let corrected = send("POST", session, Some(split_etag), Some(program));
+        let corrected = send("POST", session, Some(split_etag), Some(program.clone()));
         assert_eq!(corrected.code, 200, "{}", corrected.body);
         assert_eq!(corrected.body["sa818_channel"]["offset_hz"], 0);
         let rekeyed = send(
@@ -527,6 +733,63 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         );
         assert_eq!(stopped.code, 200, "{}", stopped.body);
         assert_eq!(stopped.body["observations"]["ptt_requested"], false);
+        let noise = send(
+            "POST",
+            session,
+            Some(&stopped.headers["etag"]),
+            Some(json!({"action":"measure","kind":"noise"})),
+        );
+        assert_eq!(noise.code, 200, "{}", noise.body);
+        let desired_before = runtime.observed().active_revision;
+        runtime
+            .commissioning_sa818_retune_errors
+            .lock()
+            .unwrap()
+            .extend([
+                crate::management::Fault::Conflict,
+                crate::management::Fault::Unavailable,
+            ]);
+        let failed = send(
+            "POST",
+            session,
+            Some(&noise.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
+        assert_eq!(failed.code, 409, "{}", failed.body);
+        assert_eq!(runtime.observed().active_revision, desired_before);
+        let commands = runtime
+            .commissioning_sa818_retunes
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|channel| channel.squelch)
+            .collect::<Vec<_>>();
+        assert_eq!(commands, [0, 4]);
+        let uncertain = send("GET", session, None, None);
+        assert_eq!(uncertain.body["sa818_program_uncertain"], true);
+        assert_eq!(uncertain.body["save_state"], "idle");
+        let resumed = send(
+            "POST",
+            session,
+            Some(&uncertain.headers["etag"]),
+            Some(json!({"action":"settings","settings":{"tx_a_gain":320}})),
+        );
+        assert_eq!(resumed.code, 200, "{}", resumed.body);
+        let retuned = send(
+            "POST",
+            session,
+            Some(&resumed.headers["etag"]),
+            Some(program.clone()),
+        );
+        assert_eq!(retuned.code, 200, "{}", retuned.body);
+        assert_eq!(retuned.body["sa818_program_uncertain"], false);
+        let stopped = send(
+            "POST",
+            session,
+            Some(&retuned.headers["etag"]),
+            Some(json!({"action":"measure","kind":"noise"})),
+        );
+        assert_eq!(stopped.code, 200, "{}", stopped.body);
         assert_eq!(
             send("GET", PORTS, None, None).body["configuration"]["members"],
             json!([])
@@ -544,6 +807,18 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let retryable = send("GET", session, None, None);
         assert_eq!(retryable.body["save_state"], "idle");
         assert_eq!(retryable.body["settings"]["name"], "Fixture Commissioned");
+        for action in [
+            json!({"action":"read_sa818","device":FIXTURE_SA818_DEVICE}),
+            program.clone(),
+        ] {
+            let closed = send(
+                "POST",
+                session,
+                Some(&retryable.headers["etag"]),
+                Some(action),
+            );
+            assert_eq!(closed.code, 422, "{}", closed.body);
+        }
         let released = send(
             "POST",
             session,
@@ -552,6 +827,17 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         );
         assert_eq!(released.code, 200, "{}", released.body);
         assert_eq!(released.headers["etag"], retryable.headers["etag"]);
+        assert!(runtime.commissioning.lock().unwrap().is_none());
+        runtime.reject_credentials.store(true, Ordering::Release);
+        let still_rejected = send(
+            "POST",
+            session,
+            Some(&released.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
+        assert_eq!(still_rejected.code, 409, "{}", still_rejected.body);
+        let released = send("GET", session, None, None);
+        assert_eq!(released.body["save_state"], "idle");
         assert!(runtime.commissioning.lock().unwrap().is_none());
         let resumed = send(
             "POST",
@@ -566,14 +852,41 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             json!([])
         );
 
-        let accepted = send(
-            "POST",
-            session,
-            Some(&resumed.headers["etag"]),
-            Some(json!({"action":"save"})),
-        );
+        let (prepare, wait) = mpsc::channel();
+        *runtime.resume_preparation.lock().unwrap() = Some(wait);
+        let accepted = thread::scope(|saves| {
+            let save = saves.spawn(|| {
+                send(
+                    "POST",
+                    session,
+                    Some(&resumed.headers["etag"]),
+                    Some(json!({"action":"save"})),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let status = send("GET", session, None, None);
+                assert_eq!(status.code, 200, "{}", status.body);
+                if status.body["save_state"] == "pending" {
+                    assert!(status.body["saved"].is_null());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "save never became pending");
+                thread::sleep(Duration::from_millis(10));
+            }
+            prepare.send(()).unwrap();
+            save.join().unwrap()
+        });
         assert_eq!(accepted.code, 201, "{}", accepted.body);
         assert!(runtime.commissioning.lock().unwrap().is_none());
+        let commands = runtime
+            .commissioning_sa818_retunes
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|channel| channel.squelch)
+            .collect::<Vec<_>>();
+        assert_eq!(commands, [0]);
         let id = accepted.body["created"].as_str().unwrap();
         let port = format!("{PORTS}{id}/");
         assert_eq!(accepted.headers["location"], port);
@@ -614,6 +927,9 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             COLLECTION
         );
         let start = json!({"existing_port":id});
+        runtime
+            .commissioning_reopen_radioless
+            .store(true, Ordering::Release);
         let reopen = send("POST", COLLECTION, None, Some(start.clone()));
         assert_eq!(reopen.code, 201, "{}", reopen.body);
         assert_eq!(reopen.body["settings"]["callsign"], "N0TEST/R");
@@ -627,6 +943,9 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
             send("GET", &port, None, None).headers["etag"],
             saved.headers["etag"]
         );
+        runtime
+            .commissioning_reopen_radioless
+            .store(false, Ordering::Release);
 
         let reopen = send("POST", COLLECTION, None, Some(start));
         assert_eq!(reopen.code, 201, "{}", reopen.body);
@@ -680,6 +999,187 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(rx.body["configuration"]["dcs"]["enabled"], true);
         assert_eq!(tx.body["configuration"]["ctcss"]["enabled"], true);
 
+        let stale = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+        assert_eq!(stale.code, 201, "{}", stale.body);
+        let stale_path = &stale.headers["location"];
+        let active = runtime.observed().active_revision.unwrap();
+        let site = send("GET", SITE_PATH, None, None);
+        runtime.rollback.store(true, Ordering::Release);
+        let changed = send(
+            "PATCH",
+            SITE_PATH,
+            Some(&site.headers["etag"]),
+            Some(
+                json!([{"op":"replace","path":"/configuration/name","value":"Changed during setup"}]),
+            ),
+        );
+        assert_eq!(changed.code, 202, "{}", changed.body);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = scenario.client.get("/api/v1/health/").body["status"].clone();
+            if status["desired_revision"] == changed.body["desired_revision"]
+                && status["historical_activation"] == "failed"
+            {
+                assert_eq!(status["active_revision"], active);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "site change did not finish rollback"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let rejected = send(
+            "POST",
+            stale_path,
+            Some(&stale.headers["etag"]),
+            Some(json!({"action":"keepalive"})),
+        );
+        assert_eq!(rejected.code, 409, "{}", rejected.body);
+        let stopped = send(
+            "POST",
+            stale_path,
+            Some(&stale.headers["etag"]),
+            Some(json!({"action":"stop"})),
+        );
+        assert_eq!(stopped.code, 200, "{}", stopped.body);
+        assert_eq!(stopped.body["observations"]["ptt_requested"], false);
+        assert_eq!(
+            send("DELETE", stale_path, Some(&stopped.headers["etag"]), None).code,
+            204
+        );
+
+        let operations = send("GET", "/api/v1/operations/", None, None);
+        let boot = operations.body["boot_id"].as_str().unwrap();
+        let request_id = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
+        let desired = send("GET", "/api/v1/status/desired/", None, None);
+        let storage = send("GET", "/api/v1/status/storage/", None, None);
+        let recovered = scenario.client.send_as_account(
+            "PUT",
+            &format!("/api/v1/operations/{boot}/{request_id}/"),
+            Some(("If-None-Match", "*")),
+            Some(&json!({"configuration":{
+                "submitted":true, "action":{"action":"restore_configuration"},
+                "restore":"last_known_good","desired_etag":desired.headers["etag"],
+                "working_fingerprint":storage.body["working_fingerprint"],
+            }})),
+            Some("console-commissioner"),
+            Some(&browser),
+        );
+        assert_eq!(
+            recovered.body["receipt"]["state"], "completed",
+            "{}",
+            recovered.body
+        );
+        scenario.client.ready();
+
+        let recent_save = send("GET", path, None, None);
+        let mut receipts = vec![(path.clone(), recent_save.headers["etag"].clone())];
+        for number in 1..16 {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let opened = loop {
+                let attempt = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+                if attempt.code != 409 || Instant::now() >= deadline {
+                    break attempt;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(opened.code, 201, "receipt {number}: {}", opened.body);
+            let lease = &opened.headers["location"];
+            let edited = send(
+                "POST",
+                lease,
+                Some(&opened.headers["etag"]),
+                Some(
+                    json!({"action":"settings","settings":{"name":format!("Calibration {number}")}}),
+                ),
+            );
+            assert_eq!(edited.code, 200, "{}", edited.body);
+            let saved = send(
+                "POST",
+                lease,
+                Some(&edited.headers["etag"]),
+                Some(json!({"action":"save"})),
+            );
+            assert_eq!(saved.code, 201, "{}", saved.body);
+            scenario.client.ready();
+            let receipt = send("GET", lease, None, None);
+            assert_eq!(receipt.body["save_state"], "saved");
+            receipts.push((lease.clone(), receipt.headers["etag"].clone()));
+        }
+        let full = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+        assert_eq!(full.code, 409, "{}", full.body);
+        assert!(runtime.commissioning.lock().unwrap().is_none());
+        for (session, tag) in receipts {
+            assert_eq!(send("DELETE", &session, Some(&tag), None).code, 204);
+        }
+
+        for multiport in [false, true] {
+            let site = send("GET", SITE_PATH, None, None);
+            let mode = send(
+                "PATCH",
+                SITE_PATH,
+                Some(&site.headers["etag"]),
+                Some(json!([{"op":"replace","path":"/configuration/multiport","value":multiport}])),
+            );
+            assert_eq!(mode.code, 202, "{}", mode.body);
+            let revision = mode.body["desired_revision"].as_str().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while runtime.observed().active_revision.as_deref() != Some(revision) {
+                assert!(Instant::now() < deadline, "site mode was never adopted");
+                thread::sleep(Duration::from_millis(10));
+            }
+            scenario.client.ready();
+            assert_eq!(
+                send("GET", SITE_PATH, None, None).body["configuration"]["multiport"],
+                multiport,
+            );
+            let second = loop {
+                let attempt = send(
+                    "POST",
+                    COLLECTION,
+                    None,
+                    Some(json!({"interface_id":FIXTURE_AUXILIARY_INTERFACE})),
+                );
+                if !multiport || attempt.code != 409 || Instant::now() >= deadline {
+                    break attempt;
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            if multiport {
+                assert_eq!(second.code, 201, "{}", second.body);
+                let lease = &second.headers["location"];
+                assert_eq!(
+                    send("DELETE", lease, Some(&second.headers["etag"]), None).code,
+                    204
+                );
+            } else {
+                assert_eq!(second.code, 409, "{}", second.body);
+                assert!(runtime.commissioning.lock().unwrap().is_none());
+            }
+        }
+
+        let storage = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
+        assert_eq!(storage.code, 201, "{}", storage.body);
+        let storage_path = &storage.headers["location"];
+        runtime
+            .commissioning_storage_unavailable
+            .store(true, Ordering::Release);
+        let refused = send(
+            "POST",
+            storage_path,
+            Some(&storage.headers["etag"]),
+            Some(json!({"action":"save"})),
+        );
+        assert_eq!(refused.code, 503, "{}", refused.body);
+        let failed = send("GET", storage_path, None, None);
+        assert_eq!(failed.body["save_state"], "uncertain");
+        assert!(failed.body["saved"].is_null());
+        assert_eq!(
+            send("DELETE", storage_path, Some(&failed.headers["etag"]), None).code,
+            204
+        );
+
         let retry = send("POST", COLLECTION, None, Some(json!({"existing_port":id})));
         assert_eq!(retry.code, 201, "{}", retry.body);
         let retry_path = &retry.headers["location"];
@@ -720,6 +1220,12 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(runtime.observed().active_revision, revision_before_save);
         assert!(late.exists());
         assert!(runtime.commissioning.lock().unwrap().is_none());
+        assert_eq!(
+            scenario.client.get("/api/v1/health/").body["status"]["storage"],
+            "external_edit"
+        );
+        let disabled = send("GET", COLLECTION, None, None);
+        assert_eq!(disabled.code, 409, "{}", disabled.body);
         assert_eq!(
             send(
                 "POST",

@@ -29,6 +29,8 @@ use std::{
 };
 
 const FIXTURE_SA818_DEVICE: &str = "/dev/ttyUSB9";
+const FIXTURE_OTHER_SA818_DEVICE: &str = "/dev/ttyUSB10";
+const FIXTURE_AUXILIARY_INTERFACE: &str = "fixture-auxiliary";
 
 #[derive(PartialEq, Eq)]
 enum WorkingEditPoint {
@@ -155,6 +157,14 @@ fn commissioning_is_unavailable_for_a_runtime_without_hardware() {
         runtime.commissioning_program_sa818(port, &channel).err(),
         Some(Fault::Unavailable)
     );
+    let unapproved = Channel {
+        device: "/tmp/not-a-serial-device".into(),
+        ..channel
+    };
+    assert_eq!(
+        runtime.commissioning_retune_sa818(&unapproved),
+        Err(Fault::Conflict)
+    );
     assert_eq!(
         runtime
             .commissioning_input(port, commissioning_fixture::Input::Stop, None)
@@ -171,8 +181,16 @@ fn commissioning_is_unavailable_for_a_runtime_without_hardware() {
 #[derive(Default)]
 pub(crate) struct RuntimeFixture {
     commissioning_enabled: AtomicBool,
+    commissioning_claimed: AtomicBool,
+    commissioning_external_carrier: AtomicBool,
+    commissioning_reopen_radioless: AtomicBool,
+    commissioning_storage_unavailable: AtomicBool,
+    inhibit_after_save_admission: AtomicBool,
     commissioning_sa818_unavailable: AtomicBool,
     commissioning_sa818_offset_hz: AtomicI32,
+    commissioning_reject_settings: AtomicBool,
+    commissioning_sa818_retunes: Mutex<Vec<crate::commissioning_sa818::Channel>>,
+    commissioning_sa818_retune_errors: Mutex<std::collections::VecDeque<Fault>>,
     commissioning_measurements: Mutex<Vec<(commissioning_fixture::Measurement, bool)>>,
     commissioning: Mutex<
         Option<(
@@ -276,6 +294,17 @@ impl RuntimeFixture {
         }
     }
 
+    fn commissioning_auxiliary_hardware() -> commissioning_fixture::PortHardware {
+        let mut hardware = Self::commissioning_hardware();
+        let device = "hw:4,0";
+        hardware.selected.id = FIXTURE_AUXILIARY_INTERFACE.into();
+        hardware.selected.label = "Auxiliary fixture radio".into();
+        hardware.selected.device_identifier = device.into();
+        hardware.selected.serial = Some("auxiliary-fixture-radio".into());
+        hardware.interface.get_mut("audio").unwrap()["device_identifier"] = json!(device);
+        hardware
+    }
+
     pub(crate) fn transport_events(&self) -> Vec<rptadv_peer_support::https::TransportEvent> {
         self.transport_events.lock().unwrap().clone()
     }
@@ -359,7 +388,10 @@ impl Runtime for RuntimeFixture {
     }
 
     fn commissioning_inventory(&self) -> Result<Vec<commissioning_fixture::Interface>, Fault> {
-        Ok(vec![Self::commissioning_hardware().selected])
+        Ok(vec![
+            Self::commissioning_hardware().selected,
+            Self::commissioning_auxiliary_hardware().selected,
+        ])
     }
 
     fn commissioning_bind(
@@ -367,11 +399,22 @@ impl Runtime for RuntimeFixture {
         selection: &commissioning_fixture::Selection,
     ) -> Result<commissioning_fixture::PortHardware, Fault> {
         let mut hardware = Self::commissioning_hardware();
+        hardware.selected.available = !self.commissioning_claimed.load(Ordering::Acquire);
+        if self.commissioning_external_carrier.load(Ordering::Acquire) {
+            hardware.selected.capabilities.cos = true;
+            hardware.selected.capabilities.dsp_squelch = false;
+        }
         match selection {
             commissioning_fixture::Selection::Discovered {
                 interface_id,
                 preset: None,
             } if *interface_id == hardware.selected.id => Ok(hardware),
+            commissioning_fixture::Selection::Discovered {
+                interface_id,
+                preset: None,
+            } if interface_id == FIXTURE_AUXILIARY_INTERFACE => {
+                Ok(Self::commissioning_auxiliary_hardware())
+            }
             commissioning_fixture::Selection::Discovered {
                 interface_id,
                 preset: Some(commissioning_fixture::PresetId::AllScanRadioless),
@@ -383,7 +426,13 @@ impl Runtime for RuntimeFixture {
                 selected.capabilities.cos = true;
                 Ok(hardware)
             }
-            commissioning_fixture::Selection::Existing { .. } => Ok(hardware),
+            commissioning_fixture::Selection::Existing { .. } => {
+                if self.commissioning_reopen_radioless.load(Ordering::Acquire) {
+                    hardware.selected.selected_preset =
+                        Some(commissioning_fixture::PresetId::AllScanRadioless);
+                }
+                Ok(hardware)
+            }
             _ => Err(Fault::Missing),
         }
     }
@@ -394,8 +443,18 @@ impl Runtime for RuntimeFixture {
         hardware: &commissioning_fixture::PortHardware,
         settings: &commissioning_fixture::Settings,
         _revision: &str,
-        _profile: &rpt_advanced_core::config::resources::profiles::radio::RadioPortProfile,
+        profile: &rpt_advanced_core::config::resources::profiles::radio::RadioPortProfile,
     ) -> Result<commissioning_fixture::Reading, Fault> {
+        if hardware
+            .selected
+            .selected_preset
+            .is_some_and(commissioning_fixture::PresetId::radioless)
+        {
+            use rpt_advanced_core::config::resources::profiles::radio::SignalSource;
+            let ptt = &profile.settings.signals.tx.ptt;
+            assert_eq!(ptt.source, SignalSource::NoActuator);
+            assert!(ptt.pins.is_empty());
+        }
         let mut owner = self.commissioning.lock().unwrap();
         if owner.is_some() {
             return Err(Fault::Conflict);
@@ -422,7 +481,10 @@ impl Runtime for RuntimeFixture {
     }
 
     fn commissioning_sa818_devices(&self) -> Vec<String> {
-        vec![FIXTURE_SA818_DEVICE.into()]
+        vec![
+            FIXTURE_SA818_DEVICE.into(),
+            FIXTURE_OTHER_SA818_DEVICE.into(),
+        ]
     }
 
     fn commissioning_read_sa818(
@@ -466,7 +528,26 @@ impl Runtime for RuntimeFixture {
         }
         self.commissioning_sa818_offset_hz
             .store(channel.offset_hz, Ordering::Release);
+        if let Some((_, hardware, _)) = self.commissioning.lock().unwrap().as_mut() {
+            hardware.sa818_restore = None;
+        }
         Ok(reading)
+    }
+
+    fn commissioning_retune_sa818(
+        &self,
+        channel: &crate::commissioning_sa818::Channel,
+    ) -> Result<(), Fault> {
+        assert!(self.commissioning.lock().unwrap().is_none());
+        self.commissioning_sa818_retunes
+            .lock()
+            .unwrap()
+            .push(channel.clone());
+        self.commissioning_sa818_retune_errors
+            .lock()
+            .unwrap()
+            .pop_front()
+            .map_or(Ok(()), Err)
     }
 
     fn commissioning_input(
@@ -477,12 +558,18 @@ impl Runtime for RuntimeFixture {
     ) -> Result<commissioning_fixture::Reading, Fault> {
         use commissioning_fixture::{Input, MeasurementState, ResultStatus};
         let mut owner = self.commissioning.lock().unwrap();
-        let (_, _, reading) = owner
+        let (_, hardware, reading) = owner
             .as_mut()
             .filter(|(owner, _, _)| *owner == id)
             .ok_or(Fault::Gone)?;
         match input {
             Input::Settings(settings) => {
+                if self
+                    .commissioning_reject_settings
+                    .swap(false, Ordering::AcqRel)
+                {
+                    return Err(Fault::Unavailable);
+                }
                 let mut without_profile_edit = reading.settings.clone();
                 without_profile_edit.tx_a_gain = settings.tx_a_gain;
                 without_profile_edit.tx_b_gain = settings.tx_b_gain;
@@ -492,6 +579,9 @@ impl Runtime for RuntimeFixture {
             Input::Test(_) => reading.observations.ptt_requested = Some(true),
             Input::Stop => reading.observations.ptt_requested = Some(false),
             ref measurement @ (Input::Measure(kind) | Input::Sa818Measure(kind, _)) => {
+                if let Input::Sa818Measure(_, channel) = measurement {
+                    hardware.sa818_restore = Some(channel.clone());
+                }
                 self.commissioning_measurements
                     .lock()
                     .unwrap()
@@ -590,10 +680,23 @@ impl Runtime for RuntimeFixture {
         Ok(())
     }
     fn permits_save(&self, _: &str) -> bool {
+        if self
+            .inhibit_after_save_admission
+            .swap(false, Ordering::AcqRel)
+        {
+            self.saves_inhibited.store(true, Ordering::Release);
+            return true;
+        }
         !self.saves_inhibited.load(Ordering::Acquire)
     }
     type Prepared = String;
     fn prepare(&self, configuration: &PreparedConfiguration, rev: &str) -> Result<String, Fault> {
+        if self
+            .commissioning_storage_unavailable
+            .swap(false, Ordering::AcqRel)
+        {
+            return Err(Fault::Storage);
+        }
         let resume = self.resume_preparation.lock().unwrap().take();
         if let Some(resume) = resume {
             resume.recv_timeout(Duration::from_secs(5)).unwrap();

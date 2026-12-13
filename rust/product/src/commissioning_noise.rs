@@ -168,4 +168,16 @@ mod tests {
         }
         assert_eq!(spectrum.classify(), Some(ReceiverNoise::Silence));
     }
+
+    #[test]
+    fn commissioning_noise_does_not_classify_energy_from_an_unfinished_block() {
+        let mut spectrum = NoiseSpectrum::new();
+        for _ in 0..25 * BLOCK {
+            spectrum.observe(0.0);
+        }
+        assert_eq!(spectrum.classify(), Some(ReceiverNoise::Silence));
+
+        spectrum.observe(0.5);
+        assert_eq!(spectrum.classify(), None);
+    }
 }

@@ -339,6 +339,13 @@ pub trait Runtime: Send + Sync + 'static {
     ) -> Result<crate::commissioning::Reading, Fault> {
         Err(Fault::Unavailable)
     }
+    /// Retune the admitted radio during publication after the setup owner releases it.
+    fn commissioning_retune_sa818(
+        &self,
+        channel: &crate::commissioning_sa818::Channel,
+    ) -> Result<(), Fault> {
+        crate::commissioning_sa818::retune(channel).map_err(|_| Fault::Conflict)
+    }
     /// Execute one operation under the existing native test owner.
     fn commissioning_input(
         &self,

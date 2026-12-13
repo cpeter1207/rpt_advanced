@@ -377,6 +377,61 @@ mod tests {
     }
 
     #[test]
+    fn audio_provider_rejects_an_incompatible_abi_or_capability() {
+        const CHILD: &str = "RPTADV_TEST_AUDIO_DESCRIPTOR_CHILD";
+        const MODE: &str = "RPTADV_TEST_COMMISSIONING_AUDIO";
+        if std::env::var_os(CHILD).is_some() {
+            let expected = if std::env::var(MODE).as_deref() == Ok("old-abi") {
+                RuntimeError::Preparation
+            } else {
+                RuntimeError::Unavailable
+            };
+            assert!(matches!(audio_provider(), Err(error) if error == expected));
+            return;
+        }
+
+        let scratch = Sysfs::fixture();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/managed_station_fixture/audio.c");
+        let library = scratch.0.join("librptadv_portaudio_alsa_adapter.so.2");
+        let compiled = Command::new("cc")
+            .args([
+                "-std=c11", "-shared", "-fPIC", "-pthread", "-Wall", "-Wextra", "-Werror",
+            ])
+            .arg(source)
+            .arg("-o")
+            .arg(library)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let previous = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        let library_path =
+            std::env::join_paths(std::iter::once(scratch.0.clone()).chain(
+                std::env::split_paths(&previous).filter(|path| !path.as_os_str().is_empty()),
+            ))
+            .unwrap();
+        for mode in [
+            "old-abi",
+            "wrong-abi",
+            "missing-capability",
+            "wrong-capability",
+        ] {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "commissioning_hardware::tests::audio_provider_rejects_an_incompatible_abi_or_capability"])
+                .env(CHILD, "1")
+                .env(MODE, mode)
+                .env("LD_LIBRARY_PATH", &library_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "audio ABI variant {mode}");
+        }
+    }
+
+    #[test]
     fn usb_identity_preserves_generic_and_branded_descriptors_as_evidence() {
         let sysfs = Sysfs::fixture();
         sysfs.write("manufacturer", b"C-Media Electronics Inc.\n");
@@ -441,6 +496,53 @@ mod tests {
     }
 
     #[test]
+    fn usb_identity_rejects_aliased_topology_components_and_external_device_paths() {
+        for (device, interface) in [
+            ("devices/usb1/unrelated", "devices/usb1/unrelated/1-2:1.0"),
+            ("devices/usb1/1-2", "devices/usb1/1-2/1-2:1.1"),
+            ("devices/usb1/1-2", "devices/usb1/1-3/1-2:1.0"),
+            ("legacy/usb1/1-2", "legacy/usb1/1-2/1-2:1.0"),
+        ] {
+            let sysfs = Sysfs::fixture();
+            fs::create_dir_all(sysfs.0.join(interface)).unwrap();
+            fs::create_dir_all(sysfs.0.join(device)).unwrap();
+            fs::write(sysfs.0.join(device).join("idVendor"), b"0d8c\n").unwrap();
+            fs::write(sysfs.0.join(device).join("idProduct"), b"0013\n").unwrap();
+            for (name, target) in [
+                ("bus/usb/devices/1-2", device),
+                ("bus/usb/devices/1-2:1.0", interface),
+                ("class/sound/card2/device", interface),
+            ] {
+                let path = sysfs.0.join(name);
+                fs::remove_file(&path).unwrap();
+                symlink(sysfs.0.join(target), path).unwrap();
+            }
+            assert!(
+                usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2).is_none(),
+                "{interface}"
+            );
+        }
+    }
+
+    #[test]
+    fn usb_discovery_accepts_only_numbered_topology_components_and_bounded_attributes() {
+        assert_eq!(usb_interface_device("1-2.3:1.0"), Some("1-2.3"));
+        for invalid in ["-2:1.0", "1-2.:1.0", "1-2:x.0", "1-2:1.x"] {
+            assert_eq!(usb_interface_device(invalid), None, "{invalid}");
+        }
+        let sysfs = Sysfs::fixture();
+        sysfs.write("manufacturer", b" \n");
+        assert_eq!(
+            usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2)
+                .unwrap()
+                .manufacturer,
+            None
+        );
+        sysfs.write("idProduct", b"013\n");
+        assert!(usb_identity(&sysfs.0, "1-2", "1-2:1.0", 2).is_none());
+    }
+
+    #[test]
     fn usb_pair_requires_both_native_directions_and_the_selected_hid_topology() {
         let mut matched: abi::rptadv_audio_usb_device_match = unsafe { std::mem::zeroed() };
         matched.struct_size = size_of_val(&matched) as u32;
@@ -487,6 +589,12 @@ mod tests {
         matched.selection.struct_size -= 1;
         assert!(usb_match("1-2", &matched, 1).is_none());
         matched.selection.struct_size += 1;
+        matched.selection.abi_version -= 1;
+        assert!(usb_match("1-2", &matched, 1).is_none());
+        matched.selection.abi_version += 1;
+        matched.struct_size -= 1;
+        assert!(usb_match("1-2", &matched, 1).is_none());
+        matched.struct_size += 1;
         matched.abi_version -= 1;
         assert!(usb_match("1-2", &matched, 1).is_none());
     }
@@ -525,6 +633,9 @@ mod tests {
         assert_eq!(mixer_paths(&paths), MixerCapabilities::default());
         paths.tx_playback_path_count = 2;
         paths.tx_playback_paths[0].capabilities = VOLUME;
+        paths.struct_size -= 1;
+        assert_eq!(mixer_paths(&paths), MixerCapabilities::default());
+        paths.struct_size += 1;
         paths.abi_version -= 1;
         assert_eq!(mixer_paths(&paths), MixerCapabilities::default());
     }

@@ -180,11 +180,20 @@ fn open(device: &str) -> Result<File, RuntimeError> {
         .find(|(path, _)| path == device)
         .ok_or(RuntimeError::Rejected)?;
     let expected = endpoint.metadata().map_err(|_| RuntimeError::Unavailable)?;
+    open_admitted(&endpoint, &expected, || serial_endpoint(Path::new(device)))
+}
+
+/// Open an admitted endpoint and confirm its identity survived the open.
+fn open_admitted(
+    endpoint: &Path,
+    expected: &fs::Metadata,
+    revalidate: impl FnOnce() -> Option<PathBuf>,
+) -> Result<File, RuntimeError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(&endpoint)
+        .open(endpoint)
         .map_err(|error| match error.raw_os_error() {
             Some(libc::EBUSY) => RuntimeError::Busy,
             _ => RuntimeError::Unavailable,
@@ -193,7 +202,7 @@ fn open(device: &str) -> Result<File, RuntimeError> {
     if !opened.file_type().is_char_device()
         || (opened.dev(), opened.ino(), opened.rdev())
             != (expected.dev(), expected.ino(), expected.rdev())
-        || serial_endpoint(Path::new(device)).as_ref() != Some(&endpoint)
+        || revalidate().as_deref() != Some(endpoint)
     {
         return Err(RuntimeError::Unavailable);
     }
@@ -293,37 +302,64 @@ impl Serial {
         let fd = file.as_raw_fd();
         // SAFETY: fd is owned by file, and the OS initializes the supplied termios record.
         let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
-        let mut exclusive: libc::c_int = 0;
-        // SAFETY: The descriptor stays open and the pointed-to records are writable.
-        unsafe {
-            if libc::tcgetattr(fd, &mut original) != 0
-                || libc::ioctl(fd, libc::TIOCGEXCL, &mut exclusive) != 0
-            {
-                return Err(RuntimeError::Unavailable);
-            }
-            if exclusive != 0 || libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) != 0 {
-                return Err(RuntimeError::Busy);
-            }
-            if libc::ioctl(fd, libc::TIOCEXCL) != 0 {
-                return Err(RuntimeError::Unavailable);
-            }
+        // SAFETY: file retains the descriptor and original is writable.
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            return Err(RuntimeError::Unavailable);
         }
+        Self::check_and_lock(&file)?;
+        Self::set_exclusive(&file)?;
         let serial = Self { file, original };
-        let mut settings = original;
-        // SAFETY: settings is a copied termios record and serial retains the descriptor.
+        serial.configure()?;
+        serial.flush_input()?;
+        Ok(serial)
+    }
+
+    fn check_and_lock(file: &File) -> Result<(), RuntimeError> {
+        let fd = file.as_raw_fd();
+        let mut exclusive: libc::c_int = 0;
+        // SAFETY: file retains the descriptor and exclusive is writable.
+        if unsafe { libc::ioctl(fd, libc::TIOCGEXCL, &mut exclusive) } != 0 {
+            return Err(RuntimeError::Unavailable);
+        }
+        // SAFETY: file retains the descriptor for the advisory lock.
+        if exclusive != 0 || unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(RuntimeError::Busy);
+        }
+        Ok(())
+    }
+
+    fn set_exclusive(file: &File) -> Result<(), RuntimeError> {
+        // SAFETY: file retains the descriptor for this call.
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCEXCL) } != 0 {
+            return Err(RuntimeError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn configure(&self) -> Result<(), RuntimeError> {
+        let fd = self.file.as_raw_fd();
+        let mut settings = self.original;
+        // SAFETY: settings is a copied termios record and self retains the descriptor.
         unsafe {
             libc::cfmakeraw(&mut settings);
             settings.c_iflag &= !(libc::IXON | libc::IXOFF | libc::IXANY);
             settings.c_cflag &= !(libc::CRTSCTS | libc::CSTOPB | libc::PARENB);
             settings.c_cflag |= libc::CLOCAL | libc::CREAD;
-            if libc::cfsetspeed(&mut settings, libc::B9600) != 0
-                || libc::tcsetattr(fd, libc::TCSANOW, &settings) != 0
-                || libc::tcflush(fd, libc::TCIFLUSH) != 0
-            {
+            // B9600 is a standard termios speed. Applying it can fail after disconnect.
+            libc::cfsetspeed(&mut settings, libc::B9600);
+            if libc::tcsetattr(fd, libc::TCSANOW, &settings) != 0 {
                 return Err(RuntimeError::Unavailable);
             }
         }
-        Ok(serial)
+        Ok(())
+    }
+
+    fn flush_input(&self) -> Result<(), RuntimeError> {
+        // SAFETY: self retains the descriptor for this call.
+        if unsafe { libc::tcflush(self.file.as_raw_fd(), libc::TCIFLUSH) } != 0 {
+            return Err(RuntimeError::Unavailable);
+        }
+        Ok(())
     }
 
     fn exchange(
@@ -350,26 +386,20 @@ impl Serial {
         let deadline = Instant::now() + timeout;
         let mut pending = command;
         while !pending.is_empty() {
-            ready(self.file.as_raw_fd(), libc::POLLOUT, deadline)?;
-            match self.file.write(pending) {
-                Ok(0) => return Err(RuntimeError::Preparation),
-                Ok(written) => pending = &pending[written..],
-                Err(error) if retry(&error) => {}
-                Err(_) => return Err(RuntimeError::Preparation),
-            }
+            let written = transfer(&mut self.file, libc::POLLOUT, deadline, |file| {
+                file.write(pending)
+            })?;
+            pending = &pending[written..];
         }
 
         let mut response = [0; 256];
         let mut total = 0;
         let mut parsed = 0;
         while total < response.len() {
-            ready(self.file.as_raw_fd(), libc::POLLIN, deadline)?;
-            match self.file.read(&mut response[total..]) {
-                Ok(0) => return Err(RuntimeError::Preparation),
-                Ok(count) => total += count,
-                Err(error) if retry(&error) => continue,
-                Err(_) => return Err(RuntimeError::Preparation),
-            }
+            let received = transfer(&mut self.file, libc::POLLIN, deadline, |file| {
+                file.read(&mut response[total..])
+            })?;
+            total += received;
             let bytes = &response[parsed..total];
             let complete = bytes
                 .iter()
@@ -393,6 +423,23 @@ impl Drop for Serial {
         unsafe {
             libc::tcsetattr(fd, libc::TCSANOW, &self.original);
             libc::ioctl(fd, libc::TIOCNXCL);
+        }
+    }
+}
+
+fn transfer(
+    file: &mut File,
+    events: libc::c_short,
+    deadline: Instant,
+    mut perform: impl FnMut(&mut File) -> io::Result<usize>,
+) -> Result<usize, RuntimeError> {
+    loop {
+        ready(file.as_raw_fd(), events, deadline)?;
+        match perform(file) {
+            Ok(0) => return Err(RuntimeError::Preparation),
+            Ok(count) => return Ok(count),
+            Err(error) if retry(&error) => {}
+            Err(_) => return Err(RuntimeError::Preparation),
         }
     }
 }
@@ -495,15 +542,23 @@ mod tests {
                 ..base.clone()
             },
             Channel {
+                offset_hz: -500_000_000,
+                ..base.clone()
+            },
+            Channel {
                 offset_hz: 1,
                 ..base.clone()
             },
             Channel {
-                rx_hz: 400_000_001,
+                rx_hz: 446_125_001,
                 ..base.clone()
             },
             Channel {
                 tx_tone: "0039".into(),
+                ..base.clone()
+            },
+            Channel {
+                tx_tone: "003x".into(),
                 ..base.clone()
             },
             Channel {
@@ -552,6 +607,7 @@ mod tests {
             Some(uart.metadata().unwrap().rdev())
         );
         assert_eq!(serial_identity("."), None);
+        assert!(serial_endpoint(Path::new("/dev/null")).is_none());
         assert!(serial_endpoint(Path::new(&alias)).is_none());
         assert_eq!(read(&alias), Err(RuntimeError::Rejected));
         let settings = Channel {
@@ -578,6 +634,21 @@ mod tests {
             .write(true)
             .open(&alias)
             .unwrap();
+        // SAFETY: the independently opened terminal remains live through both operations.
+        unsafe {
+            assert_eq!(
+                libc::flock(second_open.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB),
+                0
+            );
+        }
+        assert!(matches!(
+            Serial::claim(uart.try_clone().unwrap()),
+            Err(RuntimeError::Busy)
+        ));
+        // SAFETY: release the lock on the same live open file.
+        unsafe {
+            assert_eq!(libc::flock(second_open.as_raw_fd(), libc::LOCK_UN), 0);
+        }
         let owner = Serial::claim(uart).unwrap();
         assert!(matches!(
             Serial::claim(second_open.try_clone().unwrap()),
@@ -589,6 +660,37 @@ mod tests {
             Serial::claim(File::open(".").unwrap()),
             Err(RuntimeError::Unavailable)
         ));
+    }
+
+    #[test]
+    fn uart_open_rejects_a_reassigned_endpoint_and_a_regular_file() {
+        let (_module, uart) = pseudo_terminal();
+        let (_replacement_module, replacement_uart) = pseudo_terminal();
+        let endpoint = PathBuf::from(format!("/proc/self/fd/{}", uart.as_raw_fd()))
+            .canonicalize()
+            .unwrap();
+        let replacement = PathBuf::from(format!("/proc/self/fd/{}", replacement_uart.as_raw_fd()))
+            .canonicalize()
+            .unwrap();
+        assert_ne!(endpoint, replacement);
+        let expected = uart.metadata().unwrap();
+        assert!(matches!(
+            open_admitted(&replacement, &expected, || panic!(
+                "replaced device must fail before alias revalidation"
+            )),
+            Err(RuntimeError::Unavailable)
+        ));
+        assert!(matches!(
+            open_admitted(&endpoint, &expected, || Some(replacement)),
+            Err(RuntimeError::Unavailable)
+        ));
+
+        let temporary = std::process::Command::new("mktemp").output().unwrap();
+        assert!(temporary.status.success());
+        let file = Path::new(std::str::from_utf8(&temporary.stdout).unwrap().trim());
+        let regular = open_admitted(file, &file.metadata().unwrap(), || Some(file.to_owned()));
+        fs::remove_file(file).unwrap();
+        assert!(matches!(regular, Err(RuntimeError::Unavailable)));
     }
 
     #[test]
@@ -642,6 +744,115 @@ mod tests {
     }
 
     #[test]
+    fn tty_poll_fails_closed_on_resource_limits_and_retries_after_signal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const CHILD: &str = "RPTADV_SA818_POLL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Resource limits and signal disposition belong to the entire process.
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commissioning_sa818::tests::tty_poll_fails_closed_on_resource_limits_and_retries_after_signal",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && output.contains("test result: ok. 1 passed;"),
+                "{output}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+
+        let (mut module, uart) = pseudo_terminal();
+        let mut serial = Serial::claim(uart).unwrap();
+        let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+        // SAFETY: the records are valid and this child can restore its original soft limit.
+        let exhausted = unsafe {
+            let mut saved: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut saved), 0);
+            let limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: saved.rlim_max,
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            let result = ready(serial.file.as_raw_fd(), libc::POLLIN, deadline);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &saved), 0);
+            result
+        };
+        assert_eq!(exhausted, Err(RuntimeError::Preparation));
+        assert!(
+            Instant::now() < deadline,
+            "poll retried an invalid descriptor limit"
+        );
+
+        static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn interrupted(_: libc::c_int) {
+            INTERRUPTED.store(true, Ordering::Release);
+        }
+        // SAFETY: sigaction receives initialized writable records and a signal-safe handler.
+        let (thread, syscall, saved) = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            let mut saved: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = interrupted as *const () as usize;
+            assert_eq!(libc::sigemptyset(&mut action.sa_mask), 0);
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &action, &mut saved), 0);
+            let syscall = format!("/proc/self/task/{}/syscall", libc::gettid());
+            (libc::pthread_self(), syscall, saved)
+        };
+        let exchange = std::thread::scope(|scope| {
+            let emulator = scope.spawn(move || {
+                let mut request = [0; 15];
+                module.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"AT+DMOCONNECT\r\n");
+
+                // Wait for the same-process thread to enter the kernel before signaling.
+                let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+                loop {
+                    let call = fs::read_to_string(&syscall).unwrap();
+                    let number = call
+                        .split_whitespace()
+                        .next()
+                        .and_then(|field| field.parse::<libc::c_long>().ok());
+                    if number == Some(libc::SYS_ppoll) {
+                        break;
+                    }
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                    if number == Some(libc::SYS_poll) {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "UART thread never entered poll");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // SAFETY: the original thread lives until the scoped join.
+                assert_eq!(unsafe { libc::pthread_kill(thread, libc::SIGUSR1) }, 0);
+                while !INTERRUPTED.load(Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "UART thread did not handle the signal"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                module.write_all(b"+DMOCONNECT:0\r\n").unwrap();
+                // Keep the peer attached until the UART has consumed its reply.
+                module
+            });
+            let result = serial.exchange(b"AT+DMOCONNECT\r\n", b"+DMOCONNECT:", EXCHANGE_TIMEOUT);
+            drop(emulator.join().unwrap());
+            result
+        });
+        // SAFETY: the child owns the saved disposition and the signal has been delivered.
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGUSR1, &saved, std::ptr::null_mut()) },
+            0
+        );
+        assert_eq!(exchange, Ok(()));
+    }
+
+    #[test]
     fn tty_read_group_rejects_an_overlong_unterminated_reply() {
         let (mut module, uart) = pseudo_terminal();
         std::thread::scope(|scope| {
@@ -655,6 +866,221 @@ mod tests {
             );
             emulator.join().unwrap();
         });
+    }
+
+    #[test]
+    fn tty_exchange_fails_when_the_radio_disconnects_without_replying() {
+        let (mut module, uart) = pseudo_terminal();
+        let mut serial = Serial::claim(uart).unwrap();
+        std::thread::scope(|scope| {
+            let emulator = scope.spawn(move || {
+                let mut received = [0; 15];
+                module.read_exact(&mut received).unwrap();
+                assert_eq!(&received, b"AT+DMOCONNECT\r\n");
+                // Dropping the line without replying produces a real terminal hangup.
+            });
+            assert_eq!(
+                serial.exchange(b"AT+DMOCONNECT\r\n", b"+DMOCONNECT:", EXCHANGE_TIMEOUT),
+                Err(RuntimeError::Preparation)
+            );
+            emulator.join().unwrap();
+        });
+        assert_eq!(
+            serial.exchange(b"AT+DMOCONNECT\r\n", b"+DMOCONNECT:", EXCHANGE_TIMEOUT),
+            Err(RuntimeError::Preparation)
+        );
+        assert_eq!(
+            ready(
+                serial.file.as_raw_fd(),
+                libc::POLLPRI,
+                Instant::now() + EXCHANGE_TIMEOUT
+            ),
+            Err(RuntimeError::Preparation)
+        );
+    }
+
+    #[test]
+    fn tty_disconnect_rejects_terminal_attributes_configuration_and_flush() {
+        let (module, uart) = pseudo_terminal();
+        let serial = Serial::claim(uart).unwrap();
+        drop(module);
+
+        assert!(matches!(
+            Serial::claim(serial.file.try_clone().unwrap()),
+            Err(RuntimeError::Unavailable)
+        ));
+        assert_eq!(serial.flush_input(), Err(RuntimeError::Unavailable));
+        assert_eq!(serial.configure(), Err(RuntimeError::Unavailable));
+    }
+
+    #[test]
+    fn tty_disconnect_during_acquisition_rejects_both_exclusive_ioctls() {
+        let (module, uart) = pseudo_terminal();
+        drop(module);
+        assert_eq!(
+            Serial::check_and_lock(&uart),
+            Err(RuntimeError::Unavailable)
+        );
+
+        let (module, uart) = pseudo_terminal();
+        Serial::check_and_lock(&uart).unwrap();
+        drop(module);
+        assert_eq!(Serial::set_exclusive(&uart), Err(RuntimeError::Unavailable));
+    }
+
+    #[test]
+    fn tty_transfer_retries_when_another_reader_drains_the_ready_byte() {
+        let (mut module, uart) = pseudo_terminal();
+        let mut serial = Serial::claim(uart).unwrap();
+        let mut competing = serial.file.try_clone().unwrap();
+        module.write_all(b"a").unwrap();
+
+        let mut first = true;
+        let mut response = [0];
+        let count = transfer(
+            &mut serial.file,
+            libc::POLLIN,
+            Instant::now() + EXCHANGE_TIMEOUT,
+            |file| {
+                if first {
+                    first = false;
+                    let mut consumed = [0];
+                    competing.read_exact(&mut consumed)?;
+                    assert_eq!(&consumed, b"a");
+                    let empty = file.read(&mut response);
+                    assert_eq!(
+                        empty.as_ref().unwrap_err().raw_os_error(),
+                        Some(libc::EAGAIN)
+                    );
+                    module.write_all(b"b")?;
+                    empty
+                } else {
+                    file.read(&mut response)
+                }
+            },
+        );
+        assert_eq!(count, Ok(1));
+        assert_eq!(&response, b"b");
+    }
+
+    #[test]
+    fn tty_exchange_rejects_a_real_terminal_read_error() {
+        use std::{
+            os::{fd::AsFd, unix::process::CommandExt},
+            process::{Command, Output, Stdio},
+        };
+
+        const MODE: &str = "RPTADV_SA818_TTY_READ_TEST";
+        let command = |mode| {
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "commissioning_sa818::tests::tty_exchange_rejects_a_real_terminal_read_error",
+                ])
+                .env(MODE, mode);
+            child
+        };
+        let completed = |output: Output| {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let send = b"AT+DMOCONNECT\r\n";
+        let ack = b"+DMOCONNECT:0\r\n";
+        match std::env::var(MODE).as_deref() {
+            Ok("session") => {
+                let (mut module, uart) = pseudo_terminal();
+                // SAFETY: this subprocess creates its own session and owns these PTY descriptors.
+                let hangup = unsafe {
+                    assert!(libc::setsid() > 0);
+                    assert_eq!(libc::ioctl(uart.as_raw_fd(), libc::TIOCSCTTY, 0), 0);
+                    assert_eq!(
+                        libc::fcntl(module.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK),
+                        0
+                    );
+                    libc::signal(libc::SIGHUP, libc::SIG_IGN)
+                };
+                assert_ne!(hangup, libc::SIG_ERR);
+                let mut reader = command("reader")
+                    .process_group(0)
+                    .stdin(Stdio::from(uart))
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let received = ready(
+                    module.as_raw_fd(),
+                    libc::POLLIN,
+                    Instant::now() + EXCHANGE_TIMEOUT,
+                )
+                .and_then(|()| {
+                    let mut bytes = [0; 15];
+                    module
+                        .read_exact(&mut bytes)
+                        .map_err(|_| RuntimeError::Preparation)?;
+                    assert_eq!(&bytes, send);
+                    module.write_all(ack).map_err(|_| RuntimeError::Preparation)
+                });
+                if received.is_err() {
+                    let _ = reader.kill();
+                }
+                let output = reader.wait_with_output().unwrap();
+                drop(module);
+                // SAFETY: the PTY is closed, and hangup is this subprocess's previous handler.
+                assert_ne!(unsafe { libc::signal(libc::SIGHUP, hangup) }, libc::SIG_ERR);
+                assert_eq!(received, Ok(()));
+                completed(output);
+            }
+            Ok("reader") => {
+                let uart = File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+                // SAFETY: the records are writable and masking affects only this reader thread.
+                let mask = unsafe {
+                    let foreground = libc::tcgetpgrp(uart.as_raw_fd());
+                    assert!(foreground > 0 && foreground != libc::getpgrp());
+                    let mut mask: libc::sigset_t = std::mem::zeroed();
+                    let mut saved: libc::sigset_t = std::mem::zeroed();
+                    assert_eq!(libc::sigemptyset(&mut mask), 0);
+                    assert_eq!(libc::sigaddset(&mut mask, libc::SIGTTIN), 0);
+                    assert_eq!(libc::sigaddset(&mut mask, libc::SIGTTOU), 0);
+                    assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut saved), 0);
+                    saved
+                };
+                let mut serial = Serial::claim(uart).unwrap();
+                assert_eq!(
+                    serial.exchange(send, b"+DMOCONNECT:", EXCHANGE_TIMEOUT),
+                    Err(RuntimeError::Preparation)
+                );
+                assert_eq!(
+                    serial.file.read(&mut [0]).unwrap_err().raw_os_error(),
+                    Some(libc::EIO)
+                );
+                drop(serial);
+                // SAFETY: the reader restores the mask saved for this thread.
+                assert_eq!(
+                    unsafe {
+                        libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut())
+                    },
+                    0
+                );
+            }
+            Err(_) => completed(command("session").output().unwrap()),
+            Ok(mode) => panic!("unexpected UART test mode: {mode}"),
+        }
+    }
+
+    #[test]
+    fn serial_retries_only_interrupted_or_temporarily_unavailable_io() {
+        for (errno, retryable) in [
+            (libc::EINTR, true),
+            (libc::EAGAIN, true),
+            (libc::EIO, false),
+        ] {
+            assert_eq!(retry(&io::Error::from_raw_os_error(errno)), retryable);
+        }
     }
 
     #[test]
@@ -673,8 +1099,11 @@ mod tests {
         }
         for reply in [
             "+DMOREADGROUP:0",
+            "+DMOREADGROUP;0,441.1250,446.1250,0000,4,023N",
             "+DMOREADGROUP:0,441.1250,446.1250,0000,4",
             "+DMOREADGROUP:0,145.1250,446.1250,0000,4,023N",
+            "+DMOREADGROUP:0,41.1250,446.1250,0000,4,023N",
+            "+DMOREADGROUP:0,44a.1250,446.1250,0000,4,023N",
             "+DMOREADGROUP=0,441.125,446.1250,0000,4,023N",
             "+DMOREADGROUP=0,441.1250,446.1250,0000,4,023N,extra",
             "+DMOREADGROUP=2,441.1250,446.1250,0000,4,023N",
@@ -689,6 +1118,12 @@ mod tests {
     #[test]
     fn tty_read_programmed_group_queries_only_and_never_sets_frequency() {
         let (mut module, uart) = pseudo_terminal();
+        let alias = PathBuf::from(format!("/proc/self/fd/{}", uart.as_raw_fd()));
+        let endpoint = alias.canonicalize().unwrap();
+        let opened = open_admitted(&endpoint, &uart.metadata().unwrap(), || {
+            alias.canonicalize().ok()
+        })
+        .unwrap();
         std::thread::scope(|scope| {
             let emulator = scope.spawn(|| {
                 expect_serial(&mut module, b"AT+DMOCONNECT\r\n", b"+DMOCONNECT:0\r\n");
@@ -698,7 +1133,7 @@ mod tests {
                     b"\r\n+DMOREADGROUP=0,441.1250,446.1250,0000,4,023N\r\n",
                 );
             });
-            assert_eq!(read_group(uart, &channel().device), Ok(channel()));
+            assert_eq!(read_group(opened, &channel().device), Ok(channel()));
             emulator.join().unwrap();
         });
     }

@@ -512,6 +512,119 @@ fn native_management_distinguishes_invalid_configuration_from_unavailable_hardwa
 }
 
 #[test]
+fn commissioning_serial_commands_fail_after_the_native_owner_retires() {
+    use crate::{
+        commissioning_sa818::{Bandwidth, Channel},
+        fixture::{self, station},
+        lifecycle::tests::{fixture_engine, fixture_stop},
+    };
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    // SAFETY: the linked fixture descriptors and their callbacks are static.
+    let engine = unsafe {
+        fixture_engine(
+            station::prepare(&[], &[]),
+            fixture::host_descriptor(),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let runtime = NativeRuntime::new(engine);
+    let retired = station::LOCAL.parse().unwrap();
+    runtime.commissioning_close(retired).unwrap();
+    let channel = Channel {
+        device: "/dev/serial/by-id/fixture".into(),
+        rx_hz: 446_125_000,
+        offset_hz: 0,
+        bandwidth: Bandwidth::Narrow,
+        squelch: 4,
+        tx_tone: "0000".into(),
+        rx_tone: "0000".into(),
+    };
+    assert_eq!(
+        runtime.commissioning_read_sa818(retired, &channel.device),
+        Err(Fault::Unavailable)
+    );
+    assert!(matches!(
+        runtime.commissioning_program_sa818(retired, &channel),
+        Err(Fault::Unavailable)
+    ));
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[test]
+fn commissioning_native_retirement_times_out_when_the_revision_stays_superseded() {
+    use crate::{
+        commissioning::Capabilities,
+        fixture::{self, station},
+        lifecycle::tests::{fixture_engine, fixture_stop},
+    };
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    let port = station::LOCAL.parse().unwrap();
+    let prepared = station::prepare(
+        &[(station::LOCAL, "fixture", json!({"enabled":false}))],
+        &[(
+            station::LOCAL,
+            ResourceKind::Interface,
+            "",
+            json!({"audio":{"device_identifier":"usb"}}),
+        )],
+    );
+    let profile = prepared.runtime().radio.port(port).unwrap().clone();
+    // SAFETY: the fixture's immutable descriptors remain live throughout the Engine.
+    let engine = unsafe {
+        fixture_engine(
+            prepared,
+            fixture::host_descriptor(),
+            fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let runtime = NativeRuntime::new(engine);
+    let revision = runtime.observed().active_revision.unwrap();
+    let stale = format!("{revision}-superseded");
+    let hardware = PortHardware {
+        selected: Interface {
+            id: "usb".into(),
+            label: "Fixture radio".into(),
+            available: true,
+            device_identifier: "usb".into(),
+            serial: None,
+            location: None,
+            audio: None,
+            capabilities: Capabilities::default(),
+            control_pins: Vec::new(),
+            usb_identity: None,
+            presets: Vec::new(),
+            recommended_preset: None,
+            selected_preset: None,
+            control_note: None,
+        },
+        interface: Default::default(),
+        sa818_restore: None,
+    };
+    let opens = fixture::RADIO_OPENS.load(Ordering::Acquire);
+    assert!(matches!(
+        runtime.commissioning_open(port, &hardware, &Settings::default(), &stale, &profile),
+        Err(Fault::Conflict)
+    ));
+    assert_eq!(
+        runtime.observed().active_revision.as_deref(),
+        Some(revision.as_str())
+    );
+    assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[test]
 fn stopping_the_radio_aborts_an_admitted_preview_before_its_first_native_update() {
     use crate::{
         fixture::{

@@ -1,7 +1,7 @@
 //! One provisional physical radio. Callbacks withhold programme and hold no management locks.
 use super::{
-    Device, DeviceHandoff, GenerationSettings, Host, MAXIMUM_FRAMES, maintenance,
-    native::RadioTicket,
+    Audio, Device, DeviceHandoff, GenerationControl, GenerationSettings, Host, MAXIMUM_FRAMES,
+    maintenance, native::RadioTicket,
 };
 use crate::{
     abi,
@@ -24,11 +24,12 @@ use crate::{
 use rpt_advanced_core::{
     audio::DtmfDetector,
     config::resources::{
+        PortKey,
         candidate::{ResourceId, ResourceScope},
         profiles::radio::{AudioBackend, OutputRoute, RadioPortProfile, SignalSource, TurnoffMode},
     },
     config::{FanMode, SiteBackend},
-    runtime::RuntimeError,
+    runtime::{Runtime, RuntimeError},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde_json::{Map, Value, json};
@@ -1808,11 +1809,11 @@ impl Host {
         Ok(())
     }
 
-    fn commissioning_permitted(&mut self) -> bool {
-        let Some(domain) = self.runtime.modular_configuration() else {
-            return false;
-        };
-        let Some(port) = self.commissioning.as_ref().map(|owner| &owner.profile.key) else {
+    fn commissioning_permitted(
+        runtime: &mut Runtime<Audio, GenerationControl>,
+        port: &PortKey,
+    ) -> bool {
+        let Some(domain) = runtime.modular_configuration() else {
             return false;
         };
         if domain.scopes.values().any(|scope| {
@@ -1834,7 +1835,7 @@ impl Host {
             })
             .collect();
         enabled.into_iter().all(|name| {
-            self.runtime
+            runtime
                 .site_controller(&name)
                 .is_some_and(|site| !site.transmit_inhibited())
         })
@@ -1961,47 +1962,49 @@ impl Host {
     }
 
     fn bind_commissioning(&self, selection: &Selection) -> Result<PortHardware, RuntimeError> {
-        if let Selection::Existing { existing_port } = selection {
-            let live = self
-                .runtime
-                .modular_configuration()
-                .ok_or(RuntimeError::Unavailable)?;
-            let profile = live
-                .radio
-                .port(*existing_port)
-                .ok_or(RuntimeError::MissingNode)?;
-            let audio = &profile.interface.audio;
-            let selector = &audio.device_identifier;
-            if audio.backend == AudioBackend::Alsa {
-                return self.bind_commissioning(&Selection::Manual {
-                    manual: setup::ManualSelection {
-                        backend: setup::Backend::Alsa,
-                        device_identifier: selector.clone(),
-                    },
-                });
+        let (selector, requested) = match selection {
+            Selection::Existing { existing_port } => {
+                let live = self
+                    .runtime
+                    .modular_configuration()
+                    .ok_or(RuntimeError::Unavailable)?;
+                let profile = live
+                    .radio
+                    .port(*existing_port)
+                    .ok_or(RuntimeError::MissingNode)?;
+                let audio = &profile.interface.audio;
+                let selector = &audio.device_identifier;
+                if audio.backend == AudioBackend::Alsa {
+                    return self.bind_commissioning(&Selection::Manual {
+                        manual: setup::ManualSelection {
+                            backend: setup::Backend::Alsa,
+                            device_identifier: selector.clone(),
+                        },
+                    });
+                }
+                let mut inventory = self.inventory_commissioning(Some(*existing_port))?;
+                let index = inventory
+                    .iter()
+                    .position(|entry| {
+                        &entry.device_identifier == selector
+                            || entry.location.as_ref() == Some(selector)
+                            || !audio.usb_serial.is_empty()
+                                && entry.serial.as_ref() == Some(&audio.usb_serial)
+                    })
+                    .ok_or(RuntimeError::MissingNode)?;
+                let entry = inventory.swap_remove(index);
+                if !entry.available {
+                    return Err(RuntimeError::Busy);
+                }
+                let preset = entry.recommended_preset;
+                return Ok(hardware(entry, true, preset));
             }
-            let mut inventory = self.inventory_commissioning(Some(*existing_port))?;
-            let index = inventory
-                .iter()
-                .position(|entry| {
-                    &entry.device_identifier == selector
-                        || entry.location.as_ref() == Some(selector)
-                        || !audio.usb_serial.is_empty()
-                            && entry.serial.as_ref() == Some(&audio.usb_serial)
-                })
-                .ok_or(RuntimeError::MissingNode)?;
-            let entry = inventory.swap_remove(index);
-            if !entry.available {
-                return Err(RuntimeError::Busy);
-            }
-            let preset = entry.recommended_preset;
-            return Ok(hardware(entry, true, preset));
-        }
-        let selector = match selection {
-            Selection::Existing { .. } => unreachable!("handled existing port"),
-            Selection::Discovered { interface_id, .. } => interface_id,
+            Selection::Discovered {
+                interface_id,
+                preset,
+            } => (interface_id, *preset),
             Selection::Manual { manual } if manual.backend == setup::Backend::Usb => {
-                &manual.device_identifier
+                (&manual.device_identifier, None)
             }
             Selection::Manual { manual } => {
                 let id = manual.device_identifier.clone();
@@ -2042,10 +2045,6 @@ impl Host {
         if !entry.available {
             return Err(RuntimeError::Busy);
         }
-        let requested = match selection {
-            Selection::Discovered { preset, .. } => *preset,
-            Selection::Manual { .. } | Selection::Existing { .. } => None,
-        };
         let selected = requested.or(entry.recommended_preset);
         if selected.is_some_and(|id| !entry.presets.iter().any(|preset| preset.id == id)) {
             return Err(RuntimeError::Rejected);
@@ -2181,7 +2180,7 @@ impl Host {
     }
 
     pub(super) fn maintain_commissioning(&mut self) {
-        if self.commissioning.is_none() {
+        let Some(owner) = self.commissioning.as_ref() else {
             if self
                 .suspended_setup_port
                 .as_ref()
@@ -2190,12 +2189,10 @@ impl Host {
                 let _ = self.resume_setup_port();
             }
             return;
-        }
-        let permitted = self.commissioning_permitted();
-        let current = self.commissioning.as_ref().is_some_and(|owner| {
-            self.modular_revision_matches(&owner.revision)
-                && owner.callbacks.drive.lease_current(owner.callbacks.now())
-        });
+        };
+        let permitted = Self::commissioning_permitted(&mut self.runtime, &owner.profile.key);
+        let current = self.modular_revision_matches(&owner.revision)
+            && owner.callbacks.drive.lease_current(owner.callbacks.now());
         let owner = self.commissioning.as_mut().expect("retained owner");
         if !current || owner.closing {
             if owner.poll_close() == Ok(true) && (!current || !owner.finishing) {

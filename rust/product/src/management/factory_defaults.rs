@@ -355,6 +355,17 @@ mod tests {
     }
 
     #[test]
+    fn commissioning_catalog_preserves_an_identifier_without_content() {
+        let mut catalog = Catalog::load().unwrap();
+        let identifier = catalog.0["station_identifier"]["identifier"]
+            .as_object_mut()
+            .unwrap();
+        assert!(identifier.remove("content").is_some());
+        let authored = identifier.clone();
+        assert_eq!(catalog.station_identifier(), Some(authored));
+    }
+
+    #[test]
     fn setup_schema_and_seed_share_portable_defaults() {
         let catalog = Catalog::load().unwrap();
         let routes = inventory();

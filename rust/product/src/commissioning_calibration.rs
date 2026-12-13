@@ -196,11 +196,8 @@ fn prefer_deemphasis(
             &weights,
             &coefficients,
         );
-        let before = 10.0 * (tone.high_power / tone.low_power).log10();
-        let after = 10.0 * (corrected[4 + index % 4] / corrected[index / 4]).log10();
-        if !before.is_finite() || !after.is_finite() {
-            return None;
-        }
+        let before = twist_db(tone.low_power, tone.high_power)?;
+        let after = twist_db(corrected[index / 4], corrected[4 + index % 4])?;
         total_twist += before;
         before_min = before_min.min(before);
         before_max = before_max.max(before);
@@ -226,6 +223,11 @@ fn prefer_deemphasis(
     } else {
         None
     }
+}
+
+fn twist_db(low_power: f64, high_power: f64) -> Option<f64> {
+    let twist = 10.0 * (high_power / low_power).log10();
+    if twist.is_finite() { Some(twist) } else { None }
 }
 
 fn dominant_band(bands: &[f64]) -> Option<usize> {
@@ -286,9 +288,10 @@ pub(crate) fn fit_dtmf(
     levels.sort_by(|left, right| (left - base).abs().total_cmp(&(right - base).abs()));
     levels.dedup();
     let mut scratch = [0.0_f32; 960];
+    let mut decodes = |gain| decodes_at_gain(samples, carrier_ends, expected, gain, &mut scratch);
     let mut passing = None;
     for gain in levels {
-        if decodes_at_gain(samples, carrier_ends, expected, gain, &mut scratch)? {
+        if decodes(gain)? {
             passing = Some(gain);
             break;
         }
@@ -298,21 +301,9 @@ pub(crate) fn fit_dtmf(
     for candidate in [gain, (gain + 3.0).min(upper), (gain - 3.0).max(-30.0)] {
         if candidate + 1.5 <= upper
             && candidate - 1.5 >= -30.0
-            && decodes_at_gain(
-                samples,
-                carrier_ends,
-                expected,
-                candidate - 1.5,
-                &mut scratch,
-            )?
-            && decodes_at_gain(samples, carrier_ends, expected, candidate, &mut scratch)?
-            && decodes_at_gain(
-                samples,
-                carrier_ends,
-                expected,
-                candidate + 1.5,
-                &mut scratch,
-            )?
+            && decodes(candidate - 1.5)?
+            && decodes(candidate)?
+            && decodes(candidate + 1.5)?
         {
             return Some(candidate);
         }
@@ -356,6 +347,15 @@ fn decodes_at_gain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commissioning_dtmf_twist_requires_measurable_power_in_both_bands() {
+        assert_eq!(twist_db(0.0, 0.0), None);
+        assert_eq!(twist_db(0.0, 0.25), None);
+        assert_eq!(twist_db(0.25, 0.0), None);
+        assert_eq!(twist_db(0.25, 0.25), Some(0.0));
+        assert!((twist_db(0.0625, 0.25).unwrap() - 6.0206).abs() < 0.0001);
+    }
 
     #[test]
     fn voice_gain_targets_integrated_loudness_with_peak_headroom() {
@@ -430,6 +430,17 @@ mod tests {
         assert_eq!(fit_dtmf(&tone, &[], &['2'], 0.0), None);
     }
 
+    #[test]
+    fn commissioning_dtmf_replay_rejects_invalid_captured_carrier_boundaries() {
+        let tone = single_dtmf_tone(0.031);
+        assert!(fit_dtmf(&tone, &[tone.len()], &['1'], 0.0).is_some());
+        assert_eq!(fit_dtmf(&tone, &[tone.len() + 1], &['1'], 0.0), None);
+        assert_eq!(
+            fit_dtmf(&tone, &[tone.len() / 2, tone.len() / 4], &['1'], 0.0),
+            None
+        );
+    }
+
     fn single_dtmf_tone(level: f32) -> Vec<f32> {
         (0..4_800)
             .map(|index| {
@@ -457,6 +468,27 @@ mod tests {
         quiet[0] = 0.89;
         quiet.extend(single_dtmf_tone(0.006));
         assert_eq!(fit_dtmf(&quiet, &[], &['1'], 0.0), Some(0.0));
+    }
+
+    #[test]
+    fn commissioning_dtmf_gain_margin_rejects_a_second_digit_admitted_at_higher_gain() {
+        for (interference, midpoint_exact) in [(0.0035, true), (0.0039, false)] {
+            let mut samples = single_dtmf_tone(0.0057);
+            samples.resize(samples.len() + 4_800, 0.0);
+            samples.extend((0..4_800).map(|i| {
+                let phase = std::f64::consts::TAU * f64::from(i) / DTMF_RATE;
+                (interference * ((phase * 697.0).sin() + (phase * 1336.0).sin())) as f32
+            }));
+            let mut scratch = [0.0; 960];
+            let mut exact = |gain, expected: &[char]| {
+                decodes_at_gain(&samples, &[], expected, gain, &mut scratch)
+            };
+            assert_eq!(exact(-1.5, &['1']), Some(false));
+            assert_eq!(exact(1.5, &['1']), Some(true));
+            assert_eq!(exact(3.0, &['1']), Some(midpoint_exact));
+            assert_eq!(exact(4.5, &['1', '2']), Some(true));
+            assert_eq!(fit_dtmf(&samples, &[], &['1'], 0.0), Some(0.0));
+        }
     }
 
     const PROBE: [char; 4] = ['1', 'A', 'D', '*'];

@@ -59,6 +59,15 @@ static enum rptadv_gpio_result device_discover(struct rptadv_gpio_device_list *o
         .returned_device_count = 1,
         .devices = {identity},
     };
+    const char *mode = getenv("RPTADV_TEST_COMMISSIONING_AUDIO");
+    if (mode && strcmp(mode, "mono") == 0) {
+        /* The second HID is present without a matching ALSA capture/playback pair. */
+        output->matching_device_count = 2;
+        output->returned_device_count = 2;
+        output->devices[1] = identity;
+        output->devices[1].usb_port_numbers[0] = 2;
+        memcpy(output->devices[1].serial, "DEF", sizeof("DEF"));
+    }
     return RPTADV_GPIO_OK;
 }
 

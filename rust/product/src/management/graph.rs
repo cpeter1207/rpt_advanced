@@ -705,6 +705,10 @@ mod factory_profile_tests {
         assert!(profile.signals.tx.ctcss.enabled);
         assert!(!profile.signals.tx.dcs.enabled);
         assert!(profile.processing.voice_telemetry.is_some());
+        let repeater =
+            crate::management::commissioning::seed_existing(&mut Settings::default(), profile);
+        assert_eq!(repeater.settings.mode, Mode::Repeater);
+        assert_eq!(repeater.settings.tone_output, ToneOutput::B);
         assert!(
             candidate
                 .registry()
@@ -718,7 +722,7 @@ mod factory_profile_tests {
         station.remove("duplex_mode");
         station.insert(
             "parrot".into(),
-            json!({"enabled":false,"unlinked_only":true}),
+            json!({"enabled":true,"unlinked_only":false}),
         );
         graph.replace(general, station.clone()).unwrap();
 
@@ -775,6 +779,19 @@ mod factory_profile_tests {
         assert_eq!(graph.section_fields(audio).unwrap(), tx);
         binding.get_mut("audio").unwrap()["output_a_gain_db"] = json!(-3.0);
         assert_eq!(graph.section_fields(interface).unwrap(), binding);
+        let mut incomplete_hardware = hardware.clone();
+        incomplete_hardware
+            .interface
+            .insert("audio".into(), Value::Null);
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &settings,
+            &incomplete_hardware,
+            Some(&initial),
+        )
+        .unwrap();
+        assert_eq!(graph.section_fields(interface).unwrap(), binding);
         let rx_audio = graph.slot(scope, Kind::RxAudio).unwrap();
         assert_eq!(
             graph.section_fields(rx_audio).unwrap()["input_gain_db"],
@@ -812,6 +829,172 @@ mod factory_profile_tests {
         tx.insert("output_a_assignment".into(), json!("tone"));
         tx.insert("output_b_assignment".into(), json!("voice"));
         assert_eq!(graph.section_fields(audio).unwrap(), tx);
+
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let candidate = graph.assemble(&manifest).unwrap();
+        let profiles = candidate.resolve_radio_profiles().unwrap();
+        let simplex_repeater = crate::management::commissioning::seed_existing(
+            &mut Settings::default(),
+            profiles.port(id).unwrap(),
+        );
+        assert_eq!(simplex_repeater.settings.mode, Mode::SimplexRepeater);
+        assert_eq!(simplex_repeater.settings.tone_output, ToneOutput::A);
+        let mut settings = Settings {
+            mode: Mode::Simplex,
+            cos_pin: None,
+            ptt_pin: None,
+            tx_dcs_code: "023I".into(),
+            tx_signaling_level_dbfs: -25.0,
+            ..simplex_repeater.settings.clone()
+        };
+        settings.set_tone_families(settings.receive_tone_family(), ToneFamily::Dcs);
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &settings,
+            &hardware,
+            Some(&simplex_repeater),
+        )
+        .unwrap();
+        let new_radio = graph.section_fields(general).unwrap();
+        assert_eq!(
+            new_radio["parrot"],
+            json!({"enabled":false,"unlinked_only":false})
+        );
+        let new_rx = graph.section_fields(signal).unwrap();
+        assert_eq!(new_rx["squelch"]["pin"], json!([]));
+        let new_tx = graph.section_fields(tx_signaling).unwrap();
+        assert_eq!(new_tx["ptt"]["pin"], json!([]));
+        assert_eq!(new_tx["dcs"]["level_dbfs"], -25.0);
+        assert_ne!(new_tx["ctcss"]["level_dbfs"], -25.0);
+
+        let manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let candidate = graph.assemble(&manifest).unwrap();
+        let profiles = candidate.resolve_radio_profiles().unwrap();
+        let dcs = crate::management::commissioning::seed_existing(
+            &mut Settings::default(),
+            profiles.port(id).unwrap(),
+        );
+        assert_eq!(dcs.settings.transmit_tone_family(), ToneFamily::Dcs);
+        assert_eq!(dcs.settings.tx_signaling_level_dbfs, -25.0);
+        assert_eq!(dcs.settings.tx_dcs_code, "023I");
+        let refined = Settings {
+            tx_signaling_level_dbfs: -23.0,
+            rx_ctcss_source: CtcssSource::Dsp,
+            callsign: "W1XYZ".into(),
+            ..dcs.settings.clone()
+        };
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &refined,
+            &hardware,
+            Some(&dcs),
+        )
+        .unwrap();
+        let refined_tx = graph.section_fields(tx_signaling).unwrap();
+        assert_eq!(refined_tx["dcs"]["level_dbfs"], -23.0);
+        assert_eq!(refined_tx["ctcss"], new_tx["ctcss"]);
+        let refined_rx = graph.section_fields(signal).unwrap();
+        assert_eq!(refined_rx["ctcss"]["source"], "dsp");
+        assert_eq!(
+            refined_rx["ctcss"]["tones_hz"],
+            json!([refined.rx_ctcss_hz])
+        );
+        let metadata = graph.slot(scope, Kind::Metadata).unwrap();
+        assert_eq!(graph.section_fields(metadata).unwrap()["callsign"], "W1XYZ");
+
+        let duplex = Settings {
+            mode: Mode::Repeater,
+            ..dcs.settings.clone()
+        };
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &duplex,
+            &hardware,
+            Some(&dcs),
+        )
+        .unwrap();
+        assert_eq!(
+            graph.section_fields(general).unwrap()["duplex_mode"],
+            "full"
+        );
+        let simplex = Settings {
+            mode: Mode::Simplex,
+            ..repeater.settings.clone()
+        };
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            id,
+            &simplex,
+            &hardware,
+            Some(&repeater),
+        )
+        .unwrap();
+        assert_eq!(
+            graph.section_fields(general).unwrap()["duplex_mode"],
+            "half"
+        );
+
+        let fresh_port = fresh().unwrap();
+        assert!(matches!(
+            crate::management::commissioning::stage_sections(
+                &mut graph,
+                fresh_port,
+                &settings,
+                &hardware,
+                Some(&repeater),
+            ),
+            Err(Fault::Conflict)
+        ));
+        let simplex_repeater = Settings {
+            name: "".into(),
+            mode: Mode::SimplexRepeater,
+            ..settings
+        };
+        assert!(matches!(
+            crate::management::commissioning::stage_sections(
+                &mut graph,
+                id,
+                &simplex_repeater,
+                &hardware,
+                None,
+            ),
+            Err(Fault::Conflict)
+        ));
+        crate::management::commissioning::stage_sections(
+            &mut graph,
+            fresh_port,
+            &simplex_repeater,
+            &hardware,
+            None,
+        )
+        .unwrap();
+        let fresh_scope = Scope::Port(fresh_port);
+        let general = graph.slot(fresh_scope, Kind::Radio).unwrap();
+        let metadata = graph.slot(fresh_scope, Kind::Metadata).unwrap();
+        assert_eq!(
+            graph.section_fields(general).unwrap()["parrot"],
+            json!({"enabled":true,"unlinked_only":true})
+        );
+        assert_eq!(
+            graph.section_fields(metadata).unwrap()["name"],
+            "Radio setup"
+        );
+
+        let missing_catalog = std::env::temp_dir().join(fresh().unwrap().to_string());
+        let result =
+            super::super::factory_defaults::with_test_catalog_path(&missing_catalog, || {
+                crate::management::commissioning::stage_sections(
+                    &mut graph,
+                    fresh().unwrap(),
+                    &simplex_repeater,
+                    &hardware,
+                    None,
+                )
+            });
+        assert_eq!(result, Err(Fault::Unavailable));
     }
 
     #[test]
@@ -912,7 +1095,7 @@ mod factory_profile_tests {
             };
             preset.seed(&mut settings);
             settings.ptt_pin = Some("3".into());
-            for invalid in [
+            let invalid_settings = [
                 Settings {
                     mode: Mode::Repeater,
                     ..settings.clone()
@@ -936,12 +1119,17 @@ mod factory_profile_tests {
                 Settings {
                     tone_family: ToneFamily::Ctcss,
                     rx_tone_enabled: true,
+                    ..settings.clone()
+                },
+                Settings {
+                    tone_family: ToneFamily::Dcs,
                     tx_tone_enabled: true,
                     ..settings.clone()
                 },
-            ] {
+            ];
+            for invalid in &invalid_settings {
                 assert_eq!(
-                    stage_sections(&mut graph, id, &invalid, &hardware, None),
+                    stage_sections(&mut graph, id, invalid, &hardware, None),
                     Err(Fault::Invalid)
                 );
                 assert!(graph.ports.is_empty());
@@ -983,6 +1171,25 @@ mod factory_profile_tests {
             assert!(profile.rx_audio.enabled && profile.tx_audio.enabled);
             assert!(!profile.rx_audio.deemphasis.enabled && !profile.tx_audio.preemphasis.enabled);
             assert_eq!(profile.tx_audio.routes, routes);
+
+            let saved =
+                crate::management::commissioning::seed_existing(&mut Settings::default(), profile);
+            for invalid in &invalid_settings {
+                assert_eq!(
+                    stage_sections(&mut graph, id, invalid, &hardware, Some(&saved)),
+                    Err(Fault::Invalid)
+                );
+            }
+            let calibrated = Settings {
+                rx_gain_db: 3.0,
+                ..saved.settings.clone()
+            };
+            stage_sections(&mut graph, id, &calibrated, &hardware, Some(&saved)).unwrap();
+            let rx_audio = graph.slot(Scope::Port(id), Kind::RxAudio).unwrap();
+            assert_eq!(
+                graph.section_fields(rx_audio).unwrap()["input_gain_db"],
+                3.0
+            );
         }
     }
 
