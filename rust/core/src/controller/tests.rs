@@ -3531,6 +3531,40 @@ fn local_courtesy_delay_cancellation_and_short_receive_suppression() {
 }
 
 #[test]
+fn local_mute_preserves_queued_peer_courtesy_and_allows_the_next_real_release() {
+    let (mut node, control) = NodeController::new(
+        ControllerSettings {
+            full_duplex: true,
+            courtesy_delay_ms: 1,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings {
+            receiver: Some(media(0.4, 1)),
+            link: Some(media(0.25, 1)),
+            ..CourtesySettings::default()
+        },
+    )
+    .unwrap();
+    node.process_audio(true, false, &[], &mut [0.0; 96]);
+    node.link_unkeyed("2000", "", false);
+
+    control.rx_mute().store(1, Ordering::Release);
+    assert!(node.process_event(true, false));
+    assert!(node.take_local_receive_release().is_none());
+    let mut output = [0.0; 49];
+    node.process_audio(true, false, &[], &mut output);
+    assert_eq!(output[48], 0.25);
+
+    control.rx_mute().store(2, Ordering::Release);
+    node.process_audio(true, false, &[], &mut [0.0; 96]);
+    node.process_audio(false, false, &[], &mut output);
+    assert!(node.take_local_receive_release().is_some());
+    assert_eq!(output[48], 0.4);
+}
+
+#[test]
 fn polite_deadline_and_sample_free_interruption_select_morse() {
     let id = Identifier {
         media: media(0.5, 100),
