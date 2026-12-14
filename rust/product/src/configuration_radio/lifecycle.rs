@@ -68,14 +68,11 @@ impl PreparedStation {
         let mut args = args(generation, frames)?;
         args.providers = &bindings.manifest;
         args.callbacks = &bindings.callbacks;
+        let prepared = self.resolved()?.raw().as_ptr();
         let mut raw = ptr::null_mut();
         // SAFETY: the prepared owner, null config, retained callback environment and writable output satisfy product1.
         let status = unsafe {
-            (self.product.stations().create.expect("validated"))(
-                self.resolved.raw().as_ptr(),
-                &args,
-                &mut raw,
-            )
+            (self.product.stations().create.expect("validated"))(prepared, &args, &mut raw)
         };
         Ok(NativeStation {
             product: self.product.clone(),
@@ -135,12 +132,13 @@ impl NativeStation {
             return Err(PreparationError::UpdateInProgress);
         }
         let args = args(generation, frames)?;
+        let prepared = candidate.resolved()?.raw().as_ptr();
         let mut raw = ptr::null_mut();
         // SAFETY: a native update reuses its retained providers and callbacks. Both owners belong to the same product.
         let status = unsafe {
             (self.product.stations().prepare_update.expect("validated"))(
                 self.handle.as_ptr(),
-                candidate.resolved.raw().as_ptr(),
+                prepared,
                 &args,
                 &mut raw,
             )

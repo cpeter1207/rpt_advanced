@@ -5,10 +5,13 @@ use super::{
     equivalent, owned, template,
 };
 use rpt_advanced_core::{
-    config::resources::{candidate::ResourceId, profiles::radio::RadioPortProfile},
+    config::resources::{
+        candidate::ResourceId,
+        profiles::radio::{AudioBackend, RadioPortProfile},
+    },
     remote_base_command::RemoteCommandConfiguration,
 };
-use std::{ffi::c_void, ptr, sync::Arc};
+use std::{ptr, sync::Arc};
 
 /// Stable projection copied during a hardware-free provider visit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,10 +27,10 @@ pub struct StationInspection {
     /// Full-duplex qualification selected.
     pub full_duplex: bool,
 }
-/// One resolved station owned by the matched provider. Its accepted definition outlives every borrowed input span.
+/// Prepared controller policy and the optional provider-owned physical station.
 pub struct PreparedStation {
     // Release the opaque configuration before unloading its provider.
-    pub(super) resolved: ResolvedRadio,
+    resolved: Option<ResolvedRadio>,
     pub(super) product: Arc<Product>,
     id: ResourceId,
     controller: super::ControllerRadioPolicy,
@@ -39,6 +42,14 @@ impl RadioPreparationApi {
         p: &RadioPortProfile,
         remote_prefix: &str,
     ) -> Result<PreparedStation> {
+        if p.interface.audio.backend == AudioBackend::NetworkHub {
+            return Ok(PreparedStation {
+                resolved: None,
+                product: self.product.clone(),
+                id: p.id,
+                controller: super::ControllerRadioPolicy::from_profile(p),
+            });
+        }
         template::with_request(p, remote_prefix, |request| {
             let mut raw = ptr::null_mut();
             let mut field = None;
@@ -55,7 +66,7 @@ impl RadioPreparationApi {
             // SAFETY: the unique handle and retained callbacks belong to the same provider.
             let resolved = unsafe { ResolvedRadio::from_prepared(handle, self.product.resolved) };
             let prepared = PreparedStation {
-                resolved,
+                resolved: Some(resolved),
                 product: self.product.clone(),
                 id: p.id,
                 controller: super::ControllerRadioPolicy::from_profile(p),
@@ -71,28 +82,39 @@ impl RadioPreparationApi {
 }
 
 impl PreparedStation {
+    /// Whether this station uses the controller's software audio clock.
+    pub(crate) fn is_network_hub(&self) -> bool {
+        self.resolved.is_none()
+    }
+
+    pub(super) fn resolved(&self) -> Result<&ResolvedRadio> {
+        self.resolved
+            .as_ref()
+            .ok_or(PreparationError::Unsupported("network_hub"))
+    }
+
     /// Borrow this exact provider and prepared owner through the synchronous host call.
     pub(crate) fn binding_request(
         &self,
         candidate_identity: std::num::NonZeroU64,
-    ) -> (abi::rptadv_station_request_v1, RadioPreparationApi) {
+    ) -> Result<(abi::rptadv_station_request_v1, RadioPreparationApi)> {
         let request = abi::rptadv_station_request_v1 {
             struct_size: size_of::<abi::rptadv_station_request_v1>() as u32,
             abi_version: 1,
             port_uuid: *self.port_id().uuid().as_bytes(),
             candidate_identity: candidate_identity.get(),
             product: self.product.product.as_ptr(),
-            prepared: self.resolved.raw().as_ptr(),
+            prepared: self.resolved()?.raw().as_ptr(),
         };
-        (
+        Ok((
             request,
             RadioPreparationApi {
                 product: Arc::clone(&self.product),
             },
-        )
+        ))
     }
 
-    /// Stable registry UUID of the physical owner.
+    /// Stable registry UUID of the controller port.
     pub fn port_id(&self) -> ResourceId {
         self.id
     }
@@ -106,12 +128,17 @@ impl PreparedStation {
         if self.controller != other.controller {
             return Ok(false);
         }
+        let (left, right) = match (&self.resolved, &other.resolved) {
+            (None, None) => return Ok(true),
+            (Some(left), Some(right)) => (left, right),
+            _ => return Ok(false),
+        };
         let mut flag = 2;
         // SAFETY: the immutable handles are live and checked against their common owner.
         let status = unsafe {
             (self.product.stations().equal.expect("validated"))(
-                self.resolved.raw().as_ptr(),
-                other.resolved.raw().as_ptr(),
+                left.raw().as_ptr(),
+                right.raw().as_ptr(),
                 &mut flag,
             )
         };
@@ -119,13 +146,16 @@ impl PreparedStation {
     }
     /// Copy provider-derived remote command admission options.
     pub fn remote_commands(&self) -> Result<Option<RemoteCommandConfiguration>> {
-        self.resolved
+        let Some(resolved) = &self.resolved else {
+            return Ok(None);
+        };
+        resolved
             .remote_commands()
             .map_err(|_| PreparationError::Incompatible)
     }
     /// Visit the complete native request synchronously. All nested provider pointers expire at callback return.
     pub fn visit(&self, mut visitor: impl FnMut(&abi::UrpNativeStationConfig)) -> Result<()> {
-        self.resolved
+        self.resolved()?
             .visit(|value| {
                 visitor(value);
                 Ok(())
@@ -174,11 +204,12 @@ impl PreparedStation {
     }
     /// Create an independent negotiated-rate graph from the retained station's selected peer profile.
     pub fn prepare_peer(&self, rate: u32, frames: u32) -> Result<PreparedPeer> {
+        let prepared = self.resolved()?.raw().as_ptr();
         PreparedPeer::create(self.product.clone(), rate, |ffmpeg, out| {
             // SAFETY: the graph factory retains the FFmpeg DSO; all inputs remain live for the call.
             unsafe {
                 (self.product.stations().link_prepare.expect("validated"))(
-                    self.resolved.raw().as_ptr() as *const c_void,
+                    prepared.cast(),
                     ffmpeg,
                     rate,
                     frames,
@@ -195,6 +226,7 @@ mod tests {
     use crate::fixture::station::{self, LOCAL};
     use rpt_advanced_core::config::resources::candidate::ResourceKind;
     use serde_json::json;
+    use std::ffi::c_void;
 
     unsafe extern "C" fn visit<const RADIO_SIZE: u32, const GRACE_MS: u64>(
         _: *const c_void,

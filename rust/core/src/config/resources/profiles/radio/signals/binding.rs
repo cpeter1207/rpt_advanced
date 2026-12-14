@@ -136,6 +136,9 @@ pub(super) fn resolve(
         scancode: None,
         inverted: false,
     });
+    if interface.audio.backend == super::AudioBackend::NetworkHub {
+        return selected;
+    }
     for (object, owner) in v.values(path).collect::<Vec<_>>().into_iter().rev() {
         let src = object
             .get("source")

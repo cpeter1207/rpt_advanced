@@ -267,25 +267,33 @@ impl<'a> Graph<'a> {
         Ok(binding)
     }
 
-    /// Seed the portable settings and return the same catalog for any setup overrides.
+    /// Seed portable settings and return the catalog when one was available.
     pub(super) fn seed_port(
         &mut self,
         scope: Scope,
         profile: super::factory_defaults::PortProfile,
         has_callsign: bool,
-    ) -> Result<super::factory_defaults::Catalog, Fault> {
+    ) -> Result<Option<super::factory_defaults::Catalog>, Fault> {
         use super::factory_defaults as defaults;
-        let catalog = defaults::Catalog::load().ok_or(Fault::Unavailable)?;
-        for (kind, fields) in profile.sections(&catalog) {
-            let binding = self.ensure_section(scope, kind)?;
+        let catalog = defaults::Catalog::load();
+        if matches!(profile, defaults::PortProfile::NetworkHub) {
+            // The virtual interface is required for this port type even with an older catalog.
+            let binding = self.ensure_section(scope, Kind::Interface)?;
+            let fields = Map::from_iter([("audio".into(), json!({"backend":"network_hub"}))]);
             self.replace(binding, fields)?;
+        } else {
+            for (kind, fields) in profile.sections(catalog.as_ref().ok_or(Fault::Unavailable)?) {
+                let binding = self.ensure_section(scope, kind)?;
+                self.replace(binding, fields)?;
+            }
         }
         let site = Scope::Site(self.site);
         if has_callsign
             && self.members(site, Kind::Identifier).is_empty()
+            && let Some(catalog) = &catalog
             && let Some(mut station) = catalog.station_identifier()
         {
-            defaults::new_member(&catalog, Kind::Identifier, &mut station);
+            defaults::new_member(catalog, Kind::Identifier, &mut station);
             let binding = self.create(scope, Kind::Identifier, Some(PortKey::new("station-id")))?;
             self.replace(binding, station)?;
         }
@@ -1202,6 +1210,31 @@ mod factory_profile_tests {
                 3.0
             );
         }
+    }
+
+    #[test]
+    fn network_hub_seeds_a_virtual_interface_without_the_factory_catalog() {
+        use super::super::factory_defaults::{PortProfile, with_test_catalog_path};
+
+        let site = fresh().unwrap();
+        let mut graph = Graph {
+            site,
+            ports: Vec::new(),
+            members: Vec::new(),
+            rows: BTreeMap::new(),
+        };
+        let port = graph.create_port(PortKey::new("network"), None).unwrap();
+        let absent = std::env::temp_dir().join(fresh().unwrap().to_string());
+        with_test_catalog_path(&absent, || {
+            graph
+                .seed_port(port.scope, PortProfile::NetworkHub, false)
+                .unwrap();
+        });
+        let binding = graph.slot(port.scope, Kind::Interface).unwrap();
+        assert_eq!(
+            graph.section_fields(binding).unwrap()["audio"]["backend"],
+            "network_hub"
+        );
     }
 
     #[test]

@@ -426,11 +426,13 @@ pub(super) fn stage_sections(
         metadata["inherit_from"] = json!("site");
         metadata["enabled"] = json!(true);
         let metadata = object(metadata);
-        let catalog = graph.seed_port(
-            scope,
-            profile,
-            factory_defaults::has_station_callsign(&metadata, None),
-        )?;
+        let catalog = graph
+            .seed_port(
+                scope,
+                profile,
+                factory_defaults::has_station_callsign(&metadata, None),
+            )?
+            .ok_or(Fault::Unavailable)?;
         if settings.mode == Mode::SimplexRepeater {
             let mut general = profile
                 .sections(&catalog)

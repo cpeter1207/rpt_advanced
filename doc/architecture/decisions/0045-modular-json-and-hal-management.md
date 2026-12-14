@@ -139,8 +139,12 @@ Accepted installations keep their configuration and existing fallback behavior
 through an upgrade.
 
 The optional `configuration.factory_profile` selector on the port collection's
-POST applies the simplex, repeater, or SA818 simplex radio settings in the port
-creation transaction. The selector is consumed before storing port metadata.
+POST applies the selected setup in the port creation transaction. The selector
+is consumed before storing port metadata. Selecting Network Hub
+(`network-hub`) writes `audio.backend = "network_hub"` to the port's interface
+resource independently of the factory catalog. This backend ignores authored or
+inherited physical interface bindings while preserving port identity and
+ordinary link-service configuration.
 The site authoring schema supplies the portable settings as
 `x-factory-defaults` for an explicit site reset. Port resets continue to use
 site inheritance. Independent new identifiers and courtesies can use a

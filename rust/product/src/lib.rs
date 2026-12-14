@@ -42,6 +42,7 @@ pub mod link;
 #[cfg(target_os = "linux")]
 pub mod management;
 pub mod media;
+mod network_hub;
 pub mod phone;
 pub(crate) mod radio_feedback;
 mod remote_reply;

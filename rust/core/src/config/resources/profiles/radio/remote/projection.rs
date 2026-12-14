@@ -216,6 +216,7 @@ impl RadioPortProfile {
             audio_source: match self.interface.audio.backend {
                 AudioBackend::SoundChip => "cm119",
                 AudioBackend::Alsa => "alsa",
+                AudioBackend::NetworkHub => return None,
             },
             hamlib_model: r.hamlib_model.as_deref().unwrap_or(""),
             hamlib_options: &r.hamlib_options,

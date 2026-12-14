@@ -1,5 +1,5 @@
 //! Side-effect-free host station plans and their serialized open/update operations.
-use super::{HostServices, Radio};
+use super::{HostServices, PhysicalRadio, Radio, RadioBackend};
 use crate::{
     Error, abi,
     configuration_radio::{PreparedStation, RadioPreparationApi},
@@ -10,17 +10,19 @@ use std::{
     ptr::{self, NonNull},
 };
 
-/// One independent host-owned physical plan associated with the prepared product DSO.
-pub(crate) struct StationBinding {
+/// A prepared station endpoint. A Network Hub has no physical reservation.
+pub(crate) struct StationBinding(Option<PhysicalBinding>);
+
+struct PhysicalBinding {
     host: HostServices,
     ops: &'static abi::rptadv_station_binding_v1,
     handle: NonNull<c_void>,
     _provider: RadioPreparationApi,
 }
 // SAFETY: the host retains immutable plan contents and permits control-owner migration.
-unsafe impl Send for StationBinding {}
+unsafe impl Send for PhysicalBinding {}
 // SAFETY: this client only borrows immutable plan data; the actual radio is uniquely owned.
-unsafe impl Sync for StationBinding {}
+unsafe impl Sync for PhysicalBinding {}
 
 /// A staged change, an untouched handoff request, or a continuing operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,8 +77,13 @@ impl HostServices {
         station: &PreparedStation,
         candidate_identity: NonZeroU64,
     ) -> Result<StationBinding, Error> {
+        if station.is_network_hub() {
+            return Ok(StationBinding(None));
+        }
         let ops = self.station_ops()?;
-        let (request, provider) = station.binding_request(candidate_identity);
+        let (request, provider) = station
+            .binding_request(candidate_identity)
+            .map_err(|_| Error::Admission)?;
         let mut handle = ptr::null_mut();
         // SAFETY: all request contents are borrowed for this call; success transfers one plan.
         let result =
@@ -84,12 +91,12 @@ impl HostServices {
         if result != 0 {
             return Err(Error::Operation);
         }
-        Ok(StationBinding {
+        Ok(StationBinding(Some(PhysicalBinding {
             host: *self,
             ops,
             handle: NonNull::new(handle).ok_or(Error::Operation)?,
             _provider: provider,
-        })
+        })))
     }
 }
 
@@ -99,12 +106,21 @@ impl StationBinding {
         if maximum_frames == 0 {
             return Err(Error::Admission);
         }
+        let Some(physical) = &self.0 else {
+            if maximum_frames < crate::network_hub::FRAME_SAMPLES {
+                return Err(Error::Admission);
+            }
+            return Ok(Radio {
+                backend: RadioBackend::NetworkHub(None),
+                maximum_frames,
+            });
+        };
         let mut handle = ptr::null_mut();
         // SAFETY: the live plan is borrowed synchronously; the host independently retains its radio data.
         let code = unsafe {
-            (self.ops.open_prepared.expect("validated"))(
-                self.host.0.context,
-                self.handle.as_ptr(),
+            (physical.ops.open_prepared.expect("validated"))(
+                physical.host.0.context,
+                physical.handle.as_ptr(),
                 maximum_frames,
                 &mut handle,
             )
@@ -113,13 +129,15 @@ impl StationBinding {
             return Err(Error::Operation);
         }
         Ok(Radio {
-            services: self.host,
+            backend: RadioBackend::Physical(Box::new(PhysicalRadio {
+                services: physical.host,
+                handle: NonNull::new(handle).ok_or(Error::Operation)?,
+            })),
             maximum_frames,
-            handle: NonNull::new(handle).ok_or(Error::Operation)?,
         })
     }
 }
-impl Drop for StationBinding {
+impl Drop for PhysicalBinding {
     fn drop(&mut self) {
         // SAFETY: the plan is unique to this owner, with its host and matched DSO still retained.
         unsafe {
@@ -134,16 +152,21 @@ impl Radio {
         &mut self,
         plan: &StationBinding,
     ) -> Result<StationStage, i32> {
-        if self.services.0.context != plan.host.0.context
-            || self.services.0.station_binding != plan.host.0.station_binding
+        let (radio, plan) = match (self.physical(), plan.0.as_ref()) {
+            (None, None) => return Ok(StationStage::Staged),
+            (Some(radio), Some(plan)) => (radio, plan),
+            _ => return Ok(StationStage::Handoff),
+        };
+        if radio.services.0.context != plan.host.0.context
+            || radio.services.0.station_binding != plan.host.0.station_binding
         {
             return Err(-1);
         }
         // SAFETY: both handles belong to this host and the unique radio owner serializes changes.
         match unsafe {
             (plan.ops.stage_update.expect("validated"))(
-                self.services.0.context,
-                self.handle.as_ptr(),
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 plan.handle.as_ptr(),
             )
         } {
@@ -155,12 +178,15 @@ impl Radio {
     }
     /// Poll commitment or reversal without acknowledging an unknown disposition.
     pub(crate) fn finish_station_binding(&mut self, commit: bool) -> Result<StationFinish, i32> {
-        let finish = self.services.0.radio_update.ok_or(-7)?;
+        let Some(radio) = self.physical() else {
+            return Ok(StationFinish::Complete);
+        };
+        let finish = radio.services.0.radio_update.ok_or(-7)?;
         // SAFETY: the unique radio remains alive across pending finish attempts.
         match unsafe {
             finish(
-                self.services.0.context,
-                self.handle.as_ptr(),
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 if commit { 1 } else { 2 },
             )
         } {

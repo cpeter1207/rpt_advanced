@@ -140,7 +140,9 @@ impl Host {
                 .ok_or(RuntimeError::Unavailable)?
                 .prepare_station(profile, "6")
                 .map_err(|_| RuntimeError::Rejected)?;
-            if station.controller_policy() != active.controller_policy() {
+            if station.is_network_hub() != active.is_network_hub()
+                || station.controller_policy() != active.controller_policy()
+            {
                 return Err(RuntimeError::Rejected);
             }
             if station
