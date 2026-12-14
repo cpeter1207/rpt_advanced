@@ -573,53 +573,73 @@ fn prepared_station_requests_the_courtesy_for_the_released_source() {
 
 #[test]
 fn prepared_station_uses_general_courtesy_only_for_unassigned_sources() {
+    let factory = Some(("330/50, 500/50, 660/50", -24));
     let cases = [
-        (json!({}), Some(("330/50, 500/50, 660/50", -24))),
+        (json!({}), factory, &[][..]),
         (
             json!({"courtesy_tone":{"sequence":"770/40"},"courtesy_level_db":-27}),
             Some(("770/40", -27)),
+            &[][..],
         ),
         (
             json!({"courtesy_tone":{"sequence":"unsupported"},"courtesy_level_db":-27}),
             Some(("330/50, 500/50, 660/50", -27)),
+            &[][..],
         ),
-        (json!({"courtesy_tone":{"sequence":""}}), None),
+        (json!({"courtesy_tone":{"sequence":""}}), None, &[][..]),
+        (json!({}), factory, &["phone"][..]),
+        (json!({}), factory, &["receiver"][..]),
+        (json!({}), factory, &["receiver", "link"][..]),
+        (json!({}), factory, &["receiver", "link", "phone"][..]),
     ];
-    for (mut settings, expected) in cases {
+    for (mut settings, expected, assigned) in cases {
         settings["timing"] = json!({"courtesy_delay_ms":1});
-        let config = configuration(
-            &[(PORT, "radio")],
-            &[
-                (
-                    PORT,
-                    ResourceKind::RxSignaling,
-                    "",
-                    json!({"timing":{"kerchunk_max_ms":0}}),
-                ),
-                (PORT, ResourceKind::TelemetrySettings, "", settings),
-                (
-                    PORT,
-                    ResourceKind::Courtesy,
-                    "silent-peer",
-                    json!({"input":"link","remote_node":"2000"}),
-                ),
-            ],
-        );
-        for (source, uses_default) in [
-            ("receiver", true),
-            ("1000", true),
-            ("phone", true),
-            ("2000", false),
-            ("webrtc", false),
+        let mut members = vec![
+            (
+                PORT,
+                ResourceKind::RxSignaling,
+                "",
+                json!({"timing":{"kerchunk_max_ms":0}}),
+            ),
+            (PORT, ResourceKind::TelemetrySettings, "", settings),
+            (
+                PORT,
+                ResourceKind::Courtesy,
+                "silent-peer",
+                json!({"input":"link","remote_node":"2000"}),
+            ),
+        ];
+        members.extend(assigned.iter().map(|input| {
+            (
+                PORT,
+                ResourceKind::Courtesy,
+                *input,
+                json!({"input":input,"tone":{"sequence":"550/30"}}),
+            )
+        }));
+        let config = configuration(&[(PORT, "radio")], &members);
+        for (source, input) in [
+            ("receiver", Some("receiver")),
+            ("1000", Some("link")),
+            ("phone", Some("phone")),
+            ("2000", None),
+            ("webrtc", None),
         ] {
             let mut registered = Vec::new();
             let (mut station, mut control) = config
-                .prepare_station_controller(PORT.parse().unwrap(), 1, |_, _, recipe| {
+                .prepare_station_controller(PORT.parse().unwrap(), 1, |_, name, recipe| {
                     let tone = recipe.settings_for(None).media.tone.as_ref().unwrap();
-                    registered.push((tone.sequence.clone(), tone.level_db));
+                    registered.push((name.to_owned(), tone.sequence.clone(), tone.level_db));
                     Ok(registered.len() - 1)
                 })
                 .unwrap();
+            assert_eq!(
+                registered
+                    .iter()
+                    .any(|(name, _, _)| name == "default-courtesy"),
+                expected.is_some() && assigned.len() < 3,
+                "registered recipes with {assigned:?} assigned"
+            );
             match source {
                 "receiver" => {
                     station.process_audio(true, false, &[], &mut [0.25; 48]);
@@ -640,10 +660,17 @@ fn prepared_station_uses_general_courtesy_only_for_unassigned_sources() {
             }
             station.process_audio(false, false, &[], &mut [0.0; 96]);
             let recipe = control.take_message_request().map(|request| {
-                let (sequence, level) = &registered[request.content_index.unwrap()];
+                let (_, sequence, level) = &registered[request.content_index.unwrap()];
                 (sequence.as_str(), *level)
             });
-            assert_eq!(recipe, expected.filter(|_| uses_default), "{source}");
+            let expected = input.and_then(|input| {
+                if assigned.contains(&input) {
+                    Some(("550/30", -24))
+                } else {
+                    expected
+                }
+            });
+            assert_eq!(recipe, expected, "{source} with {assigned:?} assigned");
         }
     }
 }
