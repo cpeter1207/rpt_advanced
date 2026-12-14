@@ -187,18 +187,32 @@ impl RuntimeConfiguration {
         let mut courtesy = CourtesySettings::default();
         let mut phone_courtesy = None;
         let mut webrtc_courtesy = None;
+        let mut silent_peers = Vec::new();
+        let mut receiver_default = true;
+        let mut link_default = true;
+        let mut phone_default = true;
         for (name, entry) in &scope.media.courtesies {
-            if let Some(media) = media_for(ResourceKind::Courtesy, name, None)? {
-                if entry.input == "receiver" {
-                    courtesy.receiver = Some(media);
-                } else if entry.input == "phone" {
-                    phone_courtesy = Some(media);
-                } else if entry.input == "webrtc" {
-                    webrtc_courtesy = Some(media);
-                } else if entry.remote_node.is_empty() {
-                    courtesy.link = Some(media);
-                } else {
-                    courtesy.peers.push((entry.remote_node.clone(), media));
+            let media = media_for(ResourceKind::Courtesy, name, None)?;
+            match entry.input.as_str() {
+                "receiver" => {
+                    receiver_default = false;
+                    courtesy.receiver = media;
+                }
+                "phone" => {
+                    phone_default = false;
+                    phone_courtesy = media;
+                }
+                "webrtc" => webrtc_courtesy = media,
+                _ if entry.remote_node.is_empty() => {
+                    link_default = false;
+                    courtesy.link = media;
+                }
+                _ => {
+                    if let Some(media) = media {
+                        courtesy.peers.push((entry.remote_node.clone(), media));
+                    } else {
+                        silent_peers.push(entry.remote_node.clone());
+                    }
                 }
             }
         }
@@ -224,6 +238,18 @@ impl RuntimeConfiguration {
         }
         if let Some(media) = webrtc_courtesy {
             controller.set_webrtc_courtesy(media);
+        }
+        for peer in silent_peers {
+            controller.set_silent_courtesy_peer(peer);
+        }
+        if (receiver_default || link_default || phone_default)
+            && let Some((binding, recipe)) = &scope.media.default_courtesy
+        {
+            let index = register(*binding, "default-courtesy", recipe)?;
+            let media = messages
+                .register(index)
+                .map_err(|_| RuntimeError::Preparation)?;
+            controller.set_default_courtesy(media, receiver_default, link_default, phone_default);
         }
         controller
             .set_tails(tails)

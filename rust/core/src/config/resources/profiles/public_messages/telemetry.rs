@@ -54,6 +54,11 @@ type MemberKey = (ResourceKind, String);
 type Members = BTreeMap<MemberKey, (ResourceBinding, Object)>;
 const SCALARS: Fields = &[
     ("duck_db", Rule::Value(level)),
+    ("courtesy_level_db", Rule::Value(level)),
+    (
+        "courtesy_tone",
+        Rule::Object(&[("sequence", Rule::Value(sequence))]),
+    ),
     (
         "activity_indicator",
         Rule::Object(&[
@@ -250,6 +255,7 @@ pub struct ScopedTelemetry {
     /// Value-free fallback and unknown field warnings.
     pub warnings: Vec<CandidateWarning>,
     fields: Object,
+    courtesy_level_db: i64,
     layers: Vec<ResourceBinding>,
     members: Members,
     authors: BTreeMap<MemberKey, Vec<ResourceBinding>>,
@@ -269,6 +275,8 @@ pub struct PreparedTelemetry {
     pub tails: BTreeMap<String, ResolvedTailSettings>,
     /// Link/receiver selection and common courtesy gain.
     pub courtesies: BTreeMap<String, ResolvedCourtesySettings>,
+    /// Optional default courtesy and the source of its sequence.
+    pub default_courtesy: Option<(ResourceBinding, Composition)>,
     /// Compiled per-family named recipe for the existing controller's playback owner.
     pub recipes: BTreeMap<(&'static str, String), Composition>,
 }
@@ -393,12 +401,14 @@ impl ModularCandidate<'_> {
         let cue = ActivityIndicatorSettings::default();
         let mut canonical = json!({
             "duck_db": -20,
+            "courtesy_level_db": -24,
+            "courtesy_tone": { "sequence": "330/50, 500/50, 660/50" },
             "activity_indicator": {
                 "mode": "tone",
                 "frequency_hz": cue.frequency_hz,
                 "timing": { "interval_ms": cue.interval_ms },
             },
-            "timing": { "courtesy_delay_ms": 250, "clock_format": 12 },
+            "timing": { "courtesy_delay_ms": 640, "clock_format": 12 },
             "speech": { "voice": DEFAULT_SPEECH_VOICE, "timing": { "speed": "medium" }, "level_db": 0 },
             "morse": { "frequency_hz": 800, "timing": { "speed_wpm": 20 }, "level_db": -6 },
         })
@@ -439,6 +449,7 @@ impl ModularCandidate<'_> {
             speech,
             morse,
             duck_db: value("duck_db").as_i64().unwrap(),
+            courtesy_level_db: value("courtesy_level_db").as_i64().unwrap(),
             courtesy_delay_ms: value("timing")["courtesy_delay_ms"].as_u64().unwrap(),
             time: ResolvedTimeSettings {
                 format: value("timing")["clock_format"].as_u64().unwrap(),
@@ -496,6 +507,7 @@ impl ScopedTelemetry {
             | ["morse", "timing", "speed_wpm"]
             | ["morse", "frequency_hz"] => self.source(path),
             ["speech" | "morse", "level_db"] if kind != ResourceKind::Courtesy => self.source(path),
+            ["level_db"] if kind == ResourceKind::Courtesy => self.source(&["courtesy_level_db"]),
             _ => None,
         }
     }
@@ -504,6 +516,36 @@ impl ScopedTelemetry {
         &self,
         messages: &ScopedMessages,
     ) -> Result<PreparedTelemetry, PublicMessageError> {
+        let sequence = self.fields["courtesy_tone"]["sequence"].as_str().unwrap();
+        let default_courtesy = if sequence.is_empty() {
+            None
+        } else {
+            let binding = self
+                .source(&["courtesy_tone", "sequence"])
+                .unwrap_or(ResourceBinding {
+                    id: self.scope.id(),
+                    scope: self.scope,
+                    kind: ResourceKind::Metadata,
+                });
+            let fields = Object::from_iter([(
+                "tone".into(),
+                json!({"sequence": sequence, "level_db": self.courtesy_level_db}),
+            )]);
+            let recipe = Composition::compile_public(
+                settings("default-courtesy", &fields, &self.speech, &self.morse),
+                &PublicMessageSource::Media {
+                    speech: None,
+                    morse: None,
+                },
+                messages.definitions.clone(),
+                &messages.sources,
+                &messages.localized,
+                &messages.catalog,
+                MorseRequirement::Optional,
+            )
+            .map_err(|_| PublicMessageError::Definition(binding))?;
+            Some((binding, recipe))
+        };
         let mut result = PreparedTelemetry {
             effective: self.fields.clone(),
             members: self.members.clone(),
@@ -511,6 +553,7 @@ impl ScopedTelemetry {
             announcements: BTreeMap::new(),
             tails: BTreeMap::new(),
             courtesies: BTreeMap::new(),
+            default_courtesy,
             recipes: BTreeMap::new(),
         };
         let mut courtesy_routes = BTreeSet::new();
@@ -672,7 +715,7 @@ impl ScopedTelemetry {
                     let level_db = fields
                         .get("level_db")
                         .and_then(Value::as_i64)
-                        .unwrap_or(-20);
+                        .unwrap_or(self.courtesy_level_db);
                     canon.insert("level_db".into(), level_db.into());
                     let raw = assigned("remote_node");
                     let remote_node =
@@ -813,7 +856,9 @@ mod tests {
         let telemetry = candidate.telemetry_profile(scope).unwrap();
         assert!(telemetry.local.is_empty());
         assert_eq!(telemetry.time.format, 12);
-        assert_eq!(telemetry.courtesy_delay_ms, 250);
+        assert_eq!(telemetry.courtesy_delay_ms, 640);
+        assert_eq!(telemetry.courtesy_level_db, -24);
+        assert!(telemetry.source(&["courtesy_level_db"]).is_none());
         assert_eq!(
             telemetry.activity_indicator,
             ActivityIndicatorSettings::default()
@@ -856,8 +901,9 @@ mod tests {
                 None,
                 json!({
                     "duck_db": -17,
+                    "courtesy_level_db": -26,
                     "speech": { "voice": "station.onnx", "timing": { "speed": "slow" } },
-                    "timing": { "clock_format": 24 },
+                    "timing": { "clock_format": 24, "courtesy_delay_ms": 720 },
                     "activity_indicator": { "mode": "silent", "frequency_hz": 740, "timing": { "interval_ms": 1500 } },
                 }),
             ),
@@ -866,6 +912,7 @@ mod tests {
                 None,
                 json!({
                     "duck_db": "invalid",
+                    "courtesy_level_db": 1,
                     "speech": { "timing": { "speed_percent": 150 } },
                     "activity_indicator": { "mode": "disabled", "frequency_hz": 24000, "timing": { "interval_ms": 1 } },
                 }),
@@ -898,7 +945,12 @@ mod tests {
             (
                 b(10, site, ResourceKind::Courtesy),
                 Some("incoming"),
-                json!({"input":"link","remote_node":"001","tone":{"sequence":"440/20"}}),
+                json!({"input":"link","remote_node":"001","tone":{"sequence":"440/20/-9"}}),
+            ),
+            (
+                b(11, site, ResourceKind::Courtesy),
+                Some("local-tone"),
+                json!({"input":"receiver","level_db":-12,"tone":{"sequence":"660/20"}}),
             ),
         ];
         let members = rows
@@ -964,6 +1016,9 @@ mod tests {
             assert_eq!(settings.duck_db, -17);
             assert_eq!(settings.source(&["duck_db"]), Some(rows[2].0));
             assert_eq!(settings.time.format, 24);
+            assert_eq!(settings.courtesy_delay_ms, 720);
+            assert_eq!(settings.source(&["courtesy_level_db"]), Some(rows[2].0));
+            assert_eq!(profile.effective["courtesy_level_db"], -26);
             let indicator = settings.activity_indicator;
             assert_eq!(indicator.frequency_hz, 740);
             assert_eq!(indicator.interval_ms, 1_500);
@@ -981,9 +1036,9 @@ mod tests {
                 settings.source(&["activity_indicator", "frequency_hz"]),
                 Some(rows[2].0),
             );
-            assert_eq!(profile.recipes.len(), 4);
+            assert_eq!(profile.recipes.len(), 5);
             assert!(profile.effective.get("identifiers").is_none());
-            assert_eq!(profile.members.len(), 4);
+            assert_eq!(profile.members.len(), 5);
             assert_eq!(
                 settings
                     .member_source(ResourceKind::Announcement, "main", &["speech", "model"])
@@ -1001,7 +1056,28 @@ mod tests {
             assert_eq!(profile.identifiers["main"].interval_ms, 314159);
             assert_eq!(profile.announcements["main"].speech_model, "station.onnx");
             assert_eq!(profile.tails["night"].delay_ms, 510);
-            assert_eq!(profile.courtesies["incoming"].input, "link");
+            let incoming = &profile.courtesies["incoming"];
+            assert_eq!(incoming.input, "link");
+            assert_eq!(incoming.level_db, -26);
+            assert_eq!(incoming.tone_sequence, "440/20/-9");
+            assert_eq!(
+                profile.members[&(ResourceKind::Courtesy, "incoming".into())].1["level_db"],
+                -26
+            );
+            assert_eq!(
+                settings.member_source(ResourceKind::Courtesy, "incoming", &["level_db"]),
+                Some(rows[2].0)
+            );
+            assert_eq!(profile.courtesies["local-tone"].level_db, -12);
+            assert!(
+                settings
+                    .member_source(ResourceKind::Announcement, "main", &["level_db"])
+                    .is_none()
+            );
+            assert_eq!(
+                settings.member_source(ResourceKind::Courtesy, "local-tone", &["level_db"]),
+                Some(rows[10].0)
+            );
             if scope == site {
                 assert_eq!(profile.announcements["main"].speech_speed_percent, 75);
             }

@@ -467,6 +467,12 @@ fn manual_identifier_and_tail_success_satisfy_their_automatic_opportunity() {
                         "",
                         json!({"timing":{"kerchunk_max_ms":0}}),
                     ),
+                    (
+                        PORT,
+                        ResourceKind::TelemetrySettings,
+                        "",
+                        json!({"courtesy_tone":{"sequence":""}}),
+                    ),
                     (PORT, kind, "report", fields),
                 ],
             ),
@@ -9804,11 +9810,18 @@ fn registered_numeric_alias_waits_for_requester_then_fans_out_only_to_configured
             true,
             None,
             json!({"mappings":{"alias":{"command":"A","protected":false,"action":"message"}}}),
-            &[(
-                "message",
-                "report",
-                json!({"dtmf_id":"7","locales":{"en-US":{"text":"Ready","tts":"Ready","morse":"OK"}},"playback":{"destination":route}}),
-            )],
+            &[
+                (
+                    "message",
+                    "report",
+                    json!({"dtmf_id":"7","locales":{"en-US":{"text":"Ready","tts":"Ready","morse":"OK"}},"playback":{"destination":route}}),
+                ),
+                (
+                    "telemetry-settings",
+                    "",
+                    json!({"courtesy_tone":{"sequence":""}}),
+                ),
+            ],
             &CapturingMedia(log.clone()),
         );
         let mut add = |name: &str| {

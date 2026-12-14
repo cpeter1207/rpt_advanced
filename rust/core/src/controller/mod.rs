@@ -282,6 +282,7 @@ pub struct NodeController {
     activity: ActivitySnapshot,
     now: u64,
     receiver: bool,
+    receive_gate_epoch: u64,
     linked: bool,
     receiver_key: u64,
     receiver_unkey: u64,
@@ -457,6 +458,7 @@ impl NodeController {
                 activity: ActivitySnapshot::new(),
                 now: 0,
                 receiver: false,
+                receive_gate_epoch: 0,
                 linked: false,
                 receiver_key: 0,
                 receiver_unkey: 0,
@@ -489,6 +491,22 @@ impl NodeController {
     /// Install an optional phone courtesy before publishing the station to audio.
     pub(crate) fn set_phone_courtesy(&mut self, media: PreparedMedia) {
         self.courtesy.set_phone(media);
+    }
+
+    /// Suppress lower-priority courtesy tones for a named silent link assignment.
+    pub(crate) fn set_silent_courtesy_peer(&mut self, peer: String) {
+        self.courtesy.set_silent_peer(peer);
+    }
+
+    /// Apply one prepared default to release sources with no named assignment.
+    pub(crate) fn set_default_courtesy(
+        &mut self,
+        media: PreparedMedia,
+        receiver: bool,
+        link: bool,
+        phone: bool,
+    ) {
+        self.courtesy.set_default(media, receiver, link, phone);
     }
 
     /// Install an optional WebRTC courtesy before publishing the station to audio.
@@ -690,6 +708,15 @@ impl NodeController {
     pub fn receive_epoch(&self) -> u64 {
         self.telemetry.rx_muted.load(Ordering::Acquire)
     }
+
+    fn sync_receive_gate(&mut self) {
+        let epoch = self.receive_epoch();
+        if self.receive_gate_epoch != epoch {
+            self.receive_gate_epoch = epoch;
+            // Reset receive history when mute changes to avoid inventing an unkey.
+            self.receiver = false;
+        }
+    }
     /// Apply a sample-free receive edge without advancing playback or elapsed time.
     pub fn process_event(&mut self, receiving: bool, linked: bool) -> bool {
         let receiving = self.admits_local_receive(receiving);
@@ -724,6 +751,7 @@ impl NodeController {
         linked: bool,
         source_activity: bool,
     ) -> bool {
+        self.sync_receive_gate();
         self.sync_parrot_lifecycle();
         self.apply_parrot_disable();
         self.sync_automatic_telemetry();
@@ -802,6 +830,7 @@ impl NodeController {
         }) {
             return self.process_event_with_activity(receiving, linked, source_activity);
         }
+        self.sync_receive_gate();
         self.activity.set_active(source_activity);
         if let Some(output) = &mut parrot_output {
             output.samples.fill(0.0);

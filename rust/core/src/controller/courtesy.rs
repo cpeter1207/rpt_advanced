@@ -32,7 +32,7 @@ struct Pending {
 
 pub(super) struct CourtesyPlanner {
     pub media: Vec<PreparedMedia>,
-    peers: Vec<(String, usize)>,
+    peers: Vec<(String, Option<usize>)>,
     receiver: Option<usize>,
     link: Option<usize>,
     phone: Option<usize>,
@@ -57,7 +57,7 @@ impl CourtesyPlanner {
             .filter(|(_, m)| m.1)
             .map(|(name, m)| {
                 media.push(m);
-                (name, media.len() - 1)
+                (name, Some(media.len() - 1))
             })
             .collect();
         Self {
@@ -110,7 +110,7 @@ impl CourtesyPlanner {
                         .find(|(peer, _)| peer == name)
                         .map(|(_, index)| *index)
                 })
-                .or(self.link)
+                .unwrap_or(self.link)
         };
         self.cancel_waiting(now, trace, "superseded");
         self.pending = chosen.map(|media| Pending {
@@ -120,6 +120,24 @@ impl CourtesyPlanner {
             ticket: trace.queue(now, "courtesy", "local", Some(due)),
         });
     }
+    pub fn set_silent_peer(&mut self, peer: String) {
+        self.peers.push((peer, None));
+    }
+
+    pub fn set_default(&mut self, media: PreparedMedia, receiver: bool, link: bool, phone: bool) {
+        let index = Some(self.media.len());
+        self.media.push(media);
+        if receiver {
+            self.receiver = index;
+        }
+        if link {
+            self.link = index;
+        }
+        if phone {
+            self.phone = index;
+        }
+    }
+
     pub fn set_phone(&mut self, media: PreparedMedia) {
         self.phone = Some(self.media.len());
         self.media.push(media);

@@ -1130,6 +1130,12 @@ fn exercise_positive_phone(scenario: &Scenario<'_>, suspend: Option<&AtomicBool>
         &format!("{path}radio/"),
         json!({"duplex_mode":"full"}),
     );
+    // The RF counters below measure caller audio and mute fencing.
+    put(
+        &client,
+        &format!("{path}telemetry/settings/"),
+        json!({"courtesy_tone":{"sequence":""}}),
+    );
     let pin = "$argon2id$v=19$m=19456,t=2,p=1$c2l4dGVlbi1ieXRlLXNhbHQ$JJvcFomwgumB44bmQdOCEbN00saqrIis8c6S0WG6Kzw";
     let mailbox = edit(
         &client,

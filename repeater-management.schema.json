@@ -2776,6 +2776,23 @@
           "maximum": 0,
           "default": -20
         },
+        "courtesy_level_db": {
+          "type": "integer",
+          "minimum": -60,
+          "maximum": 0,
+          "default": -24
+        },
+        "courtesy_tone": {
+          "type": "object",
+          "properties": {
+            "sequence": {
+              "type": "string",
+              "default": "330/50, 500/50, 660/50",
+              "description": "Default sequence for receiver, link, and phone releases without a matching courtesy assignment. An empty sequence disables the default. Uses the existing tone-sequence grammar."
+            }
+          },
+          "additionalProperties": false
+        },
         "activity_indicator": {
           "type": "object",
           "properties": {
@@ -2814,7 +2831,7 @@
             "courtesy_delay_ms": {
               "type": "integer",
               "minimum": 0,
-              "default": 250
+              "default": 640
             },
             "clock_format": {
               "type": "integer",
