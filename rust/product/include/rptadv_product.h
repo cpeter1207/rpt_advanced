@@ -974,7 +974,7 @@ const struct rptadv_product_descriptor_v1 *rptadv_product_descriptor_v1(void);
 #define RPTADV_STORE_MAINTENANCE_ABI_VERSION 1U
 /** NUL-padded capability for the optional local-only maintenance descriptor. */
 #define RPTADV_STORE_MAINTENANCE_CAPABILITY "rptadv.store1"
-/** Verify selected graph and report safe hashes/counts. */
+/** Verify the selected graph and report hashes, counts, and captured revisions. */
 #define RPTADV_STORE_INSPECT 1U
 /** Collect only verified registered unreachable artifacts. */
 #define RPTADV_STORE_GC 2U
@@ -988,6 +988,13 @@ const struct rptadv_product_descriptor_v1 *rptadv_product_descriptor_v1(void);
 #define RPTADV_STORE_RETAIN 6U
 /** Select the initial zero-port site or resume its interrupted first publication. */
 #define RPTADV_STORE_INIT 7U
+/** Verify a staged native backup under its edit guard before controller downtime.
+ * The request carries its `store_root`, the expected appliance `store_uuid`, and
+ * a delivered `write_key_id`. Return the same snapshot summary as backup.
+ * This operation acquires no writer lease and writes no files. Restore must
+ * still verify destination preconditions under the exclusive writer lease.
+ */
+#define RPTADV_STORE_VERIFY_RESTORE 8U
 
 /** Local offline protected-store entry point; never an HTTP/radio API.
  * The bounded UTF-8 request contains paths, UUIDs, hashes and symbolic key IDs,
@@ -999,6 +1006,8 @@ const struct rptadv_product_descriptor_v1 *rptadv_product_descriptor_v1(void);
  * completion/publication, never current runtime adoption; negative is a
  * value-free failure also supplied to the optional sink. Keep the product DSO
  * loaded through the complete call. No installed-service stop is performed.
+ * Successful snapshot summaries carry `desired_revision` and nullable
+ * `last_known_good_revision` from their captured selector.
  */
 struct rptadv_store_maintenance_v1 {
     uint32_t struct_size;   /**< Exact complete table size. */

@@ -63,6 +63,7 @@ mod cases {
         single_port_mode,
         legacy_multiport_mode,
         legacy_multiport_reload_single,
+        appliance_probe,
         schemas,
         sparse_protocol_defaults,
         ignored_public_mailbox_does_not_hide_usable_configuration,
@@ -3344,6 +3345,74 @@ fn sparse_protocol_defaults(scenario: &mut Scenario<'_>) {
     });
 }
 
+fn appliance_probe(client: &Client<'_>, runtime: &RuntimeFixture) {
+    let probe = |method, path, header| {
+        client.send_raw_with_identity(method, path, header, None, false, |command| {
+            command
+                .arg("--cert")
+                .arg(client.pki.join("appliance-management-probe.pem"))
+                .arg("--key")
+                .arg(client.pki.join("appliance-management-probe.key"));
+        })
+    };
+    let health = "/api/v1/health/";
+    assert_eq!(probe("GET", "/api/v1/", None).code, 403);
+    assert_eq!(
+        probe(
+            "PUT",
+            health,
+            Some(("Content-Type", "application/hal+json"))
+        )
+        .code,
+        403
+    );
+    assert_eq!(
+        probe(
+            "GET",
+            "/api/v1/operations/",
+            Some(("Authorization", "Bearer rptadv_fixture"))
+        )
+        .code,
+        403
+    );
+    assert_eq!(
+        probe("GET", health, Some(("Accept", "text/plain"))).code,
+        406
+    );
+    assert_eq!(probe("GET", "/api/v1/health/?page=1", None).code, 400);
+    let previous = runtime.observed();
+    let mut tags = Vec::new();
+    for (ready, revision) in [
+        (true, Some("adopted")),
+        (false, Some("adopted")),
+        (true, None),
+    ] {
+        {
+            let mut live = runtime.observed.lock().unwrap();
+            live.status_ready = ready;
+            live.active_revision = revision.map(str::to_owned);
+        }
+        let reply = probe("GET", health, None);
+        assert_eq!(reply.code, 200);
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["_links"]["self"]["href"], health);
+        assert_eq!(
+            body["status"],
+            json!({"ready":ready && revision.is_some(),"active_revision":revision})
+        );
+        assert_eq!(body.as_object().unwrap().len(), 2);
+        tags.push(reply.headers["etag"].clone());
+    }
+    assert_ne!(tags[0], tags[1]);
+    assert_ne!(tags[1], tags[2]);
+    *runtime.observed.lock().unwrap() = previous;
+    assert!(
+        client.get(health).body["status"]
+            .get("historical_activation")
+            .is_some()
+    );
+}
+
 fn schemas(client: &Client<'_>) {
     let limits = format!("{SITE_PATH}limits/");
     let template = "/effective/site/limits/";
@@ -3849,6 +3918,7 @@ pub(super) fn run(
         "legacy-multiport-mode" | "legacy-multiport-reload-single" => {
             legacy_multiport_mode(&mut scenario, case == "legacy-multiport-reload-single")
         }
+        "appliance-probe" => scenario.serve(inputs(), appliance_probe),
         "schemas" => scenario.serve(inputs(), |c, _| schemas(c)),
         "sparse-protocol-defaults" => sparse_protocol_defaults(&mut scenario),
         "ignored-public-mailbox-does-not-hide-usable-configuration" => {

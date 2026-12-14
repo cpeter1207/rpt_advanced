@@ -1,12 +1,11 @@
 #!/usr/bin/python3
-"""Privilege-separated Linux account operations and one PAM assertion endpoint."""
+"""Privilege-separated Linux account, appliance access, and PAM endpoints."""
+import base64
+import grp
 import hashlib
 import hmac
-import grp
-from http.server import BaseHTTPRequestHandler
 import json
 import os
-from pathlib import Path
 import pwd
 import re
 import secrets
@@ -16,14 +15,18 @@ import struct
 import subprocess
 import tempfile
 import unicodedata
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from threading import Lock, Thread
 from time import monotonic
-from uuid import UUID, uuid4
 from urllib.parse import parse_qs, urlencode, urlsplit
+from uuid import UUID, uuid4
 
 LOGIN = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 PAM_SERVICE = "rpt-advanced-console"
 PAM_DOMAIN = "rpt-advanced.invalid"
+MANAGEMENT_USER = "rpt-advanced-management"
 MAX_REQUEST = 1024 * 1024
 MAX_FORM = 4096
 MIN_UID = 1000
@@ -109,6 +112,16 @@ def is_uuid(value):
         return str(UUID(value)) == value
     except ValueError:
         return False
+
+
+def dex_pam_subject(principal):
+    """Encode the Dex subject for a checked canonical appliance principal."""
+    # The appliance passes its PAM identity as the connector's user ID.
+    # Dex wraps user_id (field 1) and conn_id (field 2) in unpadded base64url.
+    # The bounded ASCII username and UUID keep the user_id length below 128.
+    user_id = f"{principal}@{PAM_DOMAIN}".encode("ascii")
+    wire = bytes((0x0A, len(user_id))) + user_id + b"\x12\x03pam"
+    return base64.urlsafe_b64encode(wire).rstrip(b"=").decode("ascii")
 
 
 def entry(uid, *, owner=False, legacy=False, marker=None, identity=None):
@@ -285,7 +298,7 @@ class Accounts:
         self.owners = frozenset(owners)
         self.lock = Lock()
 
-    def roster(self):
+    def roster(self, *, read_only=False):
         try:
             with self.path.open("rb") as source:
                 data = source.read(MAX_REGISTRY + 1)
@@ -319,6 +332,8 @@ class Accounts:
                 rows["users"][name] = entry(row.pw_uid, owner=True)
                 migrated = True
         if migrated:
+            if read_only:
+                raise AccountError("unavailable")
             self.save(rows)
         return rows
 
@@ -372,6 +387,39 @@ class Accounts:
                     return record
                 break
         raise AccountError("missing")
+
+    def authorize_management(self, data, issuer):
+        """Resolve an authenticated browser assertion against the live account."""
+        if (
+            not isinstance(data, dict)
+            or data.keys() != {"op", "issuer", "subject", "principal"}
+            or data["op"] != "authorize"
+        ):
+            raise AccountError("invalid")
+        if data["issuer"] != issuer:
+            raise AccountError("protected")
+        subject, principal = data["subject"], data["principal"]
+        if (
+            not isinstance(subject, str)
+            or re.fullmatch(r"[!-~]{1,255}", subject) is None
+            or not isinstance(principal, str)
+        ):
+            raise AccountError("invalid")
+        name, _, identity = principal.partition("+")
+        if LOGIN.fullmatch(name) is None or not is_uuid(identity):
+            raise AccountError("invalid")
+        if subject != dex_pam_subject(principal):
+            raise AccountError("protected")
+        with self.lock:
+            record = self.record(name, self.roster(read_only=True))
+            required = {("web_console", None), ("system_administration", None)}
+            if (
+                record is None
+                or record["account_id"] != identity
+                or not required <= grant_pairs(record["effective_grants"])
+            ):
+                raise AccountError("protected")
+        return {"account_id": identity}
 
     def actor_grants(self, actor, rows):
         if actor is None:
@@ -635,12 +683,15 @@ class LocalServer(socketserver.UnixStreamServer):
 
 
 class AccountRequest(socketserver.StreamRequestHandler):
+    def perform(self, data):
+        return self.server.accounts.perform(data)
+
     def handle(self):
         try:
             body = self.rfile.read(MAX_REQUEST + 1)
             if len(body) > MAX_REQUEST:
                 raise AccountError("invalid")
-            result = {"result": self.server.accounts.perform(json.loads(body))}
+            result = {"result": self.perform(json.loads(body))}
         except AccountError as error:
             result = {"error": str(error)}
         except (UnicodeError, ValueError):
@@ -648,6 +699,35 @@ class AccountRequest(socketserver.StreamRequestHandler):
         except (OSError, subprocess.SubprocessError):
             result = {"error": "unavailable"}
         self.wfile.write(json.dumps(result).encode())
+
+
+class ManagementRequest(AccountRequest):
+    def perform(self, data):
+        return self.server.accounts.authorize_management(data, self.server.issuer)
+
+
+def management_server(runtime, accounts, *, pam_uid, controller_uid):
+    """Add the read-only socket after the separate service user is provisioned."""
+    caller = lookup(MANAGEMENT_USER)
+    issuer = os.environ.get("RPT_ADVANCED_MANAGEMENT_ISSUER", "")
+    if (
+        caller is None
+        or caller.pw_uid in {0, pam_uid, controller_uid}
+        or not issuer.startswith("https://")
+        or re.fullmatch(r"[!-~]{1,2048}", issuer) is None
+        or "?" in issuer
+        or "#" in issuer
+    ):
+        return None
+    try:
+        parsed = urlsplit(issuer)
+        if not parsed.hostname or parsed.username is not None or parsed.port == 0:
+            return None
+    except ValueError:
+        return None
+    server = LocalServer(runtime / "management.sock", ManagementRequest, accounts, caller)
+    server.issuer = issuer
+    return server
 
 
 CALLBACK = "/oidc/callback/pam"
@@ -808,11 +888,22 @@ def main():
     accounts = Accounts(state, owners)
     nginx = pwd.getpwnam(os.environ.get("RPT_ADVANCED_PAM_CALLER", "www-data"))
     controller = pwd.getpwnam("rpt-advanced")
-    with LocalServer(runtime / "pam.sock", PamRequest, accounts, nginx) as pam:
+    with ExitStack() as servers:
+        pam = servers.enter_context(
+            LocalServer(runtime / "pam.sock", PamRequest, accounts, nginx)
+        )
         pam.proofs = Proofs()
-        with LocalServer(runtime / "admin.sock", AccountRequest, accounts, controller) as admin:
-            Thread(target=pam.serve_forever, daemon=True).start()
-            admin.serve_forever()
+        admin = servers.enter_context(
+            LocalServer(runtime / "admin.sock", AccountRequest, accounts, controller)
+        )
+        management = management_server(
+            runtime, accounts, pam_uid=nginx.pw_uid, controller_uid=controller.pw_uid
+        )
+        if management is not None:
+            servers.enter_context(management)
+            Thread(target=management.serve_forever, daemon=True).start()
+        Thread(target=pam.serve_forever, daemon=True).start()
+        admin.serve_forever()
 
 
 if __name__ == "__main__":

@@ -181,6 +181,8 @@ fn backup_retry_repairs_the_same_snapshot_and_preserves_it_after_a_new_save() {
     });
     let backup = || execute_test_request(3, &request, None);
     let original = backup().unwrap();
+    assert_eq!(original["desired_revision"], "first");
+    assert_eq!(original["last_known_good_revision"], "first");
     let pointer = destination.0.join("state.json");
     let selected = fs::read(&pointer).unwrap();
     // The destination already contains the requested bytes. A mismatched
@@ -242,6 +244,15 @@ fn backup_retry_repairs_the_same_snapshot_and_preserves_it_after_a_new_save() {
         fs::read(destination.0.join("working/site/metadata.json")).unwrap(),
         b"local draft"
     );
+
+    let (fresh, owner) = Fixture::new();
+    drop(owner);
+    let request = serde_json::json!({
+        "store_root": source.0, "store_uuid": STORE, "other_root": fresh.0,
+    });
+    let new = execute_test_request(3, &request, None).unwrap();
+    assert_eq!(new["desired_revision"], "second");
+    assert_eq!(new["last_known_good_revision"], "first");
 }
 
 #[test]

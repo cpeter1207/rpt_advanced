@@ -1957,6 +1957,28 @@ impl<R: Runtime> Coordinator<R> {
         let rel = &path[self.api.mount.len()..];
         let media = openapi::media(route);
         let send_error = |fault| error_response(&self.api, rel, &route.profile, fault, Some(route));
+        // Check the pinned TLS identity before any delegated actor can replace it.
+        // A worker polling for activation must neither refresh storage nor count
+        // as an interactive user of the station.
+        if req.actor.as_str() == "appliance-management-probe" {
+            let reply = if req.method != Method::GET || route.target != Target::Health {
+                send_error(Fault::Forbidden)
+            } else if req.target.query().is_some() {
+                send_error(Fault::Malformed)
+            } else if !accepts(&req.headers, media) {
+                send_error(Fault::Accept)
+            } else {
+                let live = self.runtime.observed();
+                let ready = live.status_ready && live.active_revision.is_some();
+                let body = json!({
+                    "_links": self.api.links(rel, &route.profile),
+                    "status": {"ready": ready, "active_revision": live.active_revision},
+                });
+                validated_response(req.target.as_str(), "", body, route, media)
+            };
+            req.respond(reply);
+            return;
+        }
         let worker_unavailable = |request: AdmittedRequest| {
             let relative = &request.target.path()[self.api.mount.len()..];
             let reply = error_response(
@@ -2188,21 +2210,18 @@ impl<R: Runtime> Coordinator<R> {
                     }
                 }
             }
-            let target = req.target.as_str();
-            let tag = validator(
-                target,
-                if operation {
-                    ""
-                } else {
-                    cache.as_ref().map_or("", |s| s.revision.as_str())
-                },
-                &body,
-            );
-            let mut reply = response(StatusCode::OK, body, Some(route), media);
-            reply
-                .headers_mut()
-                .insert("etag", tag.parse().expect("digest validator"));
-            Ok(Some(reply))
+            let revision = if operation {
+                ""
+            } else {
+                cache.as_ref().map_or("", |s| s.revision.as_str())
+            };
+            Ok(Some(validated_response(
+                req.target.as_str(),
+                revision,
+                body,
+                route,
+                media,
+            )))
         })();
         match result {
             Err(e) => {
@@ -2262,6 +2281,22 @@ impl<R> Drop for Coordinator<R> {
         self.send.take();
         let _ = self.worker.take().expect("running coordinator").join();
     }
+}
+
+/// Bind a successful read to the target, selected revision and exact representation.
+fn validated_response(
+    target: &str,
+    revision: &str,
+    body: Value,
+    route: &Route,
+    media: &'static str,
+) -> Response<Vec<u8>> {
+    let tag = validator(target, revision, &body);
+    let mut reply = response(StatusCode::OK, body, Some(route), media);
+    reply
+        .headers_mut()
+        .insert("etag", tag.parse().expect("digest validator"));
+    reply
 }
 
 fn response(
