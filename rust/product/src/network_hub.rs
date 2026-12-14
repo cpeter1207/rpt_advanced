@@ -131,10 +131,9 @@ impl NetworkHub {
 
 impl Drop for NetworkHub {
     fn drop(&mut self) {
-        if let Some(clock) = self.clock.take() {
-            self.request_stop(&clock);
-            let _ = clock.join();
-        }
+        let clock = self.clock.take().expect("owned audio clock");
+        self.request_stop(&clock);
+        let _ = clock.join();
     }
 }
 

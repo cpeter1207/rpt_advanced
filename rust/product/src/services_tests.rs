@@ -14,6 +14,8 @@ static PEER_DIAL_MODE: AtomicU8 = AtomicU8::new(0);
 static DIRECTORY_NOTICE: AtomicU8 = AtomicU8::new(0);
 #[path = "services_echo_tests.rs"]
 mod echo;
+#[path = "services_network_hub_tests.rs"]
+mod network_hub;
 #[path = "services_phone_tests.rs"]
 mod phone;
 #[path = "services_processing_tests.rs"]

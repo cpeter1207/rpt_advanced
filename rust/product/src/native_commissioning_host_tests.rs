@@ -3517,6 +3517,13 @@ impl Host {
                 true,
             ),
             ("alsa", "exact", "hw:1,0", "", true),
+            (
+                "network_hub",
+                "automatic_lowest_alsa_card",
+                "3-1",
+                "ABC",
+                true,
+            ),
             ("radio_interface", "exact", "3-1", "", false),
         ] {
             let driver = Driver::default();
@@ -3540,6 +3547,15 @@ impl Host {
             assert_eq!(devices.len(), 2);
             let incumbent = device(&devices, "3-1");
             let alternate = device(&devices, "3-2");
+            if backend == "network_hub" {
+                assert!(incumbent.available && alternate.available);
+                assert!(matches!(
+                    host.bind_commissioning(&published),
+                    Err(RuntimeError::Unavailable)
+                ));
+                assert!(host.fixture_stop(20));
+                continue;
+            }
             assert_eq!(incumbent.serial.as_deref(), Some("ABC"));
             assert_eq!(incumbent.location.as_deref(), Some("3-1:1.0"));
             assert_eq!(alternate.serial.as_deref(), Some("DEF"));

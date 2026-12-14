@@ -155,6 +155,32 @@ fn network_hub_handoff_restores_the_clock_after_a_failed_physical_open() {
     };
     let stream = active_stream(&mut host, 0, true);
     let revision = host.runtime.revision();
+    let port_id = LOCAL.parse().unwrap();
+    let preview_revision = host.radio_preparation.revision.clone().unwrap();
+    let owner = host.handoff_owner(LOCAL).unwrap();
+    assert!(matches!(
+        host.radio_preparation
+            .active_plan(LOCAL)
+            .unwrap()
+            .station
+            .inspect(),
+        Err(crate::configuration_radio::PreparationError::Unsupported(
+            "network_hub"
+        ))
+    ));
+    assert!(matches!(
+        host.begin_radio_preview(
+            port_id,
+            preview_revision.clone(),
+            owner,
+            Some(hub().runtime())
+        ),
+        Ok(None)
+    ));
+    assert!(matches!(
+        host.begin_radio_preview(port_id, preview_revision, owner, Some(physical().runtime())),
+        Err(RuntimeError::Rejected)
+    ));
 
     crate::fixture::RADIO_OPEN_RESULT.store(1, Ordering::Release);
     let failed_reload = reload(&mut host, physical);
@@ -170,6 +196,42 @@ fn network_hub_handoff_restores_the_clock_after_a_failed_physical_open() {
     reload(&mut host, physical).unwrap();
     let physical_stream = active_stream(&mut host, restored, false);
     reload(&mut host, hub).unwrap();
-    active_stream(&mut host, physical_stream, true);
+    let latest_hub_stream = active_stream(&mut host, physical_stream, true);
+
+    let edit = || {
+        configuration(
+            "usb",
+            &[
+                (
+                    Kind::Interface,
+                    "",
+                    json!({"audio":{"backend":"network_hub"}}),
+                ),
+                (
+                    Kind::TxSignaling,
+                    "",
+                    json!({"ptt":{"timing":{"hang_ms":500}}}),
+                ),
+            ],
+        )
+    };
+    let preview_revision = host.radio_preparation.revision.clone().unwrap();
+    let owner = host.handoff_owner(LOCAL).unwrap();
+    assert!(matches!(
+        host.begin_radio_preview(port_id, preview_revision, owner, Some(edit().runtime())),
+        Err(RuntimeError::Rejected)
+    ));
+    reload(&mut host, edit).unwrap();
+    assert_eq!(
+        host.leases[0]
+            .1
+            .lock()
+            .unwrap()
+            .status
+            .source_clock
+            .stream(),
+        latest_hub_stream,
+        "changing controller timing on the hub should keep its clock"
+    );
     assert!(host.fixture_stop(clock().now_ms));
 }

@@ -1227,7 +1227,7 @@ mod factory_profile_tests {
         let absent = std::env::temp_dir().join(fresh().unwrap().to_string());
         with_test_catalog_path(&absent, || {
             graph
-                .seed_port(port.scope, PortProfile::NetworkHub, false)
+                .seed_port(port.scope, PortProfile::NetworkHub, true)
                 .unwrap();
         });
         let binding = graph.slot(port.scope, Kind::Interface).unwrap();
@@ -1235,6 +1235,7 @@ mod factory_profile_tests {
             graph.section_fields(binding).unwrap()["audio"]["backend"],
             "network_hub"
         );
+        assert!(graph.members(port.scope, Kind::Identifier).is_empty());
     }
 
     #[test]

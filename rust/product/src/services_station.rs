@@ -77,13 +77,10 @@ impl HostServices {
         station: &PreparedStation,
         candidate_identity: NonZeroU64,
     ) -> Result<StationBinding, Error> {
-        if station.is_network_hub() {
+        let Some((request, provider)) = station.binding_request(candidate_identity) else {
             return Ok(StationBinding(None));
-        }
+        };
         let ops = self.station_ops()?;
-        let (request, provider) = station
-            .binding_request(candidate_identity)
-            .map_err(|_| Error::Admission)?;
         let mut handle = ptr::null_mut();
         // SAFETY: all request contents are borrowed for this call; success transfers one plan.
         let result =
