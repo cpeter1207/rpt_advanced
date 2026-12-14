@@ -1473,7 +1473,7 @@ fn reset_local(consumer: &mut InboundConsumer) -> Result<(), RingError> {
     }
     consumer.reset()
 }
-/// Stable preallocated callback contexts; no product audio OS thread is created.
+/// Stable preallocated callback contexts retained while the adapter runs.
 pub struct RadioWorker {
     radio: Option<Radio>,
     receive: Box<ReceiveContext>,

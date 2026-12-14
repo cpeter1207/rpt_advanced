@@ -65,6 +65,78 @@ fn with_scopes(
 }
 
 #[test]
+fn network_hub_ignores_inherited_radio_hardware_and_keeps_port_timing() {
+    use rpt_advanced_core::config::resources::profiles::radio::SignalSource;
+
+    let mut site_interface = json!({
+        "audio":{"device_identifier":"radio","usb_serial":"USB-RADIO"},
+        "parallel":{"outputs":{"2":"out1"}},
+        "serial":{"device":"/dev/ttyS0"},
+        "keyboard":{"device":"/dev/input/event0"}
+    });
+    for (site_backend, site_device, port_interface) in [
+        (
+            "radio_interface",
+            "radio",
+            Some(json!({"audio":{"backend":"network_hub"}})),
+        ),
+        ("network_hub", "", None),
+    ] {
+        site_interface["audio"]["backend"] = json!(site_backend);
+        let rows = [
+            (false, Kind::Interface, Some(site_interface.clone())),
+            (
+                false,
+                Kind::Control,
+                Some(json!({
+                    "enabled":true,"backend":"hamlib",
+                    "hamlib":{"model":"RIG_MODEL_DUMMY","device":"/dev/ttyS1"}
+                })),
+            ),
+            (
+                false,
+                Kind::RxSignaling,
+                Some(json!({
+                    "squelch":{"enabled":true,"source":"serial","pin":["CTS"]},
+                    "ctcss":{"enabled":true,"source":"serial","pin":["DCD"]},
+                    "vad":{"enabled":true}
+                })),
+            ),
+            (
+                false,
+                Kind::TxSignaling,
+                Some(json!({
+                    "ptt":{"source":"serial","pin":["RTS"],"timing":{"hang_ms":250}},
+                    "ctcss":{"enabled":true,"source":"external","output":{"source":"serial","pin":["DTR"]}}
+                })),
+            ),
+            (true, Kind::Interface, port_interface),
+        ];
+        with_port(&rows, |candidate| {
+            let profiles = candidate.resolve_radio_profiles().unwrap();
+            let hub = profiles.port(id(2)).unwrap();
+            assert_eq!(hub.interface.audio.backend.as_str(), "network_hub");
+            let site_audio = &profiles.site().interface.audio;
+            assert_eq!(site_audio.backend.as_str(), site_backend);
+            assert_eq!(site_audio.device_identifier, site_device);
+            assert!(hub.interface.audio.device_identifier.is_empty());
+            assert!(hub.interface.audio.usb_serial.is_empty());
+            assert!(hub.interface.serial.device.is_none());
+            assert!(hub.interface.keyboard_device.is_none());
+            assert!(!hub.remote.enabled);
+            assert!(hub.remote_settings("376").is_none());
+            assert!(!hub.signals.rx.squelch.enabled);
+            assert!(!hub.signals.rx.ctcss.enabled);
+            assert!(!hub.signals.rx.vad_enabled);
+            assert_eq!(hub.signals.tx.ptt.source, SignalSource::NoActuator);
+            assert_eq!(hub.signals.tx.hang_ms, 250);
+            assert!(!hub.signals.tx.ctcss.enabled);
+            assert!(hub.signals.tx.ctcss.output.is_none());
+        });
+    }
+}
+
+#[test]
 fn memories_are_one_based_and_decimal_exact_while_absent_empty_and_invalid_overrides_differ() {
     let one = json!({"frequency":146.940001,"offset":{"enabled":true,"direction":"minus","frequency":0.600001},
         "rx_ctcss":{"enabled":false,"frequency":100.0},"tx_ctcss":{"enabled":true,"frequency":114.8},"mode":"FM"});

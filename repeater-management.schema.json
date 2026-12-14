@@ -11192,9 +11192,11 @@
           "type": "string",
           "enum": [
             "radio_interface",
-            "alsa"
+            "alsa",
+            "network_hub"
           ],
-          "default": "radio_interface"
+          "default": "radio_interface",
+          "description": "Choose Network Hub (network_hub) for a port driven by network services with a simulated radio interface."
         }
       },
       "additionalProperties": false

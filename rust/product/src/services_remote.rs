@@ -1,6 +1,6 @@
 //! Nonblocking radio-control tickets. Physical policy remains in the shared SDK.
 
-use super::{Radio, abi};
+use super::{Radio, RadioBackend, abi};
 use rpt_advanced_core::remote_base_command::RemoteOperation;
 use std::{ffi::c_void, mem::size_of, ptr};
 
@@ -77,11 +77,14 @@ impl Radio {
     /// Observe activation after advancing only the existing nonblocking DSP mailbox.
     pub fn activation_ready(&mut self) -> Result<bool, i32> {
         self.service()?;
-        let Some(call) = self.services.0.radio_ready else {
+        let Some((radio, call)) = self
+            .physical()
+            .and_then(|radio| Some((radio, radio.services.0.radio_ready?)))
+        else {
             return Ok(true);
         };
         // SAFETY: control uniquely retains this reservation through the query.
-        match unsafe { call(self.services.0.context, self.handle.as_ptr()) } {
+        match unsafe { call(radio.services.0.context, radio.handle.as_ptr()) } {
             0 => Ok(true),
             1 => Ok(false),
             cause => Err(cause),
@@ -89,20 +92,31 @@ impl Radio {
     }
     /// Advance the shared DSP control mailbox without waiting for CAT or GPIO.
     pub fn service(&mut self) -> Result<(), i32> {
-        let Some(call) = self.services.0.radio_service else {
+        let Some((radio, call)) = self
+            .physical()
+            .and_then(|radio| Some((radio, radio.services.0.radio_service?)))
+        else {
             return Ok(());
         };
         // SAFETY: the host serializes this reserved radio on control.
-        let code = unsafe { call(self.services.0.context, self.handle.as_ptr()) };
+        let code = unsafe { call(radio.services.0.context, radio.handle.as_ptr()) };
         (code == 0).then_some(()).ok_or(code)
     }
     /// Poll safe retirement while retaining this radio and all callback contexts.
     pub fn poll_quiesce(&mut self) -> Result<bool, i32> {
-        let Some(call) = self.services.0.radio_quiesce else {
+        let radio = match &self.backend {
+            RadioBackend::Physical(radio) => radio,
+            RadioBackend::NetworkHub(hub) => {
+                return Ok(hub
+                    .as_ref()
+                    .is_none_or(crate::network_hub::NetworkHub::poll_stop));
+            }
+        };
+        let Some(call) = radio.services.0.radio_quiesce else {
             return Ok(true);
         };
         // SAFETY: same serialized radio owner, retained until successful destroy.
-        match unsafe { call(self.services.0.context, self.handle.as_ptr()) } {
+        match unsafe { call(radio.services.0.context, radio.handle.as_ptr()) } {
             0 => Ok(true),
             1 => Ok(false),
             code => Err(code),
@@ -115,7 +129,8 @@ impl Radio {
         local: bool,
         active: bool,
     ) -> Result<RemoteTicket, i32> {
-        let call = self.services.0.radio_remote_submit.ok_or(-7)?;
+        let radio = self.physical().ok_or(-7)?;
+        let call = radio.services.0.radio_remote_submit.ok_or(-7)?;
         let operation = abi::UrpRemoteOperation {
             struct_size: request.struct_size,
             abi_version: request.abi_version,
@@ -131,8 +146,8 @@ impl Radio {
         // SAFETY: inputs/results are complete borrowed stack values; success transfers a ticket.
         let code = unsafe {
             call(
-                self.services.0.context,
-                self.handle.as_ptr(),
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 &operation,
                 u32::from(local) | (u32::from(active) << 1),
                 &mut ticket,

@@ -14,6 +14,8 @@ static PEER_DIAL_MODE: AtomicU8 = AtomicU8::new(0);
 static DIRECTORY_NOTICE: AtomicU8 = AtomicU8::new(0);
 #[path = "services_echo_tests.rs"]
 mod echo;
+#[path = "services_network_hub_tests.rs"]
+mod network_hub;
 #[path = "services_phone_tests.rs"]
 mod phone;
 #[path = "services_processing_tests.rs"]
@@ -655,7 +657,10 @@ fn a_radio_stages_only_plans_prepared_by_its_station_binding_owner() {
 #[test]
 fn station_binding_finish_preserves_pending_commit_rollback_and_provider_errors() {
     let mut radio = test_station::radio(host_services(|_| {}), 8);
-    radio.services = host_services(|table| table.radio_update = None);
+    let RadioBackend::Physical(physical) = &mut radio.backend else {
+        panic!("expected a hardware-backed test radio");
+    };
+    physical.services = host_services(|table| table.radio_update = None);
     assert_eq!(radio.finish_station_binding(true), Err(-7));
     thread_local! { static MODE: std::cell::Cell<(u32, i32)> = const { std::cell::Cell::new((0, 0)) }; }
     unsafe extern "C" fn update(_: *mut c_void, radio: *mut c_void, phase: u32) -> i32 {

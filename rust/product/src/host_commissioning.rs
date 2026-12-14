@@ -1856,6 +1856,9 @@ impl Host {
                 .filter(|profile| Some(profile.id) != excluded_port)
             {
                 let audio = &port.interface.audio;
+                if audio.backend == AudioBackend::NetworkHub {
+                    continue;
+                }
                 for interface in &mut devices {
                     if interface.device_identifier == audio.device_identifier
                         || interface.location.as_ref() == Some(&audio.device_identifier)
@@ -1971,6 +1974,9 @@ impl Host {
                     .port(*existing_port)
                     .ok_or(RuntimeError::MissingNode)?;
                 let audio = &profile.interface.audio;
+                if audio.backend == AudioBackend::NetworkHub {
+                    return Err(RuntimeError::Unavailable);
+                }
                 let selector = &audio.device_identifier;
                 if audio.backend == AudioBackend::Alsa {
                     return self.bind_commissioning(&Selection::Manual {

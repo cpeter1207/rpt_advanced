@@ -362,6 +362,7 @@ impl ModularCandidate<'_> {
             warnings,
             &mut SitePrerequisites(site_only.then_some(&mut *diagnostics)),
         );
+        let network_hub = interface.audio.backend == AudioBackend::NetworkHub;
         let rx_audio = RxAudio::read(&inputs(ResourceKind::RxAudio));
         let tx_audio = TxAudio::read(&inputs(ResourceKind::TxAudio));
         let mut role = |kind| {
@@ -406,8 +407,13 @@ impl ModularCandidate<'_> {
                     None
                 }
             });
+        let control_inputs = if network_hub {
+            inputs::Inputs([None, None])
+        } else {
+            inputs(ResourceKind::Control)
+        };
         let mut remote = RemotePolicy::read(
-            &inputs(ResourceKind::Control),
+            &control_inputs,
             &inputs(ResourceKind::Limits),
             &inputs(ResourceKind::Power),
             &general,
@@ -416,7 +422,7 @@ impl ModularCandidate<'_> {
         );
         if site_only
             && !remote.enabled
-            && let Some((v, b)) = inputs(ResourceKind::Control).values(&["enabled"]).next()
+            && let Some((v, b)) = control_inputs.values(&["enabled"]).next()
             && v.as_bool() == Some(true)
         {
             diagnostics.push(RadioProfileError {
@@ -458,10 +464,12 @@ impl ModularCandidate<'_> {
         {
             diagnostics.push(error);
         }
-        interface.apply_device_settings(devices, same_device);
+        if !network_hub {
+            interface.apply_device_settings(devices, same_device);
+        }
         let default_ptt = if parallel_model == Some(RemoteParallelModel::Rtx) {
             SignalSource::Parallel
-        } else if !remote.enabled && interface.audio.exact_alsa_pcm() {
+        } else if network_hub || !remote.enabled && interface.audio.exact_alsa_pcm() {
             SignalSource::NoActuator
         } else {
             SignalSource::SoundChipGpio

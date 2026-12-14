@@ -968,16 +968,40 @@ pub(crate) struct ReceivePolicy {
 
 /// Unique radio handle operated by one product worker.
 pub struct Radio {
-    services: HostServices,
+    backend: RadioBackend,
     maximum_frames: usize,
+}
+
+enum RadioBackend {
+    Physical(Box<PhysicalRadio>),
+    NetworkHub(Option<crate::network_hub::NetworkHub>),
+}
+
+struct PhysicalRadio {
+    services: HostServices,
     handle: NonNull<c_void>,
 }
+
 // SAFETY: the handle is uniquely owned and never used concurrently.
-unsafe impl Send for Radio {}
+unsafe impl Send for PhysicalRadio {}
+
 impl Radio {
+    fn physical(&self) -> Option<&PhysicalRadio> {
+        match &self.backend {
+            RadioBackend::Physical(radio) => Some(radio),
+            RadioBackend::NetworkHub(_) => None,
+        }
+    }
+
     /// Read the configured receive reserve before activation or after a live edit.
     pub(crate) fn receive_policy(&mut self) -> Result<ReceivePolicy, i32> {
-        let call = self.services.0.radio_control.ok_or(-7)?;
+        let Some(radio) = self.physical() else {
+            return Ok(ReceivePolicy {
+                mode: 0,
+                preroll_frames: 0,
+            });
+        };
+        let call = radio.services.0.radio_control.ok_or(-7)?;
         let mut request = abi::rptadv_radio_control_v1 {
             struct_size: size_of::<abi::rptadv_radio_control_v1>() as u32,
             abi_version: 1,
@@ -997,8 +1021,8 @@ impl Radio {
         // SAFETY: the unique radio and complete writable request outlive this serial query.
         let status = unsafe {
             call(
-                self.services.0.context,
-                self.handle.as_ptr(),
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 &mut request,
                 None,
                 ptr::null_mut(),
@@ -1061,13 +1085,23 @@ impl Radio {
                 _ => *output = Err(-1),
             }
         }
-        let call = self.services.0.radio_control.ok_or(-7)?;
+        let Some(radio) = self.physical() else {
+            let ignored = matches!(request.operation, 3 | 4)
+                || request.operation == 2
+                    && matches!(
+                        request.command.command,
+                        abi::URP_AST_COMMAND_SET_CTCSS_INHIBIT
+                            | abi::URP_AST_COMMAND_SET_SUBAUDIBLE_OVERRIDE
+                    );
+            return ignored.then(String::new).ok_or(-7);
+        };
+        let call = radio.services.0.radio_control.ok_or(-7)?;
         let mut output = Ok(String::new());
         // SAFETY: this unique radio lease serializes all maintenance and destruction.
         let code = unsafe {
             call(
-                self.services.0.context,
-                self.handle.as_ptr(),
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 request,
                 Some(append),
                 ptr::from_mut(&mut output).cast(),
@@ -1082,10 +1116,11 @@ impl Radio {
     /// Replace site output claims on this radio's existing owner, off audio callbacks.
     /// Zero accepts a request; the snapshot's serviced generation confirms application.
     pub fn site_bind(&mut self, bank: u32, binding: &abi::UrpAstSiteBinding) -> Result<(), i32> {
+        let radio = self.physical().ok_or(-7)?;
         let code = unsafe {
-            self.services.0.radio_site_bind.unwrap()(
-                self.services.0.context,
-                self.handle.as_ptr(),
+            radio.services.0.radio_site_bind.unwrap()(
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 bank,
                 binding,
             )
@@ -1095,10 +1130,11 @@ impl Radio {
 
     /// Submit logical levels through the current site binding, preserving provider errors.
     pub fn site_publish(&mut self, bank: u32, request: &abi::UrpAstSiteRequest) -> Result<(), i32> {
+        let radio = self.physical().ok_or(-7)?;
         let code = unsafe {
-            self.services.0.radio_site_publish.unwrap()(
-                self.services.0.context,
-                self.handle.as_ptr(),
+            radio.services.0.radio_site_publish.unwrap()(
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 bank,
                 request,
             )
@@ -1112,10 +1148,11 @@ impl Radio {
         let mut snapshot: abi::UrpAstSiteSnapshot = unsafe { std::mem::zeroed() };
         snapshot.struct_size = size_of::<abi::UrpAstSiteSnapshot>() as u32;
         snapshot.abi_version = 1;
+        let radio = self.physical().ok_or(-7)?;
         let code = unsafe {
-            self.services.0.radio_site_snapshot.unwrap()(
-                self.services.0.context,
-                self.handle.as_ptr(),
+            radio.services.0.radio_site_snapshot.unwrap()(
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 bank,
                 &mut snapshot,
             )
@@ -1137,11 +1174,14 @@ impl Radio {
     /// Bind optional metadata on control before callback activation. An old host
     /// may omit this tail for ordinary radios; enabled remote radios require it.
     pub fn bind_metadata(&mut self, metadata: abi::rptadv_radio_metadata_v1) -> Result<(), Error> {
-        let Some(bind) = self.services.0.radio_metadata_bind else {
+        let Some((radio, bind)) = self
+            .physical()
+            .and_then(|radio| Some((radio, radio.services.0.radio_metadata_bind?)))
+        else {
             return Ok(());
         };
         // SAFETY: the unique radio lease serializes this pre-activation call.
-        let code = unsafe { bind(self.services.0.context, self.handle.as_ptr(), metadata) };
+        let code = unsafe { bind(radio.services.0.context, radio.handle.as_ptr(), metadata) };
         (code == 0).then_some(()).ok_or(Error::Operation)
     }
     /// Offer the optional physical observation callback before station start.
@@ -1149,7 +1189,10 @@ impl Radio {
     /// # Safety
     /// A successful host may retain the borrowed callback and context until radio destruction.
     pub(crate) unsafe fn bind_feedback(&mut self, port: abi::UrpRadioFeedbackPort) {
-        let Some(control) = self.services.0.radio_control else {
+        let Some((radio, control)) = self
+            .physical()
+            .and_then(|radio| Some((radio, radio.services.0.radio_control?)))
+        else {
             return;
         };
         // SAFETY: the additive flat wrapper starts with the unchanged radio-control prefix.
@@ -1162,8 +1205,8 @@ impl Radio {
         // Missing support has no effect on ordinary radio operation.
         unsafe {
             control(
-                self.services.0.context,
-                self.handle.as_ptr(),
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 ptr::from_mut(&mut result).cast(),
                 None,
                 ptr::null_mut(),
@@ -1181,7 +1224,8 @@ impl Radio {
 
     /// Read the complete installed SDK snapshot for an isolated test owner.
     pub(crate) fn physical_status_raw(&mut self) -> Option<abi::UrpNativePhysicalStatus> {
-        let control = self.services.0.radio_control?;
+        let radio = self.physical()?;
+        let control = radio.services.0.radio_control?;
         // SAFETY: the flat wrapper holds only initialized scalar/control fields.
         let mut result: abi::rptadv_radio_physical_status_v1 = unsafe { std::mem::zeroed() };
         result.request.struct_size = size_of_val(&result) as u32;
@@ -1192,8 +1236,8 @@ impl Radio {
         // SAFETY: the exclusive existing radio and full response remain live for the call.
         let code = unsafe {
             control(
-                self.services.0.context,
-                self.handle.as_ptr(),
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 ptr::from_mut(&mut result).cast(),
                 None,
                 ptr::null_mut(),
@@ -1224,10 +1268,28 @@ impl Radio {
         transmit: abi::rptadv_radio_transmit_v3,
         transmit_context: *mut c_void,
     ) -> Result<(), Error> {
+        let radio = match &mut self.backend {
+            RadioBackend::Physical(radio) => radio,
+            RadioBackend::NetworkHub(hub) => {
+                if hub.is_some() {
+                    return Err(Error::Operation);
+                }
+                // SAFETY: the caller retains both contexts until this radio stops.
+                *hub = Some(unsafe {
+                    crate::network_hub::NetworkHub::start(
+                        receive,
+                        receive_context,
+                        transmit,
+                        transmit_context,
+                    )?
+                });
+                return Ok(());
+            }
+        };
         let code = unsafe {
-            self.services.0.radio_activate.unwrap()(
-                self.services.0.context,
-                self.handle.as_ptr(),
+            radio.services.0.radio_activate.unwrap()(
+                radio.services.0.context,
+                radio.handle.as_ptr(),
                 receive,
                 receive_context,
                 transmit,
@@ -1237,7 +1299,7 @@ impl Radio {
         (code == 0).then_some(()).ok_or(Error::Operation)
     }
 }
-impl Drop for Radio {
+impl Drop for PhysicalRadio {
     fn drop(&mut self) {
         unsafe {
             self.services.0.radio_destroy.unwrap()(self.services.0.context, self.handle.as_ptr());
@@ -1359,6 +1421,10 @@ impl PeerIo {
     }
     /// Bind this exclusive peer to the existing radio before starting any media.
     pub fn bind_radio(&mut self, radio: &Radio) -> Result<(), Error> {
+        // Network Hub peers use the normal controller graph without a device hook.
+        let Some(radio) = radio.physical() else {
+            return Ok(());
+        };
         // SAFETY: control borrows both live handles; the host retains neither handle.
         let result = unsafe {
             self.services.0.peer_bind_radio.unwrap()(

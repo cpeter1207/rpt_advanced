@@ -1033,7 +1033,7 @@ fn resource(kind: Kind, route: &Route, create: bool) -> Value {
                 let values = PortProfile::ALL.map(PortProfile::as_str);
                 cfg["properties"]["factory_profile"] = json!({
                     "type":"string","enum":values,"default":PortProfile::default().as_str(),
-                    "description":"Optional radio setup preset. Equipment bindings and station details remain local."
+                    "description":"Optional port setup preset. Choose Network Hub (network-hub) for a port driven by network services. Equipment bindings and station details remain local."
                 });
             }
             Kind::Identifier => {

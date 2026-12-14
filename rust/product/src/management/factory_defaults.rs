@@ -117,7 +117,7 @@ pub(super) fn with_test_catalog_path<T>(path: &Path, run: impl FnOnce() -> T) ->
     run()
 }
 
-/// Radio behavior selected during creation. A selector never becomes port metadata.
+/// Port setup selected during creation. A selector never becomes port metadata.
 #[derive(Clone, Copy, Default)]
 pub(super) enum PortProfile {
     #[default]
@@ -126,16 +126,18 @@ pub(super) enum PortProfile {
     Sa818Simplex,
     UsbSimplex,
     UsbRepeater,
+    NetworkHub,
 }
 
 impl PortProfile {
     /// Stable request enum and factory catalog key order.
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Simplex,
         Self::Repeater,
         Self::Sa818Simplex,
         Self::UsbSimplex,
         Self::UsbRepeater,
+        Self::NetworkHub,
     ];
 
     /// Read the requested choice without retaining malformed input.
@@ -153,6 +155,7 @@ impl PortProfile {
             Self::Sa818Simplex => "sa818-simplex",
             Self::UsbSimplex => "usb-simplex",
             Self::UsbRepeater => "usb-repeater",
+            Self::NetworkHub => "network-hub",
         }
     }
 
@@ -379,7 +382,8 @@ mod tests {
                 "repeater",
                 "sa818-simplex",
                 "usb-simplex",
-                "usb-repeater"
+                "usb-repeater",
+                "network-hub"
             ])
         );
         assert_eq!(field["default"], "simplex");

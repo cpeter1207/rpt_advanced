@@ -2,7 +2,9 @@
 mod binding;
 pub(super) mod fields;
 use super::super::normalize::warn;
-use super::{CandidateWarning, RadioProfileError, ResourceScope, WiringProfile, inputs::Inputs};
+use super::{
+    AudioBackend, CandidateWarning, RadioProfileError, ResourceScope, WiringProfile, inputs::Inputs,
+};
 pub use binding::SignalBinding;
 use binding::Use;
 use serde_json::Value;
@@ -236,8 +238,9 @@ impl RxSignals {
         w: &mut Vec<CandidateWarning>,
         site: &mut super::SitePrerequisites,
     ) -> Self {
+        let network_hub = wiring.audio.backend == AudioBackend::NetworkHub;
         let squelch = Squelch {
-            enabled: v.flag(&["squelch", "enabled"], true),
+            enabled: !network_hub && v.flag(&["squelch", "enabled"], true),
             binding: binding::resolve(
                 v,
                 &["squelch"],
@@ -252,7 +255,7 @@ impl RxSignals {
             hysteresis: v.uint(&["squelch", "hysteresis"], 3000),
             noise_filter: NoiseFilter::read(v.text(&["squelch", "noise_filter"], "standard")),
         };
-        let vad_enabled = v.flag(&["vad", "enabled"], false);
+        let vad_enabled = !network_hub && v.flag(&["vad", "enabled"], false);
         let vad_mode = v
             .values(&["vad", "mode"])
             .find_map(|(raw, b)| {
@@ -287,7 +290,7 @@ impl RxSignals {
                 binding,
                 gain_db: v.number(&["ctcss", "gain_db"], 0.0),
                 relaxed: v.flag(&["ctcss", "relaxed"], true),
-                override_enabled: v.flag(&["ctcss", "override"], false),
+                override_enabled: !network_hub && v.flag(&["ctcss", "override"], false),
             },
             dcs: RxDcs {
                 enabled: dcs,
@@ -404,8 +407,11 @@ impl RadioSignals {
         w: &mut Vec<CandidateWarning>,
         diagnostics: &mut Vec<RadioProfileError>,
     ) -> Self {
-        let receive = enabled_pair(rx, diagnostics);
-        let transmit = enabled_pair(tx, diagnostics);
+        let [receive, transmit] = if wiring.audio.backend == AudioBackend::NetworkHub {
+            [[false; 2]; 2]
+        } else {
+            [enabled_pair(rx, diagnostics), enabled_pair(tx, diagnostics)]
+        };
         let mut site = super::SitePrerequisites(site_only.then_some(&mut *diagnostics));
         let mut signals = Self {
             rx: RxSignals::read(rx, wiring, receive, w, &mut site),

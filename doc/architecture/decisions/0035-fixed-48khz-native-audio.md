@@ -28,6 +28,13 @@ open. A device that cannot supply the selected 48 kHz stream cannot start that
 composition. This narrows the native-rate choices in ADR 0027 without changing
 its bounded variable-frame worker calls or sample-clocked timing contract.
 
+A Network Hub is a controller port whose audio adapter owns a monotonic software
+clock. Each 20 ms tick delivers 960 silent mono samples with receive qualification
+closed, then requests 960 transmit samples and discards them along with the
+PTT and CTCSS encode requests. The ordinary controller callbacks keep link mixing,
+timing, and telemetry running without acquiring a radio device. The adapter
+quiesces both callbacks before the controller releases their contexts.
+
 RNNoise receives 48 kHz samples directly. Its required 480-sample framing is
 handled by preallocated assembly/output storage, not by a resampler. Remove
 its input and output conversion stages, including unity-ratio converters.

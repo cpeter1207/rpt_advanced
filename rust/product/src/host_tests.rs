@@ -10,6 +10,8 @@ pub(crate) mod commands;
 mod egress_load;
 #[path = "native_maintenance_host_tests.rs"]
 mod native_maintenance;
+#[path = "host_network_hub_tests.rs"]
+mod network_hub;
 #[path = "host_phone_tests.rs"]
 mod phone;
 #[path = "host_remote_tests.rs"]

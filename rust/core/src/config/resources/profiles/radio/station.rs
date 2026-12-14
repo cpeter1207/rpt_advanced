@@ -11,8 +11,8 @@ choices!(/// A provider audio output routing choice.
 OutputRoute{Disabled=>"disabled",Voice=>"voice",Tone=>"tone",Composite=>"composite",AuxiliaryVoice=>"auxiliary_voice"});
 choices!(/// Native sound-card selection policy.
 DeviceSelection{Exact=>"exact",Automatic=>"automatic_lowest_alsa_card"});
-choices!(/// Selected audio hardware capabilities.
-AudioBackend{SoundChip=>"radio_interface",Alsa=>"alsa"});
+choices!(/// Selected audio interface.
+AudioBackend{SoundChip=>"radio_interface",Alsa=>"alsa",NetworkHub=>"network_hub"});
 choices!(/// CM119 provider wiring profile.
 WiringProfile{DudeUsb=>"dudeusb",SphUsb=>"sphusb",Nhrc=>"nhrc",Custom=>"custom"});
 choices!(/// Ordinary CM119 GPIO direction and initial output state.
@@ -175,10 +175,10 @@ impl InterfaceAudio {
         }
     }
 
-    fn read(v: &Inputs<'_>) -> Self {
+    fn read(v: &Inputs<'_>, backend: AudioBackend) -> Self {
         let gain = |key| v.get(&["audio", key]).and_then(Value::as_f64);
         Self {
-            backend: AudioBackend::read(v.text(&["audio", "backend"], "radio_interface")),
+            backend,
             selection: DeviceSelection::read(v.text(&["audio", "device_selection"], "exact")),
             device_identifier: v.text(&["audio", "device_identifier"], "").into(),
             usb_serial: v.text(&["audio", "usb_serial"], "").into(),
@@ -307,6 +307,15 @@ impl Interface {
         w: &mut Vec<super::CandidateWarning>,
         site: &mut super::SitePrerequisites,
     ) -> Self {
+        let backend = AudioBackend::read(v.text(&["audio", "backend"], "radio_interface"));
+        // Preserve authored hardware fields for a future backend change, but do not resolve
+        // them against a virtual interface.
+        let empty = Inputs([None, None]);
+        let v = if backend == AudioBackend::NetworkHub {
+            &empty
+        } else {
+            v
+        };
         let choices = ["data_bits", "stop_bits"].map(|field| {
             v.values(&["serial", field])
                 .map(|(value, source)| (value.as_f64().expect("normalized serial framing"), source))
@@ -322,7 +331,7 @@ impl Interface {
             w,
         );
         Self {
-            audio: InterfaceAudio::read(v),
+            audio: InterfaceAudio::read(v, backend),
             gpio: Gpio::read(v, w, site),
             parallel: Parallel {
                 device: v.text(&["parallel", "device"], "/dev/parport0").into(),

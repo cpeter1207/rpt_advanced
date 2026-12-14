@@ -161,6 +161,11 @@ impl MemoryRecord {
 impl RadioPortProfile {
     /// Project a complete, enabled remote policy using the command owner's selected DTMF prefix.
     pub fn remote_settings<'a>(&'a self, dtmf_prefix: &'a str) -> Option<RemoteSettings<'a>> {
+        let audio_source = match self.interface.audio.backend {
+            AudioBackend::SoundChip => "cm119",
+            AudioBackend::Alsa => "alsa",
+            AudioBackend::NetworkHub => return None,
+        };
         let r = &self.remote;
         if !r.enabled {
             return None;
@@ -213,10 +218,7 @@ impl RadioPortProfile {
         });
         Some(RemoteSettings {
             backend,
-            audio_source: match self.interface.audio.backend {
-                AudioBackend::SoundChip => "cm119",
-                AudioBackend::Alsa => "alsa",
-            },
+            audio_source,
             hamlib_model: r.hamlib_model.as_deref().unwrap_or(""),
             hamlib_options: &r.hamlib_options,
             timeout_ms: r.timeout_ms,

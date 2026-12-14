@@ -62,6 +62,18 @@ template, macro, event, permanent link, or schedule heading is an error. In the
 same section, the last value for a setting wins. An empty media path or text
 clears an inherited value.
 
+## Network Hub ports
+
+Choose **Network Hub** in the web console’s **Set Up Port** or **Add Port**
+dialog. Name the port, then configure its link services and access policies as
+you would for a radio port. Use the port to connect other ports through their
+configured links or to bridge network peers.
+
+For HAL port creation, set `configuration.factory_profile` to `network-hub`.
+The port’s Interface resource stores the choice as `audio.backend` with value
+`network_hub`. The software adapter supplies silent receive audio with COS and
+CTCSS off and discards local transmit audio and signaling requests.
+
 ## Phone mailbox records
 
 The phone foundation recognizes global `[mailbox number]` records. Numbers

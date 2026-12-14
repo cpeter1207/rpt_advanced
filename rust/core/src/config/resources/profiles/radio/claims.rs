@@ -216,6 +216,9 @@ pub(super) fn reserve(
     remote: &RemotePolicy,
     owner: ResourceBinding,
 ) -> Result<(), RadioProfileError> {
+    if interface.audio.backend == super::AudioBackend::NetworkHub {
+        return Ok(());
+    }
     let mut claim = |field, selector: &str| {
         if !selector.is_empty() {
             let device_class = if field == "hamlib_device" {

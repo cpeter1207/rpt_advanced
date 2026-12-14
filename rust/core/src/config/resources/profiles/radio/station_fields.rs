@@ -50,7 +50,10 @@ const INTERFACE_AUDIO: Fields = &[
     ("output_a_gain_db", Rule::Number(-30.0, 30.0)),
     ("output_b_gain_db", Rule::Number(-30.0, 30.0)),
     ("eeprom_enabled", Rule::Bool),
-    ("backend", Rule::Choice(&["radio_interface", "alsa"])),
+    (
+        "backend",
+        Rule::Choice(&["radio_interface", "alsa", "network_hub"]),
+    ),
 ];
 const INTERFACE_TX: Fields = &[];
 const INTERFACE_RX: Fields = &[];
