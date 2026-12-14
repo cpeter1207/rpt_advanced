@@ -4091,14 +4091,21 @@ fn modular_radio_preparation_survives_serial_executor_migration_and_expires_with
     let mut count = 0;
     let (mut controller, mut controls) = domain
         .prepare_station_controller(port, 7, |binding, name, recipe| {
-            assert_eq!(binding, identifier);
-            assert_eq!(name, "station-id");
-            assert!(std::ptr::eq(recipe, original));
             count += 1;
-            Ok(27)
+            if name == "default-courtesy" {
+                let (source, original) = derived.default_courtesy.as_ref().unwrap();
+                assert_eq!(binding, *source);
+                assert!(std::ptr::eq(recipe, original));
+                Ok(28)
+            } else {
+                assert_eq!(binding, identifier);
+                assert_eq!(name, "station-id");
+                assert!(std::ptr::eq(recipe, original));
+                Ok(27)
+            }
         })
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
     controller.process_audio(false, false, &[], &mut [0.0; 960]);
     let attempt = controls
         .take_message_request()

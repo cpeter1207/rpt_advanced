@@ -112,14 +112,15 @@ impl PcmStreamReader for Marker {
     }
 }
 
-fn release(phone: bool) -> Result<(Option<usize>, bool), Fault> {
-    let (prepared, port) = station(phone)?;
+fn release(phone: bool, assigned: bool) -> Result<(Option<usize>, bool), Fault> {
+    let (prepared, port) = station(phone && assigned)?;
     let (mut node, mut control) = prepared
         .runtime()
         .prepare_station_controller(port, 1, |_, name, _| {
             Ok(match name {
                 "link" => 1,
                 "phone" => 2,
+                "default-courtesy" => 3,
                 _ => panic!("unexpected recipe"),
             })
         })
@@ -180,7 +181,7 @@ fn release(phone: bool) -> Result<(Option<usize>, bool), Fault> {
         assert!(rf.iter().all(|sample| sample.is_finite()));
         // Measure actual RF only after recipe completion. Output processing changes gain.
         audible |= match recipe {
-            Some(1) => rf.iter().any(|sample| *sample > 0.01),
+            Some(1 | 3) => rf.iter().any(|sample| *sample > 0.01),
             Some(2) => rf.iter().any(|sample| *sample < -0.01),
             _ => false,
         };
@@ -189,6 +190,7 @@ fn release(phone: bool) -> Result<(Option<usize>, bool), Fault> {
             let marker = match index {
                 1 => 0.5,
                 2 => -0.75,
+                3 => 0.65,
                 _ => panic!("invalid recipe"),
             };
             let stream = PreparedMedia::new_stream(Box::new(Marker(marker))).unwrap();
@@ -206,13 +208,18 @@ fn release(phone: bool) -> Result<(Option<usize>, bool), Fault> {
 #[test]
 fn admitted_phone_voice_release_plays_its_own_courtesy() {
     assert_eq!(
-        release(false),
+        release(false, true),
         Ok((Some(1), true)),
         "ordinary direct-link release"
     );
     assert_eq!(
-        release(true),
+        release(true, true),
         Ok((Some(2), true)),
         "admitted phone release must select phone courtesy"
+    );
+    assert_eq!(
+        release(true, false),
+        Ok((Some(3), true)),
+        "unassigned phone releases use the general courtesy"
     );
 }

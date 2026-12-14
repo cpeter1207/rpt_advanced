@@ -107,7 +107,9 @@ attachments and RF receive windows remain under implementation in
 | `transmit_timeout_ms` | 180000 | Maximum repeated local or linked activity in milliseconds. On timeout, receive audio is muted, the timeout notice plays, and PTT releases. When all sources unkey, the cleared notice plays before repeating resumes. Zero disables the limit. |
 | `kerchunk_max_ms` | 500 | Maximum local-receiver or individual-link transmission duration treated as a kerchunk. A kerchunk has no hang time, courtesy tone, or every-release announcement. If it is the last input to unkey, any waiting courtesy tone is cancelled. Other active audio, playing telemetry, and due IDs may still keep PTT keyed. Zero disables kerchunk control. |
 | `telemetry_duck_db` | -20 | Lower ID, announcement, courtesy, and RF message audio during local or linked receive; -60 to 0 dB. Zero leaves the level unchanged. |
-| `courtesy_delay_ms` | 250 | Wait this many milliseconds after unkey before a courtesy tone. A source that rekeys during its wait cancels its tone. PTT stays keyed until the tone ends. |
+| `courtesy_level_db` | -24 | Default courtesy tone level in telemetry general settings. Named tones inherit this level unless they specify their own. |
+| `courtesy_tone.sequence` | Yellow Jacket | Default courtesy tone sequence in telemetry general settings. An empty sequence disables the default. |
+| `courtesy_delay_ms` | 640 | Wait this many milliseconds after unkey before a courtesy tone. A source that rekeys during its wait cancels its tone. PTT stays keyed until the tone ends. |
 | `radio_channel` | node section name | USBRadioPlus channel identifier without `RadioPlus/`. |
 | `callsign` | empty | Optional local station callsign, up to 63 bytes. `${callsign}` in a scheduled message renders this exact value; an empty value renders nothing. |
 | `link_allow_nodes` | empty | Incoming node allowlist; comma-separated decimal node numbers. Empty places no allowlist restriction on verified nodes or their IAX DTMF control events. |
@@ -436,27 +438,29 @@ link tone with that peer's decimal number in `remote_node`. A linked network may
 also report which downstream node is keyed. The first valid report for each
 query selects that node's tone; a later valid result can replace it until the
 direct peer unkeys. If no downstream tone matches, the direct peer tone plays;
-if that is unavailable, the generic link tone plays. A missing playable tone is
-silent. `remote_node` cannot be used with `input = receiver`.
+if that assignment is absent, the generic link assignment applies.
+A matching silent assignment ends the lookup. Only link assignments can
+specify a `remote_node`.
 
 When a source rekeys before its courtesy delay expires, only that source's
 pending courtesy tone is cancelled: a local-receiver rekey does not cancel a
 link tone, and a rekey from one peer does not cancel a pending tone from
 another peer. When sources overlap, only the last source to unkey selects the
-waiting tone. The delay starts at that unkey. If that source has no tone, no
-earlier tone plays instead. A final kerchunk cancels any waiting tone.
+waiting tone. The delay starts at that unkey. Receiver, link, and phone
+releases use the default courtesy sequence when no named assignment matches.
+A final kerchunk cancels any waiting tone.
 A tone that has already begun uses the normal receive-active telemetry
 ducking behavior.
 
 | Option | Applies to | Default | Meaning |
 | --- | --- | --- | --- |
-| `input` | Named tone | required | Source assignment: `receiver` or `link`. |
+| `input` | Named tone | required | Source assignment: `receiver`, `link`, `phone`, or `webrtc`. |
 | `remote_node` | Named link tone | empty | Decimal node number for a peer-specific courtesy tone. This can match a direct peer or a reported keyed downstream node. Omit it for the generic link tone. |
 | `sound_file` | Defaults and named tone | empty | Courtesy sound-file path. An absent or unusable file falls through to speech. |
 | `speech_text` | Defaults and named tone | empty | Courtesy speech text. Empty or unavailable speech falls through to the tone sequence. |
 | `tone_sequence` | Defaults and named tone | empty | Generated-tone sequence used after file and speech fail or are absent. An absent sequence falls through to Morse. |
 | `morse_text` | Defaults and named tone | empty | Terminal Morse fallback. Empty leaves that assignment silent when no earlier source is playable. |
-| `level_db` | Defaults and named tone | -20 | Courtesy output control from -60 through 0 dB. It applies that relative gain to file and speech PCM, sets the Morse peak, and supplies the generated-tone peak when a segment omits its own level. |
+| `level_db` | Named tone | Inherited courtesy level | Courtesy output control from -60 through 0 dB. It applies that relative gain to file and speech PCM, sets the Morse peak, and supplies the generated-tone peak when a segment omits its own level. |
 | `speech_model`, `speech_speed_percent` | Defaults and named tone | inherited | Piper model and speed used by courtesy speech. |
 | `morse_frequency_hz`, `morse_speed_wpm` | Defaults and named tone | inherited | Frequency and speed used by the terminal Morse fallback. |
 

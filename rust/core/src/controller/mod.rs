@@ -491,6 +491,22 @@ impl NodeController {
         self.courtesy.set_phone(media);
     }
 
+    /// Suppress lower-priority courtesy tones for a named silent link assignment.
+    pub(crate) fn set_silent_courtesy_peer(&mut self, peer: String) {
+        self.courtesy.set_silent_peer(peer);
+    }
+
+    /// Apply one prepared default to release sources with no named assignment.
+    pub(crate) fn set_default_courtesy(
+        &mut self,
+        media: PreparedMedia,
+        receiver: bool,
+        link: bool,
+        phone: bool,
+    ) {
+        self.courtesy.set_default(media, receiver, link, phone);
+    }
+
     /// Install an optional WebRTC courtesy before publishing the station to audio.
     pub(crate) fn set_webrtc_courtesy(&mut self, media: PreparedMedia) {
         self.courtesy.set_webrtc(media);

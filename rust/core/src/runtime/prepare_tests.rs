@@ -464,6 +464,12 @@ fn empty_telemetry_keeps_the_playable_recurring_member_scheduled() {
                     "",
                     json!({"timing":{"kerchunk_max_ms":0}}),
                 ),
+                (
+                    PORT,
+                    ResourceKind::TelemetrySettings,
+                    "",
+                    json!({"courtesy_tone":{"sequence":""}}),
+                ),
                 (PORT, kind, "empty", json!({})),
                 (PORT, kind, "ready", playable),
             ],
@@ -525,11 +531,12 @@ fn prepared_station_requests_the_courtesy_for_the_released_source() {
         ],
     );
     for (source, expected) in [
-        ("receiver", "local"),
-        ("webrtc", "browser"),
-        ("phone", "telephone"),
-        ("2000", "named"),
-        ("3000", "generic"),
+        ("receiver", Some("local")),
+        ("webrtc", Some("browser")),
+        ("phone", Some("telephone")),
+        ("2000", Some("named")),
+        ("3000", None),
+        ("4000", Some("generic")),
     ] {
         let mut recipes = Vec::new();
         let (mut station, mut control) = config
@@ -557,14 +564,87 @@ fn prepared_station_requests_the_courtesy_for_the_released_source() {
             }
         }
         station.process_audio(false, false, &[], &mut [0.0; 96]);
-        let request = control
+        let actual = control
             .take_message_request()
-            .expect("released source courtesy");
-        assert_eq!(
-            recipes[request.content_index.unwrap()],
-            expected,
-            "{source}"
+            .map(|request| recipes[request.content_index.unwrap()].as_str());
+        assert_eq!(actual, expected, "{source}");
+    }
+}
+
+#[test]
+fn prepared_station_uses_general_courtesy_only_for_unassigned_sources() {
+    let cases = [
+        (json!({}), Some(("330/50, 500/50, 660/50", -24))),
+        (
+            json!({"courtesy_tone":{"sequence":"770/40"},"courtesy_level_db":-27}),
+            Some(("770/40", -27)),
+        ),
+        (
+            json!({"courtesy_tone":{"sequence":"unsupported"},"courtesy_level_db":-27}),
+            Some(("330/50, 500/50, 660/50", -27)),
+        ),
+        (json!({"courtesy_tone":{"sequence":""}}), None),
+    ];
+    for (mut settings, expected) in cases {
+        settings["timing"] = json!({"courtesy_delay_ms":1});
+        let config = configuration(
+            &[(PORT, "radio")],
+            &[
+                (
+                    PORT,
+                    ResourceKind::RxSignaling,
+                    "",
+                    json!({"timing":{"kerchunk_max_ms":0}}),
+                ),
+                (PORT, ResourceKind::TelemetrySettings, "", settings),
+                (
+                    PORT,
+                    ResourceKind::Courtesy,
+                    "silent-peer",
+                    json!({"input":"link","remote_node":"2000"}),
+                ),
+            ],
         );
+        for (source, uses_default) in [
+            ("receiver", true),
+            ("1000", true),
+            ("phone", true),
+            ("2000", false),
+            ("webrtc", false),
+        ] {
+            let mut registered = Vec::new();
+            let (mut station, mut control) = config
+                .prepare_station_controller(PORT.parse().unwrap(), 1, |_, _, recipe| {
+                    let tone = recipe.settings_for(None).media.tone.as_ref().unwrap();
+                    registered.push((tone.sequence.clone(), tone.level_db));
+                    Ok(registered.len() - 1)
+                })
+                .unwrap();
+            match source {
+                "receiver" => {
+                    station.process_audio(true, false, &[], &mut [0.25; 48]);
+                }
+                "phone" => {
+                    station.phone_voice_edge(7, true);
+                    station.phone_voice_edge(7, false);
+                }
+                "webrtc" => {
+                    let session = uuid::Uuid::from_u128(1);
+                    station.update_webrtc_courtesy(session, false);
+                    station.update_webrtc_courtesy(session, true);
+                }
+                peer => {
+                    station.link_keyed(peer);
+                    station.link_unkeyed(peer, "", false);
+                }
+            }
+            station.process_audio(false, false, &[], &mut [0.0; 96]);
+            let recipe = control.take_message_request().map(|request| {
+                let (sequence, level) = &registered[request.content_index.unwrap()];
+                (sequence.as_str(), *level)
+            });
+            assert_eq!(recipe, expected.filter(|_| uses_default), "{source}");
+        }
     }
 }
 

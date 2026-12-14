@@ -1589,6 +1589,10 @@
     },
     "telemetry": {
       "duck_db": -20,
+      "courtesy_level_db": -24,
+      "courtesy_tone": {
+        "sequence": "330/50, 500/50, 660/50"
+      },
       "activity_indicator": {
         "mode": "tone",
         "frequency_hz": 880,
@@ -1597,7 +1601,7 @@
         }
       },
       "timing": {
-        "courtesy_delay_ms": 250,
+        "courtesy_delay_ms": 640,
         "clock_format": 12
       },
       "identifiers": {
