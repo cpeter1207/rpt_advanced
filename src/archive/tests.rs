@@ -185,7 +185,7 @@ fn publication_authentication_and_rollback_have_strict_order() {
         if rollback.replace(false) {
             Err("activation_failed")
         } else {
-            Ok(())
+            Ok("rollback".into())
         }
     };
     let mut host = Host {
@@ -197,6 +197,7 @@ fn publication_authentication_and_rollback_have_strict_order() {
         active: &probe,
         mount: &mount,
         stop: &stop,
+        resume: &|| panic!("a successful reservation needs explicit activation"),
         start: &start,
     };
     let job = Uuid::new_v4();
@@ -225,6 +226,7 @@ fn publication_authentication_and_rollback_have_strict_order() {
     rollback.set(true);
     let receipt = host.restore(job, id, dest).unwrap();
     assert_eq!(receipt["rolled_back"], true);
+    assert_eq!(receipt["invocation_id"], "rollback");
     assert_eq!(*events.borrow(), ["stop", "start", "stop", "start"]);
     assert_eq!(host.restore(job, id, dest).unwrap()["rolled_back"], false);
     assert_eq!(host.recover().unwrap(), Value::Null);
@@ -581,7 +583,8 @@ fn with_archive(check: impl FnOnce(&mut Host<'_>, Uuid, Uuid, Uuid)) {
         active: &probe,
         mount: &mount,
         stop: &|| Ok(()),
-        start: &|_| Ok(()),
+        resume: &|| Ok(()),
+        start: &|_| Ok("confirmed".into()),
     };
     let job = Uuid::new_v4();
     let receipt = host.backup(job, "manual").unwrap();
@@ -596,6 +599,179 @@ fn operation(cmd: &Command) -> &str {
         .unwrap()
         .to_str()
         .unwrap()
+}
+
+// The controller can still commit a regular edit between the final snapshot
+// and systemd stop. Simulate the Product guard rejecting our stale selector.
+fn edit_before_reservation(
+    cmd: &mut Command,
+    prior: &str,
+    observed: &str,
+    error: &str,
+) -> std::io::Result<Output> {
+    let marker = |id: &str| match id {
+        "" => json!({"status":"none"}),
+        "pending" => json!({"status":"pending"}),
+        _ => json!({"status":"completed","request_sha256":id}),
+    };
+    match operation(cmd) {
+        "restore" => {
+            let root = cmd
+                .get_args()
+                .skip_while(|a| *a != "/usr/bin/rpt-advanced-store")
+                .nth(2)
+                .unwrap();
+            let state = Path::new(root).join("state.json");
+            let mut edited = crate::load(&state).unwrap();
+            edited["state_sha256"] = json!("edited");
+            edited["desired_revision"] = json!(Uuid::new_v4());
+            crate::save(&state, &edited).unwrap();
+            Ok(response(json!({"error":error}), false))
+        }
+        "inspect" => {
+            let mut info: Value = serde_json::from_slice(&run_fixture(cmd)?.stdout).unwrap();
+            if observed == "unavailable" && info["state_sha256"] == "edited" {
+                info["status"] = json!("unavailable");
+                info["maintenance"] = marker(prior);
+                return Ok(response(info, true));
+            }
+            info["maintenance"] = marker(if info["state_sha256"] == "edited" {
+                observed
+            } else {
+                prior
+            });
+            Ok(response(info, true))
+        }
+        _ => run_fixture(cmd),
+    }
+}
+
+#[test]
+fn competing_controller_edit_fails_restore_without_activating_the_edit() {
+    for reboot in [false, true] {
+        with_archive(|host, job, id, dest| {
+            host.start = &|_| panic!("never apply a competing edit");
+            let report = if reboot {
+                host.stop = &|| Err("power_loss");
+                host.resume = &|| panic!("PID 1 starts the controller after offline recovery");
+                host.run = &|cmd| edit_before_reservation(cmd, "prior", "prior", "conflict");
+                assert_eq!(host.restore(job, id, dest), Err("power_loss"));
+                host.recover().unwrap()
+            } else {
+                host.run = &|cmd| edit_before_reservation(cmd, "", "", "conflict");
+                host.restore(job, id, dest).unwrap()
+            };
+            assert_eq!(
+                report,
+                json!({
+                    "request_id":job,"backup_id":id,"destination_id":dest,
+                    "revision":null,"rolled_back":false,"error":"store_changed"
+                })
+            );
+            assert_eq!(
+                crate::load(&host.state.join("restore-result.json")).unwrap(),
+                report
+            );
+            assert!(!host.state.join("restore.json").exists());
+            assert_eq!(host.recover(), Ok(Value::Null));
+            assert_eq!(host.finish(), Ok(Value::Null));
+            let edited = crate::load(&host.state.join("store/state.json")).unwrap();
+            assert_eq!(edited["state_sha256"], "edited");
+            assert_ne!(
+                edited["desired_revision"],
+                edited["last_known_good_revision"]
+            );
+        });
+    }
+}
+
+#[test]
+fn ambiguous_destination_changes_keep_the_exact_restore_intent() {
+    for (observed, error) in [
+        ("new", "conflict"),
+        ("pending", "conflict"),
+        ("unavailable", "conflict"),
+        ("prior", "invalid_graph"),
+    ] {
+        let run = |cmd: &mut Command| edit_before_reservation(cmd, "prior", observed, error);
+        with_archive(|host, job, id, dest| {
+            let host = Host {
+                run: &run,
+                credentials: host.credentials.clone(),
+                resume: &|| panic!("uncertain publication"),
+                start: &|_| panic!("uncertain publication"),
+                ..*host
+            };
+            assert_eq!(host.restore(job, id, dest), Err(RECOVERY));
+            assert!(host.state.join("restore.json").is_file());
+            assert!(!host.state.join("restore-result.json").exists());
+        });
+    }
+}
+
+#[test]
+fn a_working_file_edit_alone_can_invalidate_the_preboot_selector() {
+    with_archive(|host, job, id, dest| {
+        host.stop = &|| Err("power_loss");
+        assert_eq!(host.restore(job, id, dest), Err("power_loss"));
+        host.run = &|cmd| match operation(cmd) {
+            "restore" => Ok(response(json!({"error":"conflict"}), false)),
+            "inspect" => {
+                let mut info: Value = serde_json::from_slice(&run_fixture(cmd)?.stdout).unwrap();
+                info["working_sha256"] = json!("edited");
+                Ok(response(info, true))
+            }
+            _ => panic!("unexpected recovery operation"),
+        };
+        let result = host.recover().unwrap();
+        assert_eq!(result["error"], "store_changed");
+        assert_eq!(result["request_id"], json!(job));
+        assert!(!host.state.join("restore.json").exists());
+    });
+}
+
+#[test]
+fn offline_conflict_without_a_new_selector_or_during_rollback_stays_pending() {
+    with_archive(|host, job, id, dest| {
+        host.stop = &|| Err("power_loss");
+        host.resume = &|| panic!("the offline gate must not start the controller");
+        assert_eq!(host.restore(job, id, dest), Err("power_loss"));
+        fn conflict(cmd: &mut Command) -> std::io::Result<Output> {
+            if operation(cmd) == "restore" {
+                Ok(response(json!({"error":"conflict"}), false))
+            } else {
+                run_fixture(cmd)
+            }
+        }
+        host.run = &conflict;
+        assert_eq!(host.recover(), Err(RETRY));
+        host.run = &run_fixture;
+        assert!(host.recover().unwrap()["revision"].is_string());
+        host.start = &|_| Err("activation_failed");
+        assert_eq!(host.finish(), Err("power_loss"));
+        host.run = &conflict;
+        assert_eq!(host.recover(), Err(RECOVERY));
+        let pending = crate::load(&host.state.join("restore.json")).unwrap();
+        assert_eq!(pending["rolling_back"], true);
+        assert!(!host.state.join("restore-result.json").exists());
+    });
+}
+
+#[test]
+fn aborted_restore_cannot_be_retried_after_power_loss_before_resuming() {
+    with_archive(|host, job, id, dest| {
+        host.run = &|cmd| edit_before_reservation(cmd, "prior", "prior", "conflict");
+        host.resume = &|| Err("power_loss");
+        assert_eq!(host.restore(job, id, dest), Err("power_loss"));
+        host.run = &|_| panic!("must never replay an aborted restore");
+        let report = host.recover().unwrap();
+        assert_eq!(report["error"], "store_changed");
+        assert_eq!(
+            crate::load(&host.state.join("restore-result.json")).unwrap(),
+            report
+        );
+        assert_eq!(host.finish(), Ok(Value::Null));
+    });
 }
 
 #[test]
@@ -624,6 +800,8 @@ fn interrupted_restore_before_reservation_and_after_publication_replays_offline_
         }
         host.run = &|_| panic!("a completed reservation must not run twice");
         assert_eq!(host.recover().unwrap(), report);
+        let mut report = report;
+        report["invocation_id"] = json!("confirmed");
         assert_eq!(host.finish().unwrap(), report);
         assert_eq!(
             crate::load(&host.state.join("restore-result.json")).unwrap(),
@@ -691,7 +869,7 @@ fn rollback_is_itself_resumable_and_cannot_repeat_if_activation_still_fails() {
         assert_eq!(host.restore(job, id, dest), Err("activation_failed"));
         host.run = &|_| panic!("rollback already published");
         assert_eq!(host.finish(), Err("activation_failed"));
-        host.start = &|_| Ok(());
+        host.start = &|_| Ok("confirmed".into());
         let completed = host.finish().unwrap();
         assert_eq!(completed["rolled_back"], true);
         assert_eq!(completed["error"], "activation_failed");

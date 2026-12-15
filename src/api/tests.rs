@@ -422,6 +422,9 @@ fn cannot_queue_a_second_switch_during_recovery() {
 fn frequent_backups_cannot_permanently_consume_manual_request_capacity() {
     let mut book = Ledger::new();
     let host = Fixture::default();
+    let path = job(&book);
+    let mut draft = put(&path, intent(false));
+    let tag = book.handle(&host, &identity(), &draft, 0).unwrap().etag();
     let manual = put(&job(&book), intent(true));
     book.handle(&host, &identity(), &manual, 0).unwrap();
     book.dispatch(&host).unwrap();
@@ -438,16 +441,29 @@ fn frequent_backups_cannot_permanently_consume_manual_request_capacity() {
         book.dispatch(&host).unwrap();
         book.dispatch(&host).unwrap();
     }
-    assert!(book.entries.len() <= LIMIT + 1);
+    assert!(book.entries.len() <= LIMIT + 2);
     assert_eq!(host.sent.get(), LIMIT as u32 + 21);
     assert_eq!(
         book.handle(&host, &identity(), &manual, 0).unwrap().body["receipt"]["state"],
         "succeeded"
     );
+    draft.create = false;
+    draft.etag = Some(tag);
+    draft.body = json!({"configuration":intent(true)});
     assert_eq!(
-        book.handle(&host, &identity(), &put(&job(&book), intent(true)), 0)
-            .unwrap()
-            .status,
+        book.handle(&host, &identity(), &draft, 0).unwrap().status,
         202
     );
+    assert_eq!(book.entries.last().unwrap().path(), path);
+    book.entries.rotate_right(1);
+    book.rotate();
+    assert_eq!(book.entries.len(), LIMIT);
+    book.dispatch(&host).unwrap();
+    book.rotate();
+    book.dispatch(&host).unwrap();
+    let receipt = book
+        .handle(&host, &identity(), &Request::get(&path), 0)
+        .unwrap();
+    assert_eq!(receipt.body["receipt"]["state"], "succeeded");
+    assert_eq!(host.sent.get(), LIMIT as u32 + 22);
 }

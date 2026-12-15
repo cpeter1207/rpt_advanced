@@ -164,10 +164,12 @@ impl Ledger {
         } else {
             200
         };
-        match index {
-            Some(i) => self.entries[i] = row,
-            None => self.entries.push(row),
+        // A newly submitted operation can have been a draft for months.
+        // Its receipt belongs at the time of submission, not draft creation.
+        if let Some(i) = index {
+            self.entries.remove(i);
         }
+        self.entries.push(row);
         Ok(reply)
     }
 

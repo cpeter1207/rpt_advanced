@@ -10,7 +10,7 @@ export CARGO_PROFILE_RELEASE_DEBUG := 1
 dest := debian/rpt-advanced-management
 
 %:
-	dh $@
+	dh $@ --with installsysusers
 
 override_dh_auto_clean:
 	cargo clean --locked

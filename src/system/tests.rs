@@ -303,7 +303,7 @@ fn restore_rechecks_the_desired_revision_and_applies_its_strong_validator_only()
     controller();
     let revision = Uuid::parse_str(REV).unwrap();
     stop().unwrap();
-    start(revision).unwrap();
+    assert_eq!(start(revision).unwrap(), NEW);
     let received: Value =
         serde_json::from_slice(&fs::read(root().join("received")).unwrap()).unwrap();
     assert_eq!(received["configuration"]["desired_etag"], r#""etag""#);
@@ -317,7 +317,7 @@ fn restore_rechecks_the_desired_revision_and_applies_its_strong_validator_only()
         "health",
         &json!({"status":{"desired_revision":REV,"historical_activation":"confirmed"}}).to_string(),
     );
-    start(revision).unwrap();
+    assert_eq!(start(revision).unwrap(), NEW);
     assert_eq!(log().matches(" operation submit ").count(), 1);
     ready(OLD);
     assert_eq!(start(revision), Err("activation_failed"));

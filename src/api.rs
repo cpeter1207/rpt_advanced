@@ -235,6 +235,8 @@ impl Ledger {
     pub fn rotate(&mut self) {
         self.boot = Uuid::new_v4();
         self.entries.retain(|e| e.task.is_some());
+        // Protect in-flight work even when loading a ledger with older ordering.
+        self.entries.sort_by_key(Entry::active);
         let n = self.entries.len().saturating_sub(LIMIT);
         self.entries.drain(..n);
     }

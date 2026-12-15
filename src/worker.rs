@@ -107,6 +107,9 @@ struct Job {
 impl Job {
     fn finish(&mut self, result: Result<Value>) {
         self.receipt = match result {
+            Ok(detail) if detail["error"] == "store_changed" => {
+                json!({"state":"failed","error":"store_changed","result":detail})
+            }
             Ok(detail) if detail["rolled_back"] == true => {
                 json!({"state":"failed","error":"activation_failed","result":detail})
             }
@@ -166,10 +169,12 @@ fn handle(
     };
     let path = root.join("job.json");
     let lease = lock(root);
-    let pending = root
-        .join("restore.json")
-        .try_exists()
-        .map_err(|_| "storage")?;
+    let restoring = || {
+        root.join("restore.json")
+            .try_exists()
+            .map_err(|_| "storage")
+    };
+    let pending = restoring()?;
     if path.try_exists().map_err(|_| "storage")? {
         let mut job: Job = serde_json::from_value(load(&path)?).map_err(|_| "storage")?;
         if job.receipt["state"] == "running" && lease.is_ok() && !pending {
@@ -199,7 +204,14 @@ fn handle(
     };
     save(&path, &json!(job))?;
     reply(&job.receipt);
-    job.finish(run(id, &job.task));
+    let result = run(id, &job.task);
+    // Only the lease holder can create a restore intent. Even a stop or
+    // storage error can leave it live for offline recovery on the next boot.
+    if restoring()? {
+        job.receipt = json!({"state":"running","detail":"recovery_pending"});
+    } else {
+        job.finish(result);
+    }
     save(&path, &json!(job))
 }
 

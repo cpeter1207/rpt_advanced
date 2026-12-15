@@ -184,11 +184,17 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
+/// Resume ordinary startup without authorizing a pending configuration.
+pub(crate) fn resume() -> Result<()> {
+    control(&["start", UNIT]).map(drop)
+}
+
 /// Start or observe a restored station. When activation is pending, obtain
 /// the desired revision and ETag together. Submit that exact conditional
 /// operation with the operator credential, never the restricted probe.
-pub fn start(revision: Uuid) -> Result<()> {
-    control(&["start", UNIT])?;
+/// Return the invocation that remained stable across this revision probe.
+pub fn start(revision: Uuid) -> Result<String> {
+    resume()?;
     let status = during_start(&mut || health("cli"))?;
     if status["desired_revision"] != json!(revision) {
         return Err("revision_conflict");
@@ -209,7 +215,10 @@ pub fn start(revision: Uuid) -> Result<()> {
     if live["active_revision"] != json!(revision) {
         return Err("activation_failed");
     }
-    Ok(())
+    live["invocation_id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(UNAVAILABLE)
 }
 
 fn record(id: Uuid, action: &str, before: Value) -> Result<()> {

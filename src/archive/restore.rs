@@ -11,6 +11,8 @@ struct Intent {
     selected: Uuid,
     rollback: Option<Uuid>,
     rolling_back: bool,
+    reservation: Value,
+    aborted: bool,
     before: String,
     working: String,
     revision: Option<Uuid>,
@@ -35,7 +37,9 @@ impl Intent {
             "request_id":self.request_id,"backup_id":self.backup_id,"destination_id":self.destination_id,
             "revision":self.revision,"rolled_back":self.rolling_back
         });
-        if self.rolling_back {
+        if self.aborted {
+            value["error"] = json!("store_changed");
+        } else if self.rolling_back {
             value["error"] = json!("activation_failed");
         }
         value
@@ -72,10 +76,9 @@ impl Host<'_> {
     fn inspect(&self, store: &Store) -> Result<Value> {
         let info = self.helper(store, "inspect", &store.store_path, &[])?;
         require(
-            matches!(
-                info["maintenance"]["status"].as_str(),
-                Some("none" | "completed")
-            ),
+            info["maintenance"]["status"] == "none"
+                || (info["maintenance"]["status"] == "completed"
+                    && info["maintenance"]["request_sha256"].is_string()),
             RECOVERY,
         )?;
         Ok(info)
@@ -122,7 +125,7 @@ impl Host<'_> {
             prior = Some(rollback);
             (text(&info, "state_sha256")?, text(&info, "working_sha256")?)
         };
-        let mut intent = Intent {
+        let intent = Intent {
             request_id,
             backup_id,
             destination_id,
@@ -130,6 +133,8 @@ impl Host<'_> {
             selected: source.id()?,
             rollback: prior.as_ref().map(Stage::id).transpose()?,
             rolling_back: false,
+            reservation: info["maintenance"].clone(),
+            aborted: false,
             before,
             working,
             revision: None,
@@ -143,19 +148,47 @@ impl Host<'_> {
         }
         crate::save(&self.journal(), &json!(intent))?;
         (self.stop)()?;
-        if let Err(error) = self.offline(&mut intent) {
-            // A changed destination before reservation is not a failed
-            // activation. Resume the old unit only with proof of no write.
-            let current = self.inspect(&intent.store).map_err(|_| RECOVERY)?;
-            require(current["state_sha256"] == intent.before, RECOVERY)?;
-            let original = text(&current, "desired_revision")?
-                .parse()
-                .map_err(|_| RECOVERY)?;
-            (self.start)(original)?;
-            self.retire(&intent)?;
-            return Err(error);
+        self.install(intent, true)
+    }
+
+    fn install(&self, mut intent: Intent, live: bool) -> Result<Value> {
+        if intent.aborted {
+            return self.complete(&intent, intent.report());
         }
-        self.activate(intent)
+        if let Err(error) = self.offline(&mut intent) {
+            // Never discard an interrupted publication or rollback. A normal
+            // edit can win after the rollback snapshot but before the stop.
+            require(!intent.rolling_back && intent.revision.is_none(), RECOVERY)?;
+            let current = self.inspect(&intent.store).map_err(|_| RECOVERY)?;
+            require(
+                current["status"] == "complete" && current["maintenance"] == intent.reservation,
+                RECOVERY,
+            )?;
+            if text(&current, "state_sha256")? == intent.before
+                && text(&current, "working_sha256")? == intent.working
+            {
+                if live {
+                    (self.resume)()?;
+                    self.retire(&intent)?;
+                }
+                return Err(error);
+            }
+            // Product returns conflict for a stale selector before reserving.
+            // Persist the abort before startup so a power cut cannot turn the
+            // failed operation into a new restore, even if the state reverts.
+            require(error == RETRY, RECOVERY)?;
+            intent.aborted = true;
+            crate::save(&self.journal(), &json!(intent))?;
+            if live {
+                (self.resume)()?;
+            }
+            return self.complete(&intent, intent.report());
+        }
+        if live {
+            self.activate(intent)
+        } else {
+            Ok(intent.report())
+        }
     }
 
     /// The Product descriptor owns both exact reservation retry and writer
@@ -186,11 +219,10 @@ impl Host<'_> {
     }
 
     pub(super) fn recover(&self) -> Result<Value> {
-        let Some(mut pending) = self.pending()? else {
+        let Some(pending) = self.pending()? else {
             return Ok(Value::Null);
         };
-        self.offline(&mut pending)?;
-        Ok(pending.report())
+        self.install(pending, false)
     }
 
     pub(super) fn finish(&self) -> Result<Value> {
@@ -202,7 +234,8 @@ impl Host<'_> {
 
     fn activate(&self, mut intent: Intent) -> Result<Value> {
         let revision = intent.revision.ok_or(RECOVERY)?;
-        if (self.start)(revision).is_err() {
+        let mut invocation = (self.start)(revision);
+        if invocation.is_err() {
             // Do not roll back over a different operation or attempt a second rollback.
             require(
                 !intent.rolling_back && intent.rollback.is_some(),
@@ -220,11 +253,16 @@ impl Host<'_> {
             crate::save(&self.journal(), &json!(intent))?;
             (self.stop)()?;
             self.offline(&mut intent)?;
-            (self.start)(intent.revision.ok_or(RECOVERY)?)?;
+            invocation = (self.start)(intent.revision.ok_or(RECOVERY)?);
         }
-        let result = intent.report();
+        let mut report = intent.report();
+        report["invocation_id"] = json!(invocation?);
+        self.complete(&intent, report)
+    }
+
+    fn complete(&self, intent: &Intent, result: Value) -> Result<Value> {
         crate::save(&self.state.join("restore-result.json"), &result)?;
-        self.retire(&intent)?;
+        self.retire(intent)?;
         Ok(result)
     }
 }

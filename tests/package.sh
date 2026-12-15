@@ -78,6 +78,13 @@ for unit in "$name.service" "$name-job.socket" "$name-job@.service" "$name-tick.
 done
 test -f "$stage/usr/lib/sysusers.d/$name.conf"
 test -f "$stage/usr/lib/tmpfiles.d/$name.conf"
+# A first install on an already running image cannot wait for the next boot.
+# Create the service UID before tmpfiles assigns ownership of protected state.
+setup=$(awk -v profile="$name.conf" '
+    $1 == "systemd-sysusers" || $1 == "systemd-tmpfiles" {
+        for (i = 2; i <= NF; ++i) if ($i == profile) print $1
+    }' "$stage/DEBIAN/postinst" | xargs)
+test "$setup" = "systemd-sysusers systemd-tmpfiles"
 test -f "$stage/usr/share/$name/nginx/server.conf"
 test -f "$stage/usr/share/$name/nginx/http.conf"
 # Every unit, drop-in and nginx policy must retain its reviewed contents.

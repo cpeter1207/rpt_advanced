@@ -170,6 +170,14 @@ fn interrupted_workers_consult_real_evidence_before_accepting_a_different_job() 
     save(&path, &json!({"request_id":id,"rolled_back":true})).unwrap();
     current.finish(current.recover(&root, archive::inventory));
     assert_eq!(current.receipt["error"], "activation_failed");
+    save(
+        &path,
+        &json!({"request_id":id,"rolled_back":false,"error":"store_changed"}),
+    )
+    .unwrap();
+    current.finish(current.recover(&root, archive::inventory));
+    assert_eq!(current.receipt["state"], "failed");
+    assert_eq!(current.receipt["error"], "store_changed");
     current.task = Task::Switch(json!({"kind":"local"}));
     assert!(current.recover(&root, archive::inventory).is_ok());
     current.task = Task::Switch(json!({"kind":"smb"}));
@@ -192,20 +200,30 @@ fn poll_during_boot_cannot_finalize_a_restore_awaiting_activation() {
     let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
     std::fs::create_dir(&root).unwrap();
     let id = Uuid::new_v4();
-    let job = Job {
+    let request = Call::Run {
         id,
         task: Task::Manual(Action::RestoreBackup {
             backup_id: Uuid::new_v4(),
             destination_id: Uuid::new_v4(),
         }),
-        receipt: json!({"state":"running"}),
     };
-    save(&root.join("job.json"), &json!(job)).unwrap();
-    save(&root.join("restore.json"), &json!({"request_id":id})).unwrap();
+    handle(
+        &root,
+        request,
+        |v| assert_eq!(v["state"], "running"),
+        |_, _| {
+            save(&root.join("restore.json"), &json!({"request_id":id})).unwrap();
+            Err("stop_failed")
+        },
+    )
+    .unwrap();
     handle(
         &root,
         Call::Receipt { id },
-        |v| assert_eq!(v["state"], "running"),
+        |v| {
+            assert_eq!(v["state"], "running");
+            assert_eq!(v["detail"], "recovery_pending");
+        },
         execute,
     )
     .unwrap();

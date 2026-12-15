@@ -68,8 +68,11 @@ fields. A scheduled policy remains in force until an administrator disables it.
 * Restore requires the selected backup UUID and destination UUID. This
   replaces the old controller `restore desired` and `restore last_known_good`
   actions. Expect a controller outage. Check the receipt for the exact new
-  revision or the outcome of the rollback. If recovery is required, keep the
-  staging directory and journal and resolve the reported storage or credential
+  revision and systemd invocation or the outcome of the rollback.
+  A running receipt marked
+  `recovery_pending` means offline recovery can still finish the operation
+  on the next boot. Do not resubmit it. Keep the staging directory and
+  journal and resolve the reported storage or credential
   fault locally before restarting. Never delete an outstanding reservation.
 
 ## Configure the backup destination

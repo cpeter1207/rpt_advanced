@@ -107,7 +107,8 @@ struct Host<'a> {
     active: &'a dyn Fn() -> Result<Uuid>,
     mount: &'a dyn Fn() -> Result<Lease>,
     stop: &'a dyn Fn() -> Result<()>,
-    start: &'a dyn Fn(Uuid) -> Result<()>,
+    resume: &'a dyn Fn() -> Result<()>,
+    start: &'a dyn Fn(Uuid) -> Result<String>,
 }
 
 fn appliance() -> Host<'static> {
@@ -120,6 +121,7 @@ fn appliance() -> Host<'static> {
         active: &system::active_revision,
         mount: &destination::acquire,
         stop: &system::stop,
+        resume: &system::resume,
         start: &system::start,
     };
     // Unit tests must never inspect a live appliance's configuration or keys.
