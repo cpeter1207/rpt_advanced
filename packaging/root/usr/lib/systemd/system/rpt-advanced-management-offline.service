@@ -1,0 +1,16 @@
+[Unit]
+Description=Resolve incomplete store reservations before controller startup
+ConditionPathExists=/etc/rpt-advanced-management/enabled
+Before=rpt-advanced.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rpt-advanced-management offline
+UMask=0077
+StateDirectory=rpt-advanced-management-jobs
+StateDirectoryMode=0700
+Nice=5
+CPUWeight=25
+IOWeight=25
+RemainAfterExit=yes
+TimeoutStartSec=180s

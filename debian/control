@@ -1,0 +1,27 @@
+Source: rpt-advanced-management
+Section: hamradio
+Priority: optional
+Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13),
+ cargo (>= 1.88),
+ rustc (>= 1.88),
+ librptadvschedule-dev (>= 0.1.0~alpha3-1),
+ python3,
+ ca-certificates
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: rpt-advanced-management
+Architecture: amd64 arm64
+Depends: ${misc:Depends}, ${shlibs:Depends},
+ rpt-advanced-cli (>= 0.1.0~alpha29-1),
+ librptadv-product3 (>= 0.1.0~alpha29-1),
+ librptadvschedule1 (>= 0.1.0~alpha3-1),
+ apt, systemd, nfs-common, cifs-utils, fuse3, rclone
+Breaks: rpt-advanced (<< 0.1.0~alpha30-1)
+Replaces: rpt-advanced (<< 0.1.0~alpha30-1)
+Suggests: nginx
+Description: local appliance management for RPT Advanced
+ Provides the loopback management API, independent system jobs, encrypted
+ configuration backups and the standalone protected-store maintenance tool.
+ The appliance provisions service credentials and enables the units.

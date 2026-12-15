@@ -1,0 +1,36 @@
+[Unit]
+Description=RPT Advanced appliance management HTTPS
+ConditionPathExists=/etc/rpt-advanced-management/enabled
+Wants=rpt-advanced-accounts.service rpt-advanced-management-job.socket
+After=rpt-advanced-accounts.service rpt-advanced-management-job.socket
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/rpt-advanced-management serve
+User=rpt-advanced-management
+Group=rpt-advanced-management
+StateDirectory=rpt-advanced-management
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+MemoryMax=192M
+TasksMax=16
+Nice=5
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ImportCredential=rpt-advanced.management.*
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

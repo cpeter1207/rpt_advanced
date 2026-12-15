@@ -1,0 +1,23 @@
+[Unit]
+Description=Verify the active revision after offline appliance recovery
+ConditionPathExists=/etc/rpt-advanced-management/enabled
+ConditionPathExists=/var/lib/rpt-advanced-management-jobs/restore.json
+Requires=rpt-advanced-management-offline.service
+After=rpt-advanced-management-offline.service rpt-advanced.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rpt-advanced-management finish
+UMask=0077
+StateDirectory=rpt-advanced-management-jobs
+StateDirectoryMode=0700
+Nice=5
+CPUWeight=25
+IOWeight=25
+ImportCredential=rpt-advanced.probe.*
+ImportCredential=rpt-advanced.cli.*
+ImportCredential=rpt-advanced.backup-key
+TimeoutStartSec=5min
+
+[Install]
+WantedBy=multi-user.target
