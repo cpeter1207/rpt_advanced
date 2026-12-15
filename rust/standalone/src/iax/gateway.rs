@@ -60,6 +60,9 @@ struct Session {
     channel: Channel<LIMIT>,
     grant: Value,
     registering: bool,
+    worker: Uuid,
+    sequence: u64,
+    codecs: Vec<String>,
 }
 
 impl Gateway {
@@ -108,6 +111,9 @@ impl Gateway {
                 channel,
                 grant,
                 registering: registration.is_some(),
+                worker,
+                sequence:0,
+                codecs:codecs.to_owned(),
             };
             session.receipt("prepared").await?;
             Ok(Prepared(session))
@@ -231,5 +237,122 @@ impl Active {
     /// Confirm that the worker released both the listener and the registrar.
     pub async fn withdraw(self) -> io::Result<Gateway> {
         self.session.withdraw().await
+    }
+}
+
+/// One station-authorized ordinary numeric destination. Directory lookup,
+/// identity policy and the decision to connect stay with the station.
+#[derive(Clone, Copy)]
+pub struct Dial<'a> {
+    /// Remote node in the station's selected directory or static route.
+    pub destination: &'a str,
+    /// Exact resolved socket. No DNS or directory lookup occurs in the worker.
+    pub address: std::net::SocketAddr,
+    /// Ordered minimum, initial and maximum playout delays in milliseconds.
+    pub jitter_ms: [u32; 3],
+    /// Absolute Linux monotonic lifetime of this one attachment in nanoseconds.
+    pub expires: u64,
+}
+
+/// A uniquely confirmed media attachment. The station supervises the transport
+/// on its existing non-audio executor and alone admits the samples to a route.
+pub struct Peer {
+    /// New UUID for this one call on this exact worker.
+    pub endpoint: Uuid,
+    /// One-based attempt sequence under the listener authority.
+    pub generation: u64,
+    /// Negotiated codec from the selection's offered list.
+    pub codec: String,
+    /// PCM clock in frames per second for this attachment.
+    pub rate: u32,
+    /// Descriptor owner. Cancel and join on authority withdrawal or control loss.
+    pub transport: rptadv_gateway_pcm::Worker,
+    /// Bounded callback rings for this endpoint only.
+    pub audio: rptadv_gateway_pcm::Audio,
+}
+
+impl Active {
+    /// Dial once and recheck the station's live decision before descriptor
+    /// transfer and publication. An explicit refusal retains the listener.
+    /// Any ambiguous receipt or cancellation instead withdraws this session.
+    pub async fn dial(
+        mut self,
+        dial: Dial<'_>,
+        mut current: impl FnMut() -> bool,
+    ) -> io::Result<(Self, Option<Peer>)> {
+        // Preserve the existing standalone operand bound before JSON allocation.
+        if !(1..=63).contains(&dial.destination.len()) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut authorize = || {
+            (current() && rptadv_gateway_pcm::now_ns() < dial.expires)
+                .then_some(())
+                .ok_or(ErrorKind::PermissionDenied)
+        };
+        let session = &mut self.session;
+        session.sequence = session
+            .sequence
+            .checked_add(1)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let endpoint = Uuid::new_v4();
+        let sequence = session.sequence;
+        let grant = &session.grant;
+        let request = json!({"grant":grant,"op":{"dial":{
+            "endpoint":endpoint,"sequence":sequence,"destination":dial.destination,
+            "address":dial.address,"expires":dial.expires,"jitter_ms":dial.jitter_ms
+        }}});
+        // Four seconds of native setup plus bounded descriptor delivery and receipts.
+        let peer = timeout(Duration::from_secs(7), async {
+            authorize()?;
+            session.channel.send(&request).await?;
+            let result = session.channel.receive().await?;
+            let mut receipt =
+                json!({"grant":grant,"endpoint":endpoint,"sequence":sequence,"state":"refused"});
+            if result == receipt {
+                return Ok::<_, io::Error>(None);
+            }
+            let codec = result["codec"]
+                .as_str()
+                .filter(|codec| session.codecs.iter().any(|allowed| allowed == *codec))
+                .ok_or(ErrorKind::InvalidData)?;
+            let rate = result["rate"]
+                .as_u64()
+                .filter(|hz| (8000..=48000).contains(hz))
+                .ok_or(ErrorKind::InvalidData)? as u32;
+            receipt["state"] = json!("answered");
+            receipt["codec"] = json!(codec);
+            receipt["rate"] = json!(rate);
+            if result != receipt {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            authorize()?;
+            let attachment = rptadv_gateway_pcm::Grant {
+                station: session.owner.station,
+                worker: session.worker,
+                endpoint,
+                generation: sequence,
+                rate,
+                expires: dial.expires,
+                uplink: 0,
+                downlink: 0,
+            };
+            let offer = attachment.offer(session.channel.as_ref())?;
+            receipt["state"] = json!("attached");
+            if session.channel.receive().await? != receipt {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let (transport, audio) = offer.confirm()?;
+            authorize()?;
+            Ok(Some(Peer {
+                endpoint,
+                generation: sequence,
+                codec: codec.to_owned(),
+                rate,
+                transport,
+                audio,
+            }))
+        })
+        .await??;
+        Ok((self, peer))
     }
 }

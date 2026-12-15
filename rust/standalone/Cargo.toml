@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
+rptadv-gateway-pcm = { path = "../gateway-pcm" }
 rptadv-station-ipc = { path = "../station-ipc" }
 tokio = { version = "=1.54.1", default-features = false, features = ["net", "time"] }
 uuid = { version = "1", default-features = false, features = ["serde", "v4"] }

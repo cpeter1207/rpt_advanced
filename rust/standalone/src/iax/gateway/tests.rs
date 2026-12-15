@@ -312,3 +312,165 @@ fn oversized_or_unbound_selections_cannot_yield_a_frame() {
     let empty = SecretBytes::new(vec![]);
     assert!(encode(account, &order, Some(registration(&empty)), &mut bytes).is_err());
 }
+
+#[tokio::test]
+async fn station_rechecks_a_fresh_dial_before_offering_its_pcm_descriptor() {
+    use rptadv_gateway_pcm::{Grant, Worker, now_ns};
+    for fault in [
+        "expired",
+        "oversized",
+        "wrong-rate",
+        "before",
+        "answer",
+        "unknown-codec",
+        "stale-grant",
+        "receipt",
+        "after",
+        "refuse",
+        "success",
+    ] {
+        let (server, owner) = fixture();
+        let station = owner.station;
+        let expires = if fault == "expired" {
+            0
+        } else {
+            now_ns() + 5_000_000_000
+        };
+        let address = "127.0.0.1:4570".parse().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut control, grant) = server.request(station, false).await;
+            control
+                .send(&json!({"grant":grant,"state":"prepared"}))
+                .await
+                .unwrap();
+            command(&mut control, "activate", &grant).await;
+            control
+                .send(&json!({"grant":grant,"state":"active","registration":"off"}))
+                .await
+                .unwrap();
+            if matches!(fault, "before" | "expired" | "oversized") {
+                assert_eq!(
+                    control.receive().await.unwrap_err().kind(),
+                    ErrorKind::UnexpectedEof
+                );
+                return;
+            }
+            let request = control.receive().await.unwrap();
+            let endpoint: Uuid =
+                serde_json::from_value(request["op"]["dial"]["endpoint"].clone()).unwrap();
+            assert!(!endpoint.is_nil());
+            assert_eq!(
+                request,
+                json!({"grant":grant,"op":{"dial":{
+                    "endpoint":endpoint,"sequence":1,"destination":"716799","address":address,
+                    "expires":expires,"jitter_ms":[20,40,100]
+                }}})
+            );
+            let mut result =
+                json!({"grant":grant,"endpoint":endpoint,"sequence":1,"state":"refused"});
+            if fault != "refuse" {
+                result["state"] = json!("answered");
+                result["codec"] = json!(if fault == "unknown-codec" {
+                    "other"
+                } else {
+                    "ulaw"
+                });
+                result["rate"] = json!(if fault == "wrong-rate" { 0 } else { 8000 });
+                if fault == "stale-grant" {
+                    result["sequence"] = json!(0);
+                }
+            }
+            control.send(&result).await.unwrap();
+            if matches!(
+                fault,
+                "answer" | "unknown-codec" | "stale-grant" | "wrong-rate"
+            ) {
+                assert_eq!(
+                    control.receive().await.unwrap_err().kind(),
+                    ErrorKind::UnexpectedEof
+                );
+                return;
+            }
+            if fault != "refuse" {
+                let attachment = Grant {
+                    station,
+                    worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
+                    endpoint,
+                    generation: 1,
+                    downlink: 0,
+                    uplink: 0,
+                    rate: 8000,
+                    expires,
+                };
+                let socket = control.as_ref();
+                let (_transport, _queue) = socket
+                    .async_io(tokio::io::Interest::READABLE, || {
+                        Worker::accept_offer(socket, attachment.clone())
+                    })
+                    .await
+                    .unwrap();
+                result["state"] = json!("attached");
+                if fault == "receipt" {
+                    result["endpoint"] = json!(Uuid::new_v4());
+                }
+                control.send(&result).await.unwrap();
+            }
+            if matches!(fault, "after" | "receipt") {
+                assert_eq!(
+                    control.receive().await.unwrap_err().kind(),
+                    ErrorKind::UnexpectedEof
+                );
+                return;
+            }
+            command(&mut control, "withdraw", &grant).await;
+            control
+                .send(&json!({"state":"withdrawn","grant":grant}))
+                .await
+                .unwrap();
+        });
+        let active = select(owner, false)
+            .await
+            .unwrap()
+            .activate()
+            .await
+            .unwrap();
+        let oversized = "7".repeat(64);
+        let mut current = 0;
+        let outcome = active
+            .dial(
+                Dial {
+                    address,
+                    destination: if fault == "oversized" {
+                        &oversized
+                    } else {
+                        "716799"
+                    },
+                    expires,
+                    jitter_ms: [20, 40, 100],
+                },
+                || {
+                    current += 1;
+                    !matches!(
+                        (fault, current),
+                        ("before", 1) | ("answer", 2) | ("after", 3)
+                    )
+                },
+            )
+            .await;
+        if matches!(fault, "success" | "refuse") {
+            let (live, peer) = outcome.unwrap();
+            assert_eq!(peer.is_some(), fault == "success");
+            if let Some(leg) = peer {
+                assert_eq!(leg.rate, 8000);
+                assert_eq!(leg.codec, "ulaw");
+                assert_eq!(leg.generation, 1);
+                assert!(!leg.endpoint.is_nil());
+                assert_eq!(current, 3);
+            }
+            live.withdraw().await.unwrap();
+        } else {
+            assert!(outcome.is_err(), "{fault}");
+        }
+        task.await.unwrap();
+    }
+}
