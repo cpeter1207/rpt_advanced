@@ -42,6 +42,25 @@ when commissioning the appliance.
   job socket, tick timer, destination and finish units. The offline unit
   runs before the controller. Keep recovery journals intact.
 
+## Select the station readiness probe
+
+Management alpha3 keeps the existing HTTPS check on appliances with no
+`/etc/rpt-advanced-management/station-probe` marker. Keep that setting while
+the controller lacks the local probe. Management upgrades do not enroll it.
+
+On a compatible standalone image, enable the station's v1 probe first and
+verify `/run/rpt-advanced/station-probe.sock` after station startup. Image
+provisioning can then install the empty root-owned marker. A new observation
+verifies the station account, protocol version, readiness and active revision.
+Restart confirmation also checks that the systemd invocation changed and
+stayed stable. A missing socket or invalid reply fails the observation.
+Management never retries it through HTTPS while the marker is present.
+
+The read-only socket cannot activate a pending restore. Keep the separate
+operator credentials and controller API available for conditional activation.
+Before downgrading to a controller without the socket, verify the HTTPS probe
+and its credentials, then remove the marker while no job is running.
+
 ## Use System Management
 
 Sign in to the appliance over HTTPS. Management discovery at
