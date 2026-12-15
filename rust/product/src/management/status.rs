@@ -14,12 +14,12 @@ use pages::{Pages, scoped};
 pub(super) fn scoped_view(path: &str, query: &str) -> String {
     scoped(path, query)
 }
+pub(super) use query::profile;
 use query::{Query, Selection};
 use rpt_advanced_core::management::routes::{Route, Target};
 use rptadv_peer_support::https::{
-    AdmittedRequest, BrowserPrincipal, Response, STATUS_MAX_HZ, STATUS_METER_RATES, ServiceId,
-    StatusCode, StatusMeter, StatusPublisher, StatusResyncReason, StatusStream,
-    same_status_observation,
+    AdmittedRequest, BrowserPrincipal, Response, ServiceId, StatusCode, StatusMeter,
+    StatusPublisher, StatusResyncReason, StatusStream, same_status_observation,
 };
 use serde_json::{Value, json};
 use std::{
@@ -30,28 +30,6 @@ use std::{
 
 pub(super) const SNAPSHOT: &str = "/status/snapshot/";
 pub(super) const STREAM: &str = "/status/stream/";
-
-/// Capability descriptor for HAL and generated OpenAPI discovery.
-pub(super) fn profile(stream: bool) -> Value {
-    let mut fields = json!({
-        "default_scope":"site",
-        "site_value":true,
-        "all_ports_value":true,
-        "repeatable_parameters":["port"],
-        "topics":query::Topic::ALL,
-        "default_topics":query::Topic::STATE,
-        "meters_opt_in":true,
-    });
-    if stream {
-        fields["subprotocol"] = json!("rptadv.status.v1");
-        fields["frame_types"] = json!(["snapshot", "event", "meters", "resync_required"]);
-        fields["default_meter_hz"] = json!(STATUS_MAX_HZ);
-        fields["meter_hz"] = json!(STATUS_METER_RATES);
-        fields["connection"] = json!({"authentication":"mutual_tls","browser_origin":"allow_list",
-            "read_only":true,"idle_ping_seconds":15,"pong_timeout_seconds":15});
-    }
-    fields
-}
 
 const PAGE_TTL: Duration = Duration::from_secs(20);
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -514,7 +492,7 @@ impl StatusApi {
         // The HTTPS listener admits a WebSocket handshake only on the stream path.
         let query = Query::parse(request.target.query(), stream)?;
         // The normalized selector plus any emitted cursor must fit the listener target bound.
-        if api.mount.len() + SNAPSHOT.len() + query.selection.query().len() + 64 > 2048 {
+        if api.mount.len() + SNAPSHOT.len() + query.selection.selector.len() + 64 > 2048 {
             return Err(Fault::TooLarge);
         }
         if stream {
@@ -539,9 +517,9 @@ impl StatusApi {
                     .expect("status observations")
                     .capture(&query.selection)?;
             }
-            let target = scoped(STREAM, &query.selection.query());
+            let target = scoped(STREAM, &query.selection.selector);
             let mut links = api.links(&target, &route.profile);
-            links["rpt:status-snapshot"] = api.href(&scoped(SNAPSHOT, &query.selection.query()));
+            links["rpt:status-snapshot"] = api.href(&scoped(SNAPSHOT, &query.selection.selector));
             let mut reply = response(
                 StatusCode::UPGRADE_REQUIRED,
                 json!({"error":"upgrade_required","_links":links}),
@@ -589,7 +567,7 @@ impl StatusApi {
             match pages {
                 Some(pages) => (StatusCode::OK, pages.document(api, boot, index, false)?),
                 None => {
-                    let fresh = scoped(SNAPSHOT, &query.selection.query());
+                    let fresh = scoped(SNAPSHOT, &query.selection.selector);
                     let mut links = api.links(&fresh, &route.profile);
                     links["rpt:status-snapshot"] = api.href(&fresh);
                     (
@@ -660,7 +638,6 @@ impl<R: super::Runtime> super::Coordinator<R> {
 mod tests {
     use super::*;
     use crate::management::status::edges::{Edge, Payload, RadioSignal};
-    use std::collections::BTreeSet;
 
     const PORT: &str = "361c602c-7664-4600-990d-6bd6cae4b32c";
 
@@ -675,12 +652,9 @@ mod tests {
     }
 
     fn scope(port: Id) -> Selection {
-        Selection {
-            site: false,
-            all_ports: false,
-            ports: BTreeSet::from([port]),
-            topics: BTreeSet::from(query::Topic::STATE),
-        }
+        Query::parse(Some(&format!("port={port}")), false)
+            .unwrap()
+            .selection
     }
 
     #[test]
@@ -1363,7 +1337,7 @@ mod tests {
     fn all_ports_share_one_compact_selection_across_a_paged_capture() {
         let selectors = "site=true&all_ports=true&topics=radio";
         let selection = Query::parse(Some(selectors), false).unwrap().selection;
-        assert_eq!(selection.query(), selectors);
+        assert_eq!(selection.selector, selectors);
         assert_eq!(
             Query::parse(Some(selectors), true).unwrap().selection,
             selection
@@ -1501,7 +1475,7 @@ mod tests {
         }
         let captured = Arc::new(captured);
         let selection = Query::parse(None, false).unwrap().selection;
-        assert_eq!(selection.query(), "site=true");
+        assert_eq!(selection.selector, "site=true");
         let id = |index| {
             format!("361c602c-7664-4600-990d-{index:012}")
                 .parse()

@@ -1706,7 +1706,7 @@ impl<R: Runtime> Coordinator<R> {
                 accounts_available,
                 accounts_available && voicemail.is_some(),
             )?
-            .with_commissioning(accounts_available && runtime.supports_commissioning()),
+            .with_commissioning(accounts_available && runtime.supports_commissioning())?,
         );
         let cached = Arc::new(RwLock::new(None));
         let boot = fresh()?;

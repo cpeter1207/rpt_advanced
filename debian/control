@@ -14,6 +14,7 @@ Build-Depends: debhelper-compat (= 13), cargo (>= 1.88), rustc (>= 1.88), python
  librptadvdtmf-dev (>= 0.1.0~alpha4-1),
  librptadvtemplate-dev (>= 0.1.0~alpha1-1),
  librptadvschedule-dev (>= 0.1.0~alpha3-1),
+ librptadvstatus-dev (>= 0.1.0~alpha1-1),
  libusbradioplus-product-dev (>= 0.1.0~alpha40-1),
  librptadvradio-dev (>= 0.1.0~alpha16),
  librptadv-portaudio-alsa-adapter-dev (>= 0.2.0~alpha4),
@@ -89,7 +90,8 @@ Depends: ${misc:Depends}, ${shlibs:Depends}, libopus0,
  librptadv-codec-opus1 (>= 0.1.0~alpha2),
  librptadv-jitter-adapter1 (= ${binary:Version}),
  librptadvtemplate1 (>= 0.1.0~alpha1-1),
- librptadvschedule1 (>= 0.1.0~alpha3-1)
+ librptadvschedule1 (>= 0.1.0~alpha3-1),
+ librptadvstatus1 (>= 0.1.0~alpha1-1)
 Description: portable controller product for rpt_advanced
  Versioned Rust C-ABI product that owns configuration, controller policy,
  workers, and portable host-service clients.

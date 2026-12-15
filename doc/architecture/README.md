@@ -102,6 +102,10 @@ owns no command, store, subscription or radio authority. See
 
 The [status-stream design](../../docs/superpowers/specs/2026-11-25-controller-status-stream-design.md)
 extends the management surface in [ADR 0045](decisions/0045-modular-json-and-hal-management.md).
+The shared [status library](https://github.com/cpeter1207/librptadvstatus)
+parses snapshot and stream selectors, supplies canonical query strings and
+meter rates, and describes both profiles. Product checks its v1 descriptor and
+converts the result to typed resource IDs before matching records.
 Product projects public observations into a shared capture for HAL GET and
 WebSocket subscription. One publication boundary orders snapshot cuts, state
 edges and graph retirement. Bounded callback handoffs deliver source events and

@@ -247,6 +247,15 @@ only bounded observations and never wait for a reader. The CLI reads point-in-ti
 snapshots through HAL discovery. See the
 [status-stream design](../../../docs/superpowers/specs/2026-11-25-controller-status-stream-design.md).
 
+Following [ADR 0011](0011-versioned-functional-components.md), Product links
+`librptadvstatus.so.1` for snapshot and stream query parsing, canonical
+selectors, negotiated meter rates and the HAL and OpenAPI discovery profiles.
+The v1 descriptor and both entry points must be usable before API creation
+succeeds. The consumer borrows each JSON document until decoding finishes
+and returns it to the provider. Only Product binds UUIDs to station records,
+authorizes access, owns continuation pages and observes live state. No
+provider operation runs on a media callback. The Product ABI remains unchanged.
+
 Ship the operator client as the separately installable `rpt-advanced-cli`
 Debian package. It has no Product or radio-library dependency. Members of
 `rpt-advanced-admin` may use the separately provisioned CLI credential. The

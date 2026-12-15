@@ -66,7 +66,7 @@ const DOCUMENTED_METHODS: [(&str, HttpMethod); 5] = [
     ("DELETE", HttpMethod::Delete),
 ];
 
-pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
+pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Result<Value, Fault> {
     let mut api = ManagementApi::openapi();
     api.servers = Some(vec![Server::new(mount)]);
     api.security = Some(vec![SecurityRequirement::new(
@@ -482,9 +482,9 @@ pub(super) fn document(mount: &str, routes: &BTreeMap<String, Route>) -> Value {
     }
     api.paths = paths.build();
     let mut document = serde_json::to_value(api).expect("serializable OpenAPI document");
-    document["x-rptadv-status-stream"] = super::status::profile(true);
+    document["x-rptadv-status-stream"] = super::status::profile(true)?;
     voice_messaging_schema(&mut document);
-    document
+    Ok(document)
 }
 
 fn voice_messaging_schema(api: &mut Value) {
@@ -567,7 +567,7 @@ mod tests {
         use std::collections::BTreeSet;
 
         let api = Api::with_service_owners("/api/v1", true, true, true, true).unwrap();
-        let document = document(&api.mount, &api.routes);
+        let document = document(&api.mount, &api.routes).unwrap();
         for route in api.routes.values() {
             let methods = document["paths"][&route.path]
                 .as_object()
@@ -588,7 +588,7 @@ mod tests {
     #[test]
     fn openapi_creation_describes_the_registered_member_resource() {
         let api = Api::with_access_owner("/api/v1", false, false, true).unwrap();
-        let document = document(&api.mount, &api.routes);
+        let document = document(&api.mount, &api.routes).unwrap();
         for (collection, member) in [
             ("/access/users/", "/access/users/{username}/"),
             ("/access/roles/", "/access/roles/{request}/"),
@@ -617,7 +617,7 @@ mod tests {
                 .any(|route| route.target.is_voice())
         );
         let enabled = Api::with_service_owners("/api/v1", false, false, true, true).unwrap();
-        let doc = document(&enabled.mount, &enabled.routes);
+        let doc = document(&enabled.mount, &enabled.routes).unwrap();
         let paths = &doc["paths"];
         let count = &paths["/voice-messaging/sessions/"]["get"]["responses"]["200"]["content"]["application/hal+json"]
             ["schema"];
@@ -667,7 +667,7 @@ mod tests {
     #[test]
     fn webrtc_openapi_uses_browser_runtime_schemas_and_generation_preconditions() {
         let api = Api::with_webrtc("/api/v1", true).unwrap();
-        let description = document(&api.mount, &api.routes);
+        let description = document(&api.mount, &api.routes).unwrap();
         let paths = &description["paths"];
         let collection = &paths["/webrtc/ports/{port}/sessions/"];
         let member = &paths["/webrtc/ports/{port}/sessions/{boot}/{session}/"];

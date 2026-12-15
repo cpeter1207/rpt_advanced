@@ -72,7 +72,7 @@ impl Api {
             return Err(Fault::Invalid);
         }
         let routes = routes::inventory_with_voice(webrtc, preview, access, voice);
-        let openapi = super::openapi::document(mount, &routes);
+        let openapi = super::openapi::document(mount, &routes)?;
         Ok(Self {
             mount: mount.to_owned(),
             routes,
@@ -80,16 +80,16 @@ impl Api {
         })
     }
 
-    pub(super) fn with_commissioning(mut self, available: bool) -> Self {
+    pub(super) fn with_commissioning(mut self, available: bool) -> Result<Self, Fault> {
         if available {
             self.routes.extend(
                 routes::commissioning_routes()
                     .into_iter()
                     .map(|route| (route.path.clone(), route)),
             );
-            self.openapi = super::openapi::document(&self.mount, &self.routes);
+            self.openapi = super::openapi::document(&self.mount, &self.routes)?;
         }
-        self
+        Ok(self)
     }
 
     pub fn lookup<'a, 'b>(&'a self, path: &'b str) -> Result<(&'a Route, Parameters<'b>), Fault> {
@@ -249,7 +249,7 @@ impl Api {
                     Target::StatusSnapshot | Target::StatusStream
                 ) {
                     body["status_selection"] =
-                        super::status::profile(subject.target == Target::StatusStream);
+                        super::status::profile(subject.target == Target::StatusStream)?;
                     links["describedby"] = self.href("/schemas/status-snapshot-response/");
                     self.link_status_views(&mut links, "");
                 }

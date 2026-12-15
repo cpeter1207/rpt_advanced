@@ -77,11 +77,13 @@ Put the runtime packages from that release in an empty directory, then run:
 sudo apt-get install ./*.deb
 ```
 
-For standalone, include `rpt-advanced`, `librptadv-product2`, the file and speech
+For standalone, include `rpt-advanced`, `librptadv-product3`, the file and speech
 adapter packages, and the standalone control, resolver, and jitter adapter
 packages. Include `librptadv-iax2-client2` and the codec-provider runtime
 packages required by that release. Packages ending in `-dev` are not needed to run the node.
-Keep the signed repository enabled for other dependencies.
+Keep the signed repository enabled for other dependencies. Both hosts use
+`librptadvstatus1` (at least `0.1.0~alpha1-1`) for status queries. Source
+builds require `librptadvstatus-dev` at the same minimum version.
 
 ## Set up standalone
 
