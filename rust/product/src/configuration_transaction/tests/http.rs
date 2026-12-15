@@ -3207,6 +3207,16 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             "working/site/metadata.json",
             different.to_string().as_bytes(),
         );
+        let mut stale = do_reload;
+        stale["configuration"]["desired_etag"] = json!(client.etag("/api/v1/status/desired/"));
+        let refused = client.send(
+            "PUT",
+            &new_probe(),
+            Some(("If-None-Match", "*")),
+            Some(&stale),
+        );
+        assert_eq!(refused.code, 412, "{}", refused.body);
+        assert_eq!(refused.body["error"], "precondition_failed");
         let restore_id = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
         let restore = format!("/api/v1/operations/{boot}/{restore_id}/");
         let mut intent = json!({"configuration":{"submitted":true,"action":{"action":"restore_configuration"},"restore":"last_known_good",
