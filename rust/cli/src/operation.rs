@@ -113,12 +113,7 @@ pub(crate) fn write_receipt(
 }
 
 /// Capture the same desired and working preconditions required by the coordinator.
-pub fn recovery(
-    client: &Client,
-    action: &str,
-    restore: Option<&str>,
-    id: Option<&str>,
-) -> Result<Reply> {
+pub fn recovery(client: &Client, action: &str, id: Option<&str>) -> Result<Reply> {
     let state = client.get(&client.target(Some("rpt:status"))?)?.body;
     let desired = client.get(&client.follow(&state, "rpt:desired")?)?;
     let tag = desired.etag.ok_or("missing desired validator")?;
@@ -130,12 +125,6 @@ pub fn recovery(
                 .as_str()
                 .ok_or("missing working fingerprint")?,
         );
-    }
-    if let Some(which) = restore {
-        if !matches!(which, "desired" | "last_known_good") {
-            return Err(Error::from("invalid restore selection"));
-        }
-        configuration["restore"] = which.into();
     }
     let body = Zeroizing::new(serde_json::to_vec(&json!({"configuration":configuration}))?);
     submit(client, &body, id)

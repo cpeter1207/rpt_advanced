@@ -447,7 +447,6 @@ pub(super) fn operation_authority(authority: &AccountAuthority, body: &Value) ->
         | "network_status" => Permission::LinkControl,
         "execute_dtmf" => Permission::RadioDtmf,
         "apply_configuration"
-        | "restore_configuration"
         | "reload_configuration"
         | "restart_controller"
         | "reboot_system"

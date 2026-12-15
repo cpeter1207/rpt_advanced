@@ -147,7 +147,7 @@ pub(super) fn check(scenario: &Scenario<'_>, client: &Client<'_>, process: &mut 
                 )
                 .unwrap();
         });
-        let requested = recover(client, "reload_configuration", "desired");
+        let requested = reload_working(client);
         assert!((200..300).contains(&requested.code), "{}", requested.body);
         upstream.join().unwrap();
     });

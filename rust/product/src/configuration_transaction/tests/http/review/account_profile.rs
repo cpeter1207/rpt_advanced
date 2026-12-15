@@ -877,6 +877,7 @@ fn recorded_private_announcement(
     assert!(decoded.samples.iter().any(|sample| sample.abs() > 0.1));
     let active = runtime.observed().active_revision.unwrap();
     let current_clip = fs::read(new_file).unwrap();
+    let correct = prior_working(selector.parent().unwrap(), &member_id.to_string());
     runtime.rollback.store(true, Ordering::Release);
     let rolled_back = send(
         "POST",
@@ -903,7 +904,8 @@ fn recorded_private_announcement(
     assert!(proposed.samples.iter().any(|value| value.abs() > 0.1));
     assert_eq!(fs::read(new_file).unwrap(), current_clip);
 
-    let restored = recover(client, "restore_configuration", "last_known_good");
+    correct();
+    let restored = reload_working(client);
     assert_eq!(
         restored.body["receipt"]["state"], "completed",
         "{}",
@@ -2232,6 +2234,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(owner.body["mailbox"]["callsign"], "K1RAD");
         let active = runtime.observed().active_revision;
         let adoptions = runtime.adoptions.load(Ordering::Acquire);
+        let correct = prior_working(&scenario.fixture.0, &id.to_string());
         runtime.rollback.store(true, Ordering::Release);
         let rolled_back = send(
             "PATCH",
@@ -2243,7 +2246,8 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         assert_eq!(rolled_back.body["error"], "conflict");
         assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions + 1);
         assert_eq!(runtime.observed().active_revision, active);
-        let restored = recover(scenario.client, "restore_configuration", "last_known_good");
+        correct();
+        let restored = reload_working(scenario.client);
         assert_eq!(
             restored.body["receipt"]["state"], "completed",
             "{}",

@@ -340,6 +340,22 @@ defined by ADR 0046.
 
 ## Appliance management clients
 
+The standalone Debian package requires `rpt-advanced-management` from
+0.1.0~alpha1-1. That package now owns the standalone store CLI, including
+the existing absolute path and argument grammar. It replaces and breaks
+earlier file owners. Its dependency on the installed Product descriptor
+preserves offline use without a second copy of the transaction engine.
+Product retains the maintenance capability, including read-only verification
+and the exclusive offline restore protocol. No ABI or SONAME changes.
+
+The separate appliance API accepts `restore_backup` with both a backup UUID
+and a destination UUID. The controller accepts neither new restore drafts
+nor submissions. Its ledger still validates and returns eligible historical
+receipts with their original configuration, without replay. The controller
+retains conditional apply, working-tree reload and startup reconciliation.
+Asterisk continues to support reload and unload in the running process.
+Protected station commands and RF authorization are unchanged.
+
 The dedicated `appliance-management-probe` TLS identity can read only
 `GET /api/v1/health/`. Check the pinned identity before delegated browser
 or machine authorization. Return live readiness and the active revision from

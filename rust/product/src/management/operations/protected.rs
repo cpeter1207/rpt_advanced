@@ -88,7 +88,7 @@ pub(super) fn validate_summary(
         return Err(Fault::Storage);
     }
     if mask == 0 {
-        return super::validate(body, actor, submitted);
+        return super::validate_record(body, actor, submitted);
     }
     let mut summary = body.clone();
     let name = action["action"].as_str().ok_or(Fault::Storage)?;

@@ -476,7 +476,7 @@ fn ordinary_draft_validation_keeps_canonical_unique_targets_and_bounded_metadata
 }
 
 #[test]
-fn configuration_submissions_require_revision_and_restore_snapshot() {
+fn configuration_submissions_require_revision_and_reject_retired_restore() {
     let fingerprint = "ab".repeat(32);
     let apply = json!({
         "action":{"action":"apply_configuration"}, "desired_etag":"revision-1"
@@ -489,18 +489,53 @@ fn configuration_submissions_require_revision_and_restore_snapshot() {
         "action":{"action":"restore_configuration"}, "desired_etag":"revision-1",
         "working_fingerprint":fingerprint, "restore":"last_known_good"
     });
-    for body in [&apply, &reload, &restore] {
+    let (_root, files) = Store::new();
+    let guard = files.try_edit().unwrap();
+    let mut row = receipt(PAST, REQUEST, Phase::Completed, now().unwrap());
+    row["configuration"] = restore.clone();
+    row["configuration"]["submitted"] = json!(true);
+    let data = json!({"format_version":2,"requests":[row]});
+    guard
+        .replace_operations(None, &serde_json::to_vec(&data).unwrap(), MAX_BYTES)
+        .unwrap();
+    let ledger = Ledger::read(&guard, BOOT.parse().unwrap()).unwrap();
+    let entry = &ledger.rows[&(PAST.parse().unwrap(), REQUEST.parse().unwrap())];
+    assert!(entry.phase == Phase::Completed);
+    assert_eq!(entry.body, data["requests"][0]["configuration"]);
+    for selector in ["desired", "last_known_good", "invalid"] {
+        let mut retired = restore.clone();
+        retired["restore"] = json!(selector);
+        assert_eq!(validate(&retired, "fixture", true), Err(Fault::Invalid));
+        assert_eq!(validate(&retired, "fixture", false), Err(Fault::Invalid));
+        let historical = protected::validate_summary(&retired, 0, "fixture", true);
+        assert_eq!(historical.is_ok(), selector != "invalid");
+    }
+    let mut incomplete = restore.clone();
+    incomplete.as_object_mut().unwrap().remove("restore");
+    assert_eq!(
+        protected::validate_summary(&incomplete, 0, "fixture", true),
+        Err(Fault::Invalid)
+    );
+    assert_eq!(
+        protected::validate_summary(&incomplete, 0, "fixture", false),
+        Ok(())
+    );
+    assert_eq!(
+        validate(
+            &json!({"action":{"action":"restore_configuration"}}),
+            "fixture",
+            false
+        ),
+        Err(Fault::Invalid)
+    );
+    for body in [&apply, &reload] {
         assert_eq!(validate(body, "fixture", true), Ok(()), "{body}");
     }
     assert_eq!(validate(&reload, HOST_RELOAD, true), Ok(()));
     assert_eq!(validate(&reload, HOST_RELOAD, false), Err(Fault::Forbidden));
     assert_eq!(validate(&apply, HOST_RELOAD, true), Err(Fault::Forbidden));
 
-    for (body, field) in [
-        (&apply, "desired_etag"),
-        (&reload, "working_fingerprint"),
-        (&restore, "restore"),
-    ] {
+    for (body, field) in [(&apply, "desired_etag"), (&reload, "working_fingerprint")] {
         let mut draft = body.clone();
         draft.as_object_mut().unwrap().remove(field);
         assert_eq!(validate(&draft, "fixture", false), Ok(()), "{draft}");
@@ -525,6 +560,10 @@ fn configuration_submissions_require_revision_and_restore_snapshot() {
     );
     let mut wrong_restore = reload;
     wrong_restore["restore"] = json!("desired");
+    assert_eq!(
+        protected::validate_summary(&wrong_restore, 0, "fixture", true),
+        Err(Fault::Invalid)
+    );
     assert_eq!(
         validate(&wrong_restore, "fixture", true),
         Err(Fault::Invalid)

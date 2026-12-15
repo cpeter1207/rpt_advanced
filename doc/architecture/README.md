@@ -76,7 +76,11 @@ Local protected-store maintenance is owned by
 private graph and sealed-record owners. The same edit guard protects consistent
 read-only backups; destructive work also proves an exclusive same-directory
 writer lifetime. A separate optional product descriptor serves the dynamically
-linked executable client. State retains explicit bounded recovery manifests at
+linked executable client. The `rpt-advanced-management` package owns
+`/usr/bin/rpt-advanced-store`, encrypted backups and offline restore jobs.
+The controller continues to serve apply, reload and historical receipts.
+See [ADR 0045](decisions/0045-modular-json-and-hal-management.md#appliance-management-clients).
+State retains explicit bounded recovery manifests at
 its existing commit point, and normal transactions preserve those roots.
 Maintenance never copies delivered key material or marks a runtime active.
 

@@ -3201,11 +3201,22 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
                 .get("unsupported")
                 .is_none()
         );
+        let prior = fs::read(fixture.0.join("working/site/metadata.json")).unwrap();
         let different = json!({"id":SITE,"kind":"metadata","configuration":{"name":"external","inherit_from":null}});
         fixture.put(
             "working/site/metadata.json",
             different.to_string().as_bytes(),
         );
+        let mut stale = do_reload;
+        stale["configuration"]["desired_etag"] = json!(client.etag("/api/v1/status/desired/"));
+        let refused = client.send(
+            "PUT",
+            &new_probe(),
+            Some(("If-None-Match", "*")),
+            Some(&stale),
+        );
+        assert_eq!(refused.code, 412, "{}", refused.body);
+        assert_eq!(refused.body["error"], "precondition_failed");
         let restore_id = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
         let restore = format!("/api/v1/operations/{boot}/{restore_id}/");
         let mut intent = json!({"configuration":{"submitted":true,"action":{"action":"restore_configuration"},"restore":"last_known_good",
@@ -3214,21 +3225,18 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             client
                 .send("PUT", &restore, Some(("If-None-Match", "*")), Some(&intent))
                 .code,
-            412
+            422
         );
         intent["configuration"]["working_fingerprint"] =
             client.get("/api/v1/status/").body["status"]["working_fingerprint"].clone();
         let restored = client.send("PUT", &restore, Some(("If-None-Match", "*")), Some(&intent));
-        assert_eq!(
-            restored.body["receipt"]["state"], "completed",
-            "{}",
-            restored.body
-        );
+        assert_eq!(restored.code, 422, "{}", restored.body);
         let disk: Value = serde_json::from_slice(
             &fs::read(fixture.0.join("working/site/metadata.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(disk["configuration"]["name"], "hand-edited");
+        assert_eq!(disk, different);
+        fixture.put("working/site/metadata.json", &prior);
 
         let macro_dir = fixture.0.join("working/site/command/macros");
         fs::DirBuilder::new()
@@ -3497,7 +3505,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
         let attempts = runtime.adoptions.load(Ordering::Acquire);
         let desired_before = client.get("/api/v1/status/desired/").body["desired_revision"].clone();
         let uncertain = new_probe();
-        let body = json!({"configuration":{"submitted":true,"action":{"action":"restore_configuration"},"restore":"last_known_good",
+        let body = json!({"configuration":{"submitted":true,"action":{"action":"reload_configuration"},
             "desired_etag":client.etag("/api/v1/status/desired/"),"working_fingerprint":client.get("/api/v1/status/storage/").body["working_fingerprint"]}});
         runtime.fail_selector.store(true, Ordering::Release);
         let receipt = client.send("PUT", &uncertain, Some(("If-None-Match", "*")), Some(&body));

@@ -2324,6 +2324,16 @@ fn commissioning_native_finishes_once_after_pending_retirement_and_restoration()
         Err(RuntimeError::Busy)
     ));
     driver.hold_quiescence.store(false, Ordering::Release);
+    // Service the retired radio before the caller retries finish.
+    engine
+        .run(move |host| {
+            host.maintain_commissioning();
+            let pending = host.commissioning.as_ref().unwrap();
+            assert_eq!(pending.id, session);
+            assert!(pending.finishing);
+            Ok(())
+        })
+        .unwrap();
     fixture::RADIO_OPEN_RESULT.store(1, Ordering::Release);
     assert!(matches!(
         engine.commissioning_finish_native(session),

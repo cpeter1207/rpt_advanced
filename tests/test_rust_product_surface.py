@@ -21,6 +21,8 @@ LOADER = Path("module/app_rpt_advanced_loader.c")
 FORBIDDEN_MAKE_TOKENS = (
     "librpt_advanced.a",
     "$(wildcard src/*.c)",
+    "rpt-advanced-store",
+    "rptadv-store-maintenance",
 )
 ASTERISK = "librptadv_asterisk_adapter.so.2"
 ASTERISK_CONTROL = "librptadv_control_asterisk_adapter.so.1"
@@ -33,7 +35,6 @@ SIP = "librptadv_sip_adapter.so.2"
 GPIOD = "librptadv_gpiod_adapter.so.1"
 HWMON = "librptadv_hwmon_adapter.so.1"
 STANDALONE_BINARY = "rpt-advanced"
-STORE_MAINTENANCE_BINARY = "rpt-advanced-store"
 OPERATOR_BINARY = "rpt-advanced-cli"
 PRODUCT = "librptadv_product.so.3"
 SIP_HEADER = "rptadv_sip_adapter.h"
@@ -230,7 +231,6 @@ def staged(
     expected = {
         module,
         Path("usr/bin") / STANDALONE_BINARY,
-        Path("usr/bin") / STORE_MAINTENANCE_BINARY,
         Path("usr/bin") / OPERATOR_BINARY,
         *(library / name for name in LIBRARIES),
         library / STANDALONE_CONTROL,
@@ -374,15 +374,14 @@ def staged(
     assert (stage / "usr/bin" / STANDALONE_BINARY).read_bytes() == (
         standalone_binary(root)
     ).read_bytes()
-    for name in (STORE_MAINTENANCE_BINARY, OPERATOR_BINARY):
-        installed = stage / "usr/bin" / name
-        mode = installed.lstat().st_mode
-        assert stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o755, (
-            f"incorrect staged executable mode: {installed}"
-        )
-        assert installed.read_bytes() == (
-            standalone_binary(root).with_name(name).read_bytes()
-        )
+    installed = stage / "usr/bin" / OPERATOR_BINARY
+    mode = installed.lstat().st_mode
+    assert stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o755, (
+        f"incorrect staged executable mode: {installed}"
+    )
+    assert installed.read_bytes() == (
+        standalone_binary(root).with_name(OPERATOR_BINARY).read_bytes()
+    )
     assert (stage / module).read_bytes() == (
         root / "build/app_rpt_advanced.so"
     ).read_bytes()
@@ -455,6 +454,9 @@ def package(control: Path) -> None:
     standalone = stanzas["rpt-advanced"].split("Description:", 1)[0]
     adapter = stanzas["app-rpt-advanced"].split("Description:", 1)[0]
     product = stanzas["librptadv-product3"].split("Description:", 1)[0]
+    assert "rpt-advanced-management (>= 0.1.0~alpha1-1)" in standalone, (
+        "standalone upgrade must retain the installed store helper"
+    )
     assert "${asterisk:Depends}" not in standalone, (
         "standalone package depends on Asterisk"
     )
@@ -749,6 +751,8 @@ def violations(root: Path) -> list[str]:
         rendered = ", ".join(str(path) for path in sorted(found)) or "none"
         errors.append(f"production C surface must be only {LOADER}: {rendered}")
 
+    if (root / "rust/store-maintenance").exists():
+        errors.append("the management package owns the store helper")
     makefile = (root / "Makefile").read_text(encoding="utf-8")
     for token in FORBIDDEN_MAKE_TOKENS:
         if token in makefile:
@@ -1201,11 +1205,10 @@ def verify_stage_policy() -> None:
             write(root, f"build/{name}")
             write(stage, f"{library}/{name}")
         target_directory = "coverage-target"
-        for name in (STANDALONE_BINARY, STORE_MAINTENANCE_BINARY, OPERATOR_BINARY):
+        for name in (STANDALONE_BINARY, OPERATOR_BINARY):
             write(root, f"{target_directory}/release/{name}")
             write(stage, f"usr/bin/{name}")
-        for name in (STORE_MAINTENANCE_BINARY, OPERATOR_BINARY):
-            (stage / "usr/bin" / name).chmod(0o755)
+        (stage / "usr/bin" / OPERATOR_BINARY).chmod(0o755)
         write(root, "build/app_rpt_advanced.so")
         write(stage, "usr/lib/test-linux-gnu/asterisk/modules/app_rpt_advanced.so")
         write(root, "rust/resolver-adapter/include/rptadv_resolver_adapter.h")

@@ -40,9 +40,9 @@ mod cases {
     }
 
     isolated!(
-        restore,
-        restore_preserves_late_working_macro,
-        restore_preserves_late_activation_confirmation,
+        retired_restore,
+        reload_preserves_late_working_macro,
+        reload_preserves_late_activation_confirmation,
         adoption_receipt_waits_for_public_hand_edit,
         adoption_receipt_expires_during_public_hand_edit,
         reload,
@@ -266,23 +266,29 @@ fn port(client: &Client<'_>) -> String {
         .clone()
 }
 
-/// The published active revision can precede release of the cold-start writer.
 fn first_edit(client: &Client<'_>, method: &str, path: &str, request: Value) -> Reply {
-    let validator = client.etag(path);
+    let reply = after_startup(client, path, |validator| {
+        client.send(method, path, Some(("If-Match", validator)), Some(&request))
+    });
     let expected = if method == "POST" { 201 } else { 202 };
+    assert_eq!(
+        reply.code, expected,
+        "first {method} {path}: {}",
+        reply.body
+    );
+    client.ready();
+    reply
+}
+
+/// The published active revision can precede release of the cold-start writer.
+fn after_startup(client: &Client<'_>, path: &str, send: impl Fn(&str) -> Reply) -> Reply {
+    let validator = client.etag(path);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let reply = client.send(method, path, Some(("If-Match", &validator)), Some(&request));
-        if reply.code == expected {
-            client.ready();
+        let reply = send(&validator);
+        if reply.code != 409 || reply.body["error"] != "conflict" || Instant::now() >= deadline {
             return reply;
         }
-        assert!(
-            reply.code == 409 && reply.body["error"] == "conflict" && Instant::now() < deadline,
-            "first {method} {path} returned {} {}",
-            reply.code,
-            reply.body
-        );
         assert_eq!(
             client.etag(path),
             validator,
@@ -562,7 +568,7 @@ fn legacy_multiport_mode(scenario: &mut Scenario<'_>, reload_single: bool) {
                 root.join("retired-port"),
             )
             .unwrap();
-            let receipt = recover(client, "reload_configuration", "");
+            let receipt = reload_working(client);
             assert_eq!(receipt.code, 200, "{}", receipt.body);
             assert_eq!(receipt.body["receipt"]["state"], "completed");
             assert_eq!(client.get(&audio_path).code, 404);
@@ -1359,12 +1365,37 @@ fn operation_contention(scenario: &mut Scenario<'_>) {
     });
 }
 
-fn recover(client: &Client<'_>, action: &str, target: &str) -> Reply {
-    let mut body = json!({"submitted":true,"action":{"action":action},"desired_etag":client.etag(DESIRED),"working_fingerprint":client.get(STORAGE).body["working_fingerprint"]});
-    if action == "restore_configuration" {
-        body["restore"] = json!(target);
+fn reload_working(client: &Client<'_>) -> Reply {
+    operation(
+        client,
+        json!({"submitted":true,"action":{"action":"reload_configuration"},"desired_etag":client.etag(DESIRED),"working_fingerprint":client.get(STORAGE).body["working_fingerprint"]}),
+    )
+}
+
+/// Keep just the edited fixture file. Recovery through the controller now
+/// imports an explicit operator correction with fresh preconditions.
+fn prior_working(root: &Path, id: &str) -> impl FnOnce() + use<> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let files = WorkingFiles::open(root).unwrap();
+    let guard = files.try_edit().unwrap();
+    let snapshot = Transaction::new(&guard, LIMITS).inventory().unwrap();
+    let (relative, bytes) = snapshot
+        .files()
+        .find(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()["id"] == id)
+        .expect("selected working file");
+    let path = root.join("working").join(relative);
+    let saved = bytes.to_owned();
+    move || {
+        let mut file = fs::File::options()
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        file.write_all(&saved).unwrap();
     }
-    operation(client, body)
 }
 
 fn adoption_receipt_during_public_hand_edit(scenario: &mut Scenario<'_>, expires: bool) {
@@ -1463,14 +1494,14 @@ fn adoption_receipt_during_public_hand_edit(scenario: &mut Scenario<'_>, expires
     });
 }
 
-fn restore_preserves_late_working_macro(scenario: &mut Scenario<'_>) {
+fn reload_preserves_late_working_macro(scenario: &mut Scenario<'_>) {
     let macros = scenario.fixture.0.join("working/site/command/macros");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&macros)
         .unwrap();
-    let late = macros.join("new-after-restore.json");
+    let late = macros.join("new-after-reload.json");
     let (receipt, desired) = scenario.serve(inputs(), |client, runtime| {
         put(
             client,
@@ -1481,7 +1512,7 @@ fn restore_preserves_late_working_macro(scenario: &mut Scenario<'_>) {
         let adoptions = runtime.adoptions.load(Ordering::Acquire);
         *runtime.late_working_edit.lock().unwrap() =
             Some((WorkingEditPoint::AfterPrepare, late.clone()));
-        let rejected = recover(client, "restore_configuration", "desired");
+        let rejected = reload_working(client);
         assert_eq!(rejected.code, 200, "{}", rejected.body);
         assert_eq!(rejected.body["receipt"]["state"], "rejected");
         let href = rejected.body["_links"]["self"]["href"].as_str().unwrap();
@@ -1497,7 +1528,7 @@ fn restore_preserves_late_working_macro(scenario: &mut Scenario<'_>) {
         *runtime.late_working_edit.lock().unwrap() =
             Some((WorkingEditPoint::AfterDesiredRename, late.clone()));
 
-        let reply = recover(client, "restore_configuration", "desired");
+        let reply = reload_working(client);
         assert_eq!(reply.code, 200, "{}", reply.body);
         assert_eq!(reply.body["receipt"]["state"], "indeterminate");
         // The receipt can reach the client before the writer releases the cached status view.
@@ -1539,7 +1570,7 @@ fn restore_preserves_late_working_macro(scenario: &mut Scenario<'_>) {
     });
 }
 
-fn restore_preserves_late_activation_confirmation(scenario: &mut Scenario<'_>) {
+fn reload_preserves_late_activation_confirmation(scenario: &mut Scenario<'_>) {
     let root = scenario.fixture.0.clone();
     let files = WorkingFiles::open(&root).unwrap();
     let key = KeyId::new("example").unwrap();
@@ -1573,7 +1604,7 @@ fn restore_preserves_late_activation_confirmation(scenario: &mut Scenario<'_>) {
         let adoptions = runtime.adoptions.load(Ordering::Acquire);
         *runtime.confirm_before_recovery.lock().unwrap() = Some(root.clone());
 
-        let rejected = recover(client, "restore_configuration", "desired");
+        let rejected = reload_working(client);
         assert_eq!(rejected.code, 200, "{}", rejected.body);
         assert_eq!(rejected.body["receipt"]["state"], "rejected");
         let href = rejected.body["_links"]["self"]["href"].as_str().unwrap();
@@ -1598,7 +1629,7 @@ fn restore_preserves_late_activation_confirmation(scenario: &mut Scenario<'_>) {
             assert_eq!(tx.inventory().unwrap().fingerprint(), working);
         }
 
-        let fresh = recover(client, "restore_configuration", "desired");
+        let fresh = reload_working(client);
         assert_eq!(fresh.code, 200, "{}", fresh.body);
         assert_eq!(fresh.body["receipt"]["state"], "completed");
         assert_eq!(runtime.adoptions.load(Ordering::Acquire), adoptions + 1);
@@ -1606,7 +1637,7 @@ fn restore_preserves_late_activation_confirmation(scenario: &mut Scenario<'_>) {
     });
 }
 
-fn recovery(s: &mut Scenario<'_>, restore: bool) {
+fn recovery(s: &mut Scenario<'_>, reject_restore: bool) {
     let (port_id, port_path) = s.serve(inputs(), |client, _| {
         let loc = port(client);
         (
@@ -1658,37 +1689,23 @@ fn recovery(s: &mut Scenario<'_>, restore: bool) {
             "verified working state"
         );
         let selector = fs::read(root.join("state.json")).unwrap();
-        if restore {
-            let rejected = recover(client, "restore_configuration", "active");
-            assert_eq!(rejected.code, 422, "{}", rejected.body);
-            assert_eq!(fs::read(root.join("state.json")).unwrap(), selector);
-            assert_eq!(client.etag(DESIRED), tag);
+        if reject_restore {
+            for choice in ["active","desired","last_known_good"] {
+                let rejected = operation(client, json!({"submitted":true,"action":{"action":"restore_configuration"},
+                    "restore":choice,"desired_etag":tag,"working_fingerprint":client.get(STORAGE).body["working_fingerprint"]}));
+                assert_eq!(rejected.code, 422, "{}", rejected.body);
+                assert_eq!(fs::read(root.join("state.json")).unwrap(), selector);
+                assert_eq!(client.etag(DESIRED), tag);
+            }
+            return;
         }
-        let invalid = recover(
-            client,
-            if restore {
-                "restore_configuration"
-            } else {
-                "reload_configuration"
-            },
-            "desired",
-        );
+        let invalid = reload_working(client);
         assert_eq!(invalid.code, 409, "{}", invalid.body);
         assert_eq!(fs::read(root.join("state.json")).unwrap(), selector);
         assert_eq!(client.etag(DESIRED), tag);
         assert_eq!(rt.adoptions.load(Ordering::Acquire), 0);
-        if !restore {
-            fs::remove_file(root.join(format!("working/site/sensors/{sensor_id}.json"))).unwrap();
-        }
-        let accepted = recover(
-            client,
-            if restore {
-                "restore_configuration"
-            } else {
-                "reload_configuration"
-            },
-            "last_known_good",
-        );
+        fs::remove_file(root.join(format!("working/site/sensors/{sensor_id}.json"))).unwrap();
+        let accepted = reload_working(client);
         assert_eq!(
             accepted.body["receipt"]["state"], "completed",
             "{}",
@@ -2432,7 +2449,8 @@ impl Drop for RemoveVoiceRoot {
 fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
     let store = scenario.fixture.managed_store().unwrap();
     let root = store.voice_root();
-    let site_metadata = scenario.fixture.0.join("working/site/metadata.json");
+    let store_root = scenario.fixture.0.clone();
+    let site_metadata = store_root.join("working/site/metadata.json");
     let _cleanup = RemoveVoiceRoot(root.clone());
     let _voice = crate::voice_storage::VoiceStore::open(root.clone(), Default::default()).unwrap();
     let managed = root.join("announcement-79519814-cc32-41c7-93f7-8326ba426edd.opus");
@@ -2498,8 +2516,25 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
             "the announcement still uses the shared recording"
         );
 
+        let correct = prior_working(
+            &store_root,
+            announcement
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap(),
+        );
         runtime.rollback.store(true, Ordering::Release);
-        assert_eq!(client.edit("DELETE", &announcement, None).code, 202);
+        // Reject a change that drops the recording reference. Retain the
+        // member ID so an operator can correct its working file and reload.
+        let changed = client.edit(
+            "PATCH",
+            &announcement,
+            Some(&json!([
+                {"op":"replace","path":"/configuration/file","value":custom}
+            ])),
+        );
+        assert_eq!(changed.code, 202, "{}", changed.body);
         let limit = Instant::now() + Duration::from_secs(5);
         while client.get("/api/v1/health/").body["status"]["historical_activation"] != "failed" {
             assert!(Instant::now() < limit, "expected confirmed rollback");
@@ -2509,10 +2544,8 @@ fn recorded_announcement_retention(scenario: &mut Scenario<'_>) {
             managed.is_file(),
             "last-known-good still uses the recording"
         );
-        assert_eq!(
-            recover(client, "restore_configuration", "last_known_good").body["receipt"]["state"],
-            "completed"
-        );
+        correct();
+        assert_eq!(reload_working(client).body["receipt"]["state"], "completed");
         client.ready();
         runtime.hold.store(true, Ordering::Release);
         assert_eq!(client.edit("DELETE", &announcement, None).code, 202);
@@ -3879,12 +3912,10 @@ pub(super) fn run(
         client,
     };
     match case {
-        "restore" | "reload" => recovery(&mut scenario, case == "restore"),
-        "restore-preserves-late-working-macro" => {
-            restore_preserves_late_working_macro(&mut scenario)
-        }
-        "restore-preserves-late-activation-confirmation" => {
-            restore_preserves_late_activation_confirmation(&mut scenario)
+        "retired-restore" | "reload" => recovery(&mut scenario, case == "retired-restore"),
+        "reload-preserves-late-working-macro" => reload_preserves_late_working_macro(&mut scenario),
+        "reload-preserves-late-activation-confirmation" => {
+            reload_preserves_late_activation_confirmation(&mut scenario)
         }
         "adoption-receipt-waits-for-public-hand-edit" => {
             adoption_receipt_during_public_hand_edit(&mut scenario, false)

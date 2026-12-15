@@ -150,11 +150,52 @@ both headers on routes that do not require the assertion. Keep OIDC
 credentials and sessions at the proxy. The controller retains the pair only
 as internal request identity. Ordinary management requests omit both headers.
 
-## Prepare for appliance management
+## Upgrade to appliance management
 
-These interfaces are optional on a standalone controller. Existing installs
-keep their current store helper, API and access settings until the separate
-management package is installed.
+Starting with standalone controller `0.1.0~alpha30-1`, APT installs
+`rpt-advanced-management` as a dependency. The management service stays
+disabled until provisioned. The new package owns `/usr/bin/rpt-advanced-store`
+and keeps the existing subcommands, including `init ROOT UUID KEY_ID`.
+Use `init` only when provisioning an empty store. For Asterisk installations
+that use local maintenance, install the management package separately.
+The appliance service targets the standalone controller.
+
+Keep a verified copy of the previous boot medium, store and credentials.
+Use the SD image migration procedure on existing appliances to preserve the
+local CA, enroll the service credentials and switch the renewal timer.
+For the first standalone package transfer, update the signed indexes and
+simulate the exact pair. Check that the matching CLI, Product and adapters
+are selected and that no required package is held, removed or missing.
+
+```sh
+sudo apt-get update
+apt-get -s --no-remove install rpt-advanced=0.1.0~alpha30-1 rpt-advanced-management=0.1.0~alpha2-1
+```
+
+After checking the proposed transaction, install the same pair.
+
+```sh
+sudo apt-get --no-remove install rpt-advanced=0.1.0~alpha30-1 rpt-advanced-management=0.1.0~alpha2-1
+dpkg-query -S /usr/bin/rpt-advanced-store
+sudo apt-get check
+```
+
+Expect one owner, `rpt-advanced-management`. Stop on an unexpected result.
+To roll back the first transfer, shut down locally and boot the preserved
+medium with its matching packages, configuration and credentials. Verify
+the previous owner `rpt-advanced`, active revision and service health.
+
+Controller REST clients can still read retained operation receipts and
+submit apply and reload. New `restore_configuration` requests and
+`rpt-advanced-cli restore desired` or `restore last_known_good` are retired.
+Use System Management on the provisioned appliance. Discover
+`/api/v1/management/` independently, select a completed backup on the
+active destination and confirm `restore_backup` with both `backup_id` and
+`destination_id`. This stops the controller after preflight. Check the
+same receipt after reconnect and verify readiness at its new revision.
+To import a corrected manual edit, use the existing conditional reload.
+
+### Service configuration
 
 * For read-only health checks, add a client to the service JSON with
   `"identity": "appliance-management-probe"` and its own pinned

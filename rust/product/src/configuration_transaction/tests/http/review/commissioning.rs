@@ -1101,6 +1101,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let stale_path = &stale.headers["location"];
         let active = runtime.observed().active_revision.unwrap();
         let site = send("GET", SITE_PATH, None, None);
+        let correct = prior_working(&scenario.fixture.0, SITE);
         runtime.rollback.store(true, Ordering::Release);
         let changed = send(
             "PATCH",
@@ -1150,14 +1151,15 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         let boot = operations.body["boot_id"].as_str().unwrap();
         let request_id = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
         let desired = send("GET", "/api/v1/status/desired/", None, None);
+        correct();
         let storage = send("GET", "/api/v1/status/storage/", None, None);
         let recovered = scenario.client.send_as_account(
             "PUT",
             &format!("/api/v1/operations/{boot}/{request_id}/"),
             Some(("If-None-Match", "*")),
             Some(&json!({"configuration":{
-                "submitted":true, "action":{"action":"restore_configuration"},
-                "restore":"last_known_good","desired_etag":desired.headers["etag"],
+                "submitted":true, "action":{"action":"reload_configuration"},
+                "desired_etag":desired.headers["etag"],
                 "working_fingerprint":storage.body["working_fingerprint"],
             }})),
             Some("console-commissioner"),

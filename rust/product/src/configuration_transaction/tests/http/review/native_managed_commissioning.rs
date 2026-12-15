@@ -81,7 +81,10 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
                 503,
             ),
         ] {
-            let rejected = send("POST", collection, None, Some(&selection));
+            // These invalid selectors cannot acquire a lease or change the port inventory.
+            let rejected = after_startup(&client, PORTS, |_| {
+                send("POST", collection, None, Some(&selection))
+            });
             assert_eq!(rejected.code, status, "{}", rejected.body);
         }
         let select = json!({"interface_id":discovered["id"], "preset":"standard_usb"});

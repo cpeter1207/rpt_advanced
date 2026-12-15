@@ -964,8 +964,8 @@ pub(super) fn document(route: &Route, create: bool) -> Value {
         Target::Operation => {
             let mut cfg = object(
                 json!({"submitted":{"type":"boolean"},"targets":ids(),"maintenance_lease":{"type":"string","format":"uri-reference"},"expected_active_revision":{"type":"string"},"desired_etag":{"type":"string"},
-                "working_fingerprint":{"type":"string","pattern":"^[0-9a-f]{64}$"},"restore":{"enum":["desired","last_known_good"]},
-                "action":{"oneOf":[{"$ref":"#/$defs/controllerAction"},{"type":"object","properties":{"action":{"enum":["apply_configuration","reload_configuration","restore_configuration"]}},"required":["action"],"additionalProperties":false}]}}),
+                "working_fingerprint":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+                "action":{"oneOf":[{"$ref":"#/$defs/controllerAction"},{"type":"object","properties":{"action":{"enum":["apply_configuration","reload_configuration"]}},"required":["action"],"additionalProperties":false}]}}),
             );
             cfg["properties"]["action"]["properties"] = json!({"parameter":{"type":"string","writeOnly":true},"digits":{"type":"string","writeOnly":true},"digit":{"type":"string","writeOnly":true}});
             cfg["description"] = json!(

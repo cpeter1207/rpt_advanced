@@ -595,12 +595,21 @@ mod factory_seed_tests {
             "write_key_id": missing,
         }))
         .unwrap();
+        let restore_without_precondition = serde_json::to_vec(&json!({
+            "store_root": unprovisioned,
+            "store_uuid": missing,
+            "other_root": "/unused",
+            "write_key_id": missing,
+            "working_sha256": "empty",
+        }))
+        .unwrap();
         let run = DESCRIPTOR.run.unwrap();
         for (operation, request, error) in [
             (0, &b""[..], "limits"),
             (0, oversized.as_slice(), "limits"),
             (0, &br#"{"store_rooot":"/unused"}"#[..], "invalid_graph"),
             (0, unknown_operation.as_slice(), "invalid_graph"),
+            (4, restore_without_precondition.as_slice(), "conflict"),
             (7, no_key.as_slice(), "secrets_unavailable"),
         ] {
             let mut response = Vec::<u8>::new();
