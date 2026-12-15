@@ -169,13 +169,13 @@ are selected and that no required package is held, removed or missing.
 
 ```sh
 sudo apt-get update
-apt-get -s --no-remove install rpt-advanced=0.1.0~alpha30-1 rpt-advanced-management=0.1.0~alpha1-1
+apt-get -s --no-remove install rpt-advanced=0.1.0~alpha30-1 rpt-advanced-management=0.1.0~alpha2-1
 ```
 
 After checking the proposed transaction, install the same pair.
 
 ```sh
-sudo apt-get --no-remove install rpt-advanced=0.1.0~alpha30-1 rpt-advanced-management=0.1.0~alpha1-1
+sudo apt-get --no-remove install rpt-advanced=0.1.0~alpha30-1 rpt-advanced-management=0.1.0~alpha2-1
 dpkg-query -S /usr/bin/rpt-advanced-store
 sudo apt-get check
 ```
