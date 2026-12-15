@@ -27,17 +27,15 @@ def test_standalone_service_runs_as_dedicated_unprivileged_user() -> None:
         in service
     )
     assert "ConditionPathExists=/etc/rpt_advanced/rpt_advanced.service.json" in service
-    assert "ExecReload=/usr/bin/rpt-advanced-cli " in service
-    assert "Environment=RPT_ADVANCED_API_URL=https://localhost:8443/api/v1/" in service
-    assert "--url ${RPT_ADVANCED_API_URL}" in service
-    for flag, name in (
-        ("ca", "server-ca"),
-        ("cert", "client-cert"),
-        ("key", "client-key"),
-    ):
-        assert f"--{flag} %d/rpt-advanced.cli.{name}" in service
-    assert " reload\n" in service
-    assert "ImportCredential=rpt-advanced.cli.*" in service
+    assert [
+        line for line in service.splitlines() if line.startswith("ExecReload=")
+    ] == ["ExecReload=/usr/bin/rpt-advanced-cli station-reload"]
+    assert "Environment=RPT_ADVANCED_STATION_RELOAD=1" in service
+    assert "RuntimeDirectory=rpt-advanced\n" in service
+    assert "RuntimeDirectoryMode=0700" in service
+    assert "UMask=0077" in service
+    assert "RPT_ADVANCED_API_URL" not in service
+    assert "rpt-advanced.cli." not in service
     assert "ExecReload=/bin/kill" not in service
     assert "rpt-advanced-cli (= ${binary:Version})" in package_stanza("rpt-advanced")
     assert "ImportCredential=rpt-advanced.tls.*" in service

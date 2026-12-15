@@ -84,6 +84,10 @@ An optional, separately authorized Unix channel lets the root worker
 activate a pending selection through that same station writer and reconcile
 the result by operation identity. See
 [ADR 0048](decisions/0048-private-station-recovery.md).
+The standalone unit invokes the matching CLI for synchronous reload.
+It reaches the same station writer through a distinct service-UID socket,
+independent of HTTP availability. See
+[ADR 0049](decisions/0049-station-reload.md).
 State retains explicit bounded recovery manifests at
 its existing commit point, and normal transactions preserve those roots.
 Maintenance never copies delivered key material or marks a runtime active.

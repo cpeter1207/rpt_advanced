@@ -59,6 +59,7 @@ mod cases {
         macro_draft_preserves_its_public_receipt_across_boots,
         uncertain_draft_submission,
         host_reload_lost_confirmation,
+        station_reload,
         station_recovery,
         shutdown_pending_save,
         single_port_mode,
@@ -683,6 +684,98 @@ fn host_reload_lost_confirmation(fixture: &Fixture) {
     assert_eq!(state.desired.revision.as_str(), revision);
     assert_eq!(state.activation, Activation::RecoveryRequired);
     assert_eq!(state.last_known_good.unwrap().revision.as_str(), "first");
+}
+
+/// The station owns durable completion, even when HTTP is not polled and the client exits.
+fn station_reload(fixture: &Fixture) {
+    let runtime = Arc::new(RuntimeFixture::default());
+    let open = || {
+        Coordinator::with_profile_inputs(
+            fixture.managed_store().unwrap(),
+            KeyId::new("example").unwrap(),
+            "/api/v1",
+            Arc::clone(&runtime),
+            Arc::new(inputs()),
+        )
+        .unwrap()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let app = open();
+    let writer = app.station_writer();
+    let ask = |body| rt.block_on(writer.reload(body)).unwrap();
+    for invalid in [
+        json!({"op":"desired"}),
+        json!({"op":"boot","actor":"cli"}),
+        json!({"op":"reload","request":"bad"}),
+    ] {
+        assert!(rt.block_on(writer.reload(invalid)).is_err());
+    }
+    let boot = ask(json!({"op":"boot"}))["boot"].clone();
+    let request = rptadv_peer_support::working_files::transaction::new_identity()
+        .unwrap()
+        .to_string();
+    let reload = json!({"op":"reload","boot":boot,"request":request});
+    let receipt = json!({"op":"receipt","boot":boot,"request":request});
+    assert_eq!(ask(receipt.clone()), json!({"error":"missing"}));
+    let mut invalid = reload.clone();
+    invalid["working_fingerprint"] = json!("forged");
+    assert!(rt.block_on(writer.reload(invalid)).is_err());
+    assert!(rt.block_on(writer.recover(reload.clone())).is_err());
+    let working = fixture.0.join("working/site/metadata.json");
+    let original = fs::read(&working).unwrap();
+    let mut draft: Value = serde_json::from_slice(&original).unwrap();
+    draft["configuration"]["name"] = json!("Standalone reload");
+    fs::write(&working, serde_json::to_vec(&draft).unwrap()).unwrap();
+    runtime.hold.store(true, Ordering::Release);
+    rt.block_on(async {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), writer.reload(reload.clone()))
+                .await
+                .is_err()
+        );
+    });
+    assert_eq!(app.host_reload().begin(), Err(Fault::Conflict));
+    assert_eq!(ask(receipt.clone()), json!({"error":"busy"}));
+    let revision = runtime.confirm_pending();
+    let until = Instant::now() + Duration::from_secs(5);
+    let completed = json!({"state":"completed"});
+    while ask(receipt.clone()) != completed {
+        assert!(
+            Instant::now() < until,
+            "station did not retain the reload receipt"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        rt.block_on(writer.recover(receipt.clone())).unwrap(),
+        json!({"error":"missing"})
+    );
+    // Alter working bytes again. The same request must only read its original receipt.
+    fs::write(&working, b"invalid").unwrap();
+    assert_eq!(ask(reload.clone()), completed);
+    let mut next = reload.clone();
+    next["request"] = json!(
+        rptadv_peer_support::working_files::transaction::new_identity()
+            .unwrap()
+            .to_string()
+    );
+    assert_eq!(ask(next), json!({"error":"unavailable"}));
+    drop(app);
+    let reopened = open();
+    let writer = reopened.station_writer();
+    assert_eq!(
+        rt.block_on(writer.reload(reload)).unwrap(),
+        json!({"error":"precondition"})
+    );
+    assert_eq!(rt.block_on(writer.reload(receipt)).unwrap(), completed);
+    assert_eq!(runtime.adoptions.load(Ordering::Acquire), 1);
+    assert_eq!(
+        runtime.observed().active_revision.as_deref(),
+        Some(revision.as_str())
+    );
 }
 
 fn pending_save(scenario: &mut Scenario<'_>) -> String {
@@ -4041,6 +4134,7 @@ pub(super) fn run(
         "full-operation-ledger" => full_operation_ledger(&mut scenario),
         "uncertain-draft-submission" => uncertain_draft_submission(&mut scenario),
         "host-reload-lost-confirmation" => host_reload_lost_confirmation(fixture),
+        "station-reload" => station_reload(fixture),
         "station-recovery" => station_recovery(&mut scenario),
         "shutdown-pending-save" => shutdown_pending_save(&mut scenario),
         "single-port-mode" => scenario.serve(inputs(), single_port_mode),

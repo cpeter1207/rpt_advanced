@@ -51,7 +51,7 @@ pub(crate) fn wait_with(
     })
 }
 
-fn wait_until(
+pub(crate) fn wait_until(
     mut reply: Reply,
     deadline: Instant,
     mut next: impl FnMut() -> Result<Reply>,

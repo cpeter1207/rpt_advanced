@@ -113,6 +113,28 @@ fn station_probe_is_an_optional_private_reader_of_live_station_health() {
         uid,
     );
     wait_for(|| UnixStream::connect(&recovery).is_ok());
+    let reload = directory.join("station-reload.sock");
+    engine.start_channel_at(
+        Endpoint::Reload(StationWriter::disconnected()),
+        enabled,
+        runtime,
+        directory,
+        uid,
+    );
+    wait_for(|| UnixStream::connect(&reload).is_ok());
+    for (request, allowed) in [(r#"{"op":"desired"}"#, false), (r#"{"op":"boot"}"#, true)] {
+        let mut client = UnixStream::connect(&reload).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        send(&mut client, HELLO);
+        assert_eq!(receive(&mut client), json!({"version":1}));
+        send(&mut client, request);
+        if allowed {
+            assert_eq!(receive(&mut client), json!({"error":"unavailable"}));
+        }
+        closed(&mut client);
+    }
     let recovery_client = || {
         let mut client = UnixStream::connect(&recovery).unwrap();
         client
@@ -225,6 +247,7 @@ fn station_probe_is_an_optional_private_reader_of_live_station_health() {
     closed(&mut recovery_pending);
     assert!(!path.exists());
     assert!(!recovery.exists());
+    assert!(!reload.exists());
     fs::remove_dir(directory).unwrap();
 }
 
