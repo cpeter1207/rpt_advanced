@@ -248,3 +248,20 @@ fn worker_query_reads_only_bounded_results() {
     server.join().unwrap();
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn startup_waits_for_the_dispatch_lease_before_rotating_the_ledger() {
+    let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    fs::create_dir(&root).unwrap();
+    let held = worker::lock(&root).unwrap();
+    assert_eq!(begin_invocation(&root, 1), Err("busy"));
+    assert!(!root.join("ledger.json").exists());
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        drop(held);
+    });
+    begin_invocation(&root, 60).unwrap();
+    release.join().unwrap();
+    assert!(root.join("ledger.json").is_file());
+    fs::remove_dir_all(root).unwrap();
+}

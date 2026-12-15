@@ -32,6 +32,11 @@ and nginx on loopback. No controller or mount is enabled by the package build.
 
 ## Release boundary
 
+Starting in alpha2, the HTTPS listener waits up to six seconds for a running
+dispatch to release the ledger before rotating the invocation ID. A later
+failure still reaches systemd for restart. Concurrent edits continue to
+return an immediate conflict while the ledger is busy.
+
 The first management release is `0.1.0~alpha1-1`. The standalone controller
 from `0.1.0~alpha30-1` requires management. Management breaks and replaces
 earlier controller file owners. Depending directly on Product and the CLI
