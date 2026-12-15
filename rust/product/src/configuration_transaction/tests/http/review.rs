@@ -266,23 +266,29 @@ fn port(client: &Client<'_>) -> String {
         .clone()
 }
 
-/// The published active revision can precede release of the cold-start writer.
 fn first_edit(client: &Client<'_>, method: &str, path: &str, request: Value) -> Reply {
-    let validator = client.etag(path);
+    let reply = after_startup(client, path, |validator| {
+        client.send(method, path, Some(("If-Match", validator)), Some(&request))
+    });
     let expected = if method == "POST" { 201 } else { 202 };
+    assert_eq!(
+        reply.code, expected,
+        "first {method} {path}: {}",
+        reply.body
+    );
+    client.ready();
+    reply
+}
+
+/// The published active revision can precede release of the cold-start writer.
+fn after_startup(client: &Client<'_>, path: &str, send: impl Fn(&str) -> Reply) -> Reply {
+    let validator = client.etag(path);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let reply = client.send(method, path, Some(("If-Match", &validator)), Some(&request));
-        if reply.code == expected {
-            client.ready();
+        let reply = send(&validator);
+        if reply.code != 409 || reply.body["error"] != "conflict" || Instant::now() >= deadline {
             return reply;
         }
-        assert!(
-            reply.code == 409 && reply.body["error"] == "conflict" && Instant::now() < deadline,
-            "first {method} {path} returned {} {}",
-            reply.code,
-            reply.body
-        );
         assert_eq!(
             client.etag(path),
             validator,
