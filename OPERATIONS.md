@@ -7,9 +7,10 @@ Preserve the previous boot medium, store and keys before changing packages.
 On an existing image use the image migration procedure while you have local
 administrator access. Simulate the exact package selection with
 `apt-get -s --no-remove install` first. Stop on a missing or held candidate,
-a proposed removal or a different version. The initial pair is
-`rpt-advanced=0.1.0~alpha30-1` and `rpt-advanced-management=0.1.0~alpha1-1`
-with the matching controller CLI and libraries. Check
+a proposed removal or a different version. The first standalone transfer uses
+`rpt-advanced=0.1.0~alpha30-1` and `rpt-advanced-management=0.1.0~alpha2-1`
+with the matching controller CLI and libraries. On an SD image, use the
+exact versions in the verified image release’s `packages.json`. Check
 `dpkg-query -S /usr/bin/rpt-advanced-store` for the single new owner.
 The existing `init ROOT UUID KEY_ID` command is for empty stores only.
 
