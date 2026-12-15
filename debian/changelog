@@ -1,3 +1,11 @@
+rpt-advanced (0.1.0~alpha30-1) unstable; urgency=medium
+
+  * Transfer the installed store tool to rpt-advanced-management.
+  * Retire controller restore submissions and the CLI selector. Preserve
+    historical receipts, ordinary apply and conditional working reload.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 14:00:00 +0000
+
 rpt-advanced (0.1.0~alpha29-1) unstable; urgency=medium
 
   * Support Network Hub ports and configurable courtesy tone defaults.

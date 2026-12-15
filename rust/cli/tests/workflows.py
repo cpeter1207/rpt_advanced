@@ -315,19 +315,11 @@ def run(binary):
                 sent = [r for r in requests[start:] if r[0] == "PUT"]
                 assert len(sent) == 1 and json.loads(sent[0][3]) == intent
 
-                for which in ("desired", "last_known_good"):
-                    result = invoke("restore", which, "--request", ID)
-                    assert result.returncode == 0, result.stderr
-                    mutation = next(r for r in reversed(requests) if r[0] == "PUT")
-                    config = json.loads(mutation[3])["configuration"]
-                    assert config["restore"] == which
-                    assert config["working_fingerprint"] == "f" * 64
                 start = len(requests)
-                result = invoke("restore", "unknown", "--request", ID)
-                assert (
-                    result.returncode and b"invalid restore selection" in result.stderr
-                )
-                assert all(r[0] == "GET" for r in requests[start:])
+                for which in ("desired", "last_known_good", "unknown"):
+                    result = invoke("restore", which, "--request", ID)
+                    assert result.returncode and b"restore" not in result.stderr
+                assert len(requests) == start
 
                 for verb in ("show", "wait"):
                     result = invoke("operation", verb, RECEIPT)

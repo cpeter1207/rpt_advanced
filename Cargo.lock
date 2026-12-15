@@ -1586,14 +1586,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rptadv-store-maintenance"
-version = "0.1.0-alpha25"
-dependencies = [
- "libloading",
- "serde_json",
-]
-
-[[package]]
 name = "rtp"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

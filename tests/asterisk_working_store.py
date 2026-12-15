@@ -148,7 +148,13 @@ class WorkingStore:
         service.write_text(json.dumps(document), encoding="utf-8")
         service.chmod(0o600)
         subprocess.run(
-            ["build/rpt-advanced-store", "init", store, self.store_id, "service-key-1"],
+            [
+                "/usr/bin/rpt-advanced-store",
+                "init",
+                store,
+                self.store_id,
+                "service-key-1",
+            ],
             env=self.environment,
             check=True,
             stdout=subprocess.PIPE,
@@ -160,7 +166,7 @@ class WorkingStore:
         self.ready_offset = 0
 
     def verify_maintenance_recovery(self):
-        """Exercise the staged CLI against this store and a fresh recovery destination."""
+        """Exercise the installed CLI against this store and a fresh recovery destination."""
         source = self.directory / "store"
         backup = self.directory / "backup"
         restored = self.directory / "restored"
@@ -169,7 +175,7 @@ class WorkingStore:
 
         def run(operation, root, *args, expected=0):
             result = subprocess.run(
-                ["build/rpt-advanced-store", operation, root, self.store_id, *args],
+                ["/usr/bin/rpt-advanced-store", operation, root, self.store_id, *args],
                 env=self.environment,
                 check=False,
                 capture_output=True,
@@ -429,6 +435,10 @@ class WorkingStore:
         revision = health["active_revision"]
         assert port["meta"]["configuration_revision"] == revision
         assert health["last_known_good"] == revision
+        # Preserve the exact accepted fixture for a corrected host reload.
+        identity = self.ports[key].rstrip("/").rsplit("/", 1)[-1]
+        path = self.directory / "store/working/ports" / identity / "metadata.json"
+        self.disabled_metadata = path, path.read_bytes()
         return revision
 
     def restore_disabled(self, key, prior):
@@ -440,6 +450,8 @@ class WorkingStore:
             code, headers, desired = self.request("GET", "/api/v1/status/desired/")
             assert code == 200
             assert desired["desired_revision"] == health["desired_revision"]
+            path, accepted = self.disabled_metadata
+            path.write_bytes(accepted)
             code, _, storage = self.request("GET", "/api/v1/status/storage/")
             assert code == 200 and storage["working_fingerprint"]
             code, _, operations = self.request("GET", "/api/v1/operations/")
@@ -450,8 +462,7 @@ class WorkingStore:
                 {
                     "configuration": {
                         "submitted": True,
-                        "action": {"action": "restore_configuration"},
-                        "restore": "last_known_good",
+                        "action": {"action": "reload_configuration"},
                         "desired_etag": headers["etag"],
                         "working_fingerprint": storage["working_fingerprint"],
                     }

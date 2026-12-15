@@ -1,16 +1,8 @@
 //! Explicit recovery prepares the accepted or imported public generation before touching state.
 use super::*;
 use crate::configuration_transaction::import::import_working;
-use rpt_advanced_core::config::resources::{
-    manifest::{ContentHash, PublicManifest},
-    state::ManifestRef,
-};
+use rpt_advanced_core::config::resources::manifest::{ContentHash, PublicManifest};
 use rptadv_peer_support::working_files::WorkingSnapshot;
-
-pub(super) enum RestoreTarget {
-    Desired,
-    LastKnownGood,
-}
 
 pub(super) struct Recovery<P> {
     expected: ContentHash,
@@ -57,7 +49,6 @@ impl<R: Runtime> Backend<R> {
         tx: &Transaction<'_, '_>,
         selected: &Selected,
         body: &Value,
-        restore: Option<RestoreTarget>,
     ) -> Result<Recovery<R::Prepared>, Fault> {
         let snapshot = self.snapshot(selected, None)?;
         if body["desired_etag"].as_str() != Some(&self.desired_validator(&snapshot)?) {
@@ -94,87 +85,41 @@ impl<R: Runtime> Backend<R> {
         }
         let target = fresh()?;
         let zone = crate::schedule_zone::capture();
-        let (manifest, objects, admission, compiled, prepared) = if let Some(restore) = restore {
-            let (loaded, retained) = match restore {
-                RestoreTarget::Desired => (&selected.desired, &selected.state.desired),
-                RestoreTarget::LastKnownGood => {
-                    let r = selected
-                        .state
-                        .last_known_good
-                        .as_ref()
-                        .ok_or(Fault::Conflict)?;
-                    (
-                        if r == &selected.state.desired {
-                            &selected.desired
-                        } else {
-                            selected.last_known_good.as_ref().ok_or(Fault::Storage)?
-                        },
-                        r,
-                    )
-                }
-            };
-            let candidate = loaded.assemble_candidate().map_err(|_| Fault::Invalid)?;
-            let compiled =
-                PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
-            let prepared = self.prepare_recovered_radio(&compiled, &target.to_string())?;
-            let m = retained_manifest(loaded.manifest(), target)?;
-            (
-                m,
-                Vec::new(),
-                Admission::Restore {
-                    state: selected.digest,
-                    working,
-                    retained: ManifestRef::clone(retained),
-                },
-                compiled,
-                prepared,
-            )
-        } else {
-            let draft = import_working(&source, selected.desired.manifest().registry())?;
-            let mut graph = Graph::import(&draft, &selected.desired)?;
-            graph.preserve_legacy_multiport(&selected.desired)?;
-            let initial = graph.manifest(target)?;
-            let candidate = graph.assemble(&initial)?;
-            validate_port_transition(selected, &candidate)?;
-            let validated =
-                PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
-            for warning in &validated.public.warnings {
-                self.runtime.diagnostic(*warning);
-            }
-            for binding in initial
-                .registry()
-                .bindings()
-                .filter(|b| draft.envelope(b.id).is_some())
-            {
-                graph.replace(binding, validated.public.normalized(binding)?)?;
-            }
-            let manifest = graph.manifest(target)?;
-            let candidate = graph.assemble(&manifest)?;
-            let compiled =
-                PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
-            let prepared = self.prepare_recovered_radio(&compiled, manifest.revision().as_str())?;
-            let objects = graph
-                .changed()
-                .into_iter()
-                .map(|(id, bytes)| (id, bytes.to_vec()))
-                .collect();
-            (
-                manifest,
-                objects,
-                Admission::Reload {
-                    state: selected.digest,
-                    working,
-                },
-                compiled,
-                prepared,
-            )
-        };
+        let draft = import_working(&source, selected.desired.manifest().registry())?;
+        let mut graph = Graph::import(&draft, &selected.desired)?;
+        graph.preserve_legacy_multiport(&selected.desired)?;
+        let initial = graph.manifest(target)?;
+        let candidate = graph.assemble(&initial)?;
+        validate_port_transition(selected, &candidate)?;
+        let validated = PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
+        for warning in &validated.public.warnings {
+            self.runtime.diagnostic(*warning);
+        }
+        for binding in initial
+            .registry()
+            .bindings()
+            .filter(|b| draft.envelope(b.id).is_some())
+        {
+            graph.replace(binding, validated.public.normalized(binding)?)?;
+        }
+        let manifest = graph.manifest(target)?;
+        let candidate = graph.assemble(&manifest)?;
+        let compiled = PreparedConfiguration::prepare(&candidate, zone.as_deref(), &self.inputs)?;
+        let prepared = self.prepare_recovered_radio(&compiled, manifest.revision().as_str())?;
+        let objects = graph
+            .changed()
+            .into_iter()
+            .map(|(id, bytes)| (id, bytes.to_vec()))
+            .collect();
         Ok(Recovery {
             expected: selected.digest,
             target: target.to_string(),
             work: Some(Save {
                 source,
-                admission,
+                admission: Admission::Reload {
+                    state: selected.digest,
+                    working,
+                },
                 manifest,
                 objects,
                 compiled: Box::new(compiled),
@@ -269,16 +214,4 @@ impl<R: Runtime> Backend<R> {
             _ => Err(Fault::DurabilityUnknown),
         }
     }
-}
-
-fn retained_manifest(source: &PublicManifest, target: Id) -> Result<PublicManifest, Fault> {
-    let mut wire: Value =
-        rptadv_json::decode_value(&source.encode()).map_err(|_| Fault::Storage)?;
-    wire["id"] = json!(target.to_string());
-    wire["revision"] = json!(target.to_string());
-    Ok(
-        PublicManifest::decode(&serde_json::to_vec(&wire).map_err(|_| Fault::Storage)?)
-            .map_err(|_| Fault::Storage)?
-            .value,
-    )
 }

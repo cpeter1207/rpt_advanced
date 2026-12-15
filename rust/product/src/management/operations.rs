@@ -1,6 +1,6 @@
 //! Boot-scoped request identities and durable admission before any side effect.
 mod protected;
-use super::{recovery::RestoreTarget, *};
+use super::*;
 use protected::Operands;
 use rpt_advanced_core::{
     command_language::{CommandSource, Invocation, InvocationContext, prepare_runtime_action},
@@ -317,15 +317,17 @@ impl Ledger {
 }
 
 fn validate(body: &Value, actor: &str, submitted: bool) -> Result<(), Fault> {
-    validate_with_restore(body, actor, submitted).map(|_| ())
+    // The appliance worker is the sole restore entry point. Even a draft
+    // cannot reserve a selector or replay a historical submission.
+    if body.get("restore").is_some() || body["action"]["action"] == "restore_configuration" {
+        return Err(Fault::Invalid);
+    }
+    validate_record(body, actor, submitted)
 }
 
-/// Complete action or a recognized, bounded draft. Drafts can omit action/targets until submission.
-fn validate_with_restore(
-    body: &Value,
-    actor: &str,
-    submitted: bool,
-) -> Result<Option<RestoreTarget>, Fault> {
+/// Decode bounded operation records, including receipts written before
+/// appliance restore moved out of the controller. No dispatch occurs here.
+fn validate_record(body: &Value, actor: &str, submitted: bool) -> Result<(), Fault> {
     let fields = body.as_object().ok_or(Fault::Invalid)?;
     if actor == HOST_RELOAD && (!submitted || body["action"]["action"] != "reload_configuration") {
         return Err(Fault::Forbidden);
@@ -376,14 +378,12 @@ fn validate_with_restore(
             .parse::<ContentHash>()
             .map_err(|_| Fault::Invalid)?;
     }
-    let restore = fields
+    if fields
         .get("restore")
-        .map(|value| match value.as_str() {
-            Some("desired") => Ok(RestoreTarget::Desired),
-            Some("last_known_good") => Ok(RestoreTarget::LastKnownGood),
-            _ => Err(Fault::Invalid),
-        })
-        .transpose()?;
+        .is_some_and(|v| !matches!(v.as_str(), Some("desired" | "last_known_good")))
+    {
+        return Err(Fault::Invalid);
+    }
     if let Some(href) = fields.get("maintenance_lease") {
         if body["action"]["action"] != "radio_maintenance"
             || !href
@@ -397,7 +397,7 @@ fn validate_with_restore(
         return if submitted {
             Err(Fault::Invalid)
         } else {
-            Ok(restore)
+            Ok(())
         };
     };
     let name = action["action"].as_str().ok_or(Fault::Invalid)?;
@@ -441,7 +441,7 @@ fn validate_with_restore(
             return Err(Fault::Invalid);
         }
     }
-    Ok(restore)
+    Ok(())
 }
 
 pub(super) enum Work<P> {
@@ -686,9 +686,7 @@ impl<R: Runtime> Backend<R> {
             fields.entry("submitted").or_insert(json!(false));
             let submitted = body["submitted"].as_bool().ok_or(Fault::Invalid)?;
             operands.apply(staged.private_edits)?;
-            let restore = operands.with_full(&body, |full| {
-                validate_with_restore(full, req.actor, submitted)
-            })?;
+            operands.with_full(&body, |full| validate(full, req.actor, submitted))?;
             let browser_authority =
                 if submitted && let Some(identity) = super::access::actor_account(req.actor) {
                     let access = self.access.as_deref().ok_or(Fault::Forbidden)?;
@@ -784,11 +782,11 @@ impl<R: Runtime> Backend<R> {
                 .map_err(|_| Fault::Unavailable)?;
             let work = if submitted {
                 match body["action"]["action"].as_str() {
-                    Some(
-                        "apply_configuration" | "restore_configuration" | "reload_configuration",
-                    ) => Some(Work::Configuration(Box::new(
-                        self.prepare_recovery(&tx, &selected, &body, restore)?,
-                    ))),
+                    Some("apply_configuration" | "reload_configuration") => {
+                        Some(Work::Configuration(Box::new(
+                            self.prepare_recovery(&tx, &selected, &body)?,
+                        )))
+                    }
                     _ => {
                         if selected.bookkeeping_fault {
                             return Err(Fault::Unavailable);

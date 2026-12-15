@@ -67,7 +67,6 @@ rust-build: sherpa-build | build
 	install -p -m 0755 "$(RUST_OUTPUT)/librptadv_sip_adapter.so" "build/librptadv_sip_adapter.so.2"
 	install -p -m 0755 "$(RUST_OUTPUT)/librptadv_product.so" "build/librptadv_product.so.3"
 	install -p -m 0755 "$(RUST_OUTPUT)/rpt-advanced" "build/rpt-advanced"
-	install -p -m 0755 "$(RUST_OUTPUT)/rpt-advanced-store" "build/rpt-advanced-store"
 
 sherpa-build: | build
 	sh debian/prepare-sherpa-assets.sh "$(CURDIR)/build"
@@ -92,12 +91,11 @@ install-sherpa: sherpa-build
 	install -m 0644 build/amy-low/* "$(DESTDIR)$(prefix)/share/rpt-advanced/voices/amy-low/"
 
 standalone-build: sherpa-build | build
-	$(CARGO) build --locked --release -p rpt-advanced-standalone -p rptadv-product -p rptadv-store-maintenance -p rpt-advanced-cli \
+	$(CARGO) build --locked --release -p rpt-advanced-standalone -p rptadv-product -p rpt-advanced-cli \
 		-p rptadv-file-adapter -p rptadv-speech-adapter -p rptadv-control-standalone-adapter -p rptadv-resolver-adapter -p rptadv-jitter-adapter -p rptadv-sip-adapter -p rptadv-gpiod-adapter -p rptadv-hwmon-adapter
 	install -p -m 0755 "$(RUST_OUTPUT)/librptadv_sip_adapter.so" "build/librptadv_sip_adapter.so.2"
 	install -p -m 0755 "$(RUST_OUTPUT)/librptadv_product.so" "build/librptadv_product.so.3"
 	install -p -m 0755 "$(RUST_OUTPUT)/rpt-advanced" "build/rpt-advanced"
-	install -p -m 0755 "$(RUST_OUTPUT)/rpt-advanced-store" "build/rpt-advanced-store"
 	@set -e; for name in $(STANDALONE_ADAPTERS) $(SITE_ADAPTERS); do \
 		install -p -m 0755 "$(RUST_OUTPUT)/librptadv_$${name}_adapter.so" \
 			"build/librptadv_$${name}_adapter.so.1"; \
@@ -287,7 +285,6 @@ install-site-development:
 install: all install-jitter-development install-site-development install-sip-development install-sherpa
 	install -d $(DESTDIR)$(asteriskmoddir) $(DESTDIR)$(libdir) $(DESTDIR)$(prefix)/include
 	install -D -m 0755 $(RUST_OUTPUT)/rpt-advanced $(DESTDIR)$(prefix)/bin/rpt-advanced
-	install -D -m 0755 $(RUST_OUTPUT)/rpt-advanced-store $(DESTDIR)$(prefix)/bin/rpt-advanced-store
 	install -D -m 0755 $(RUST_OUTPUT)/rpt-advanced-cli $(DESTDIR)$(prefix)/bin/rpt-advanced-cli
 	install -m 0755 build/app_rpt_advanced.so $(DESTDIR)$(asteriskmoddir)/
 	install -m 0755 $(INSTALL_LIBRARIES) $(DESTDIR)$(libdir)/
@@ -319,7 +316,6 @@ install-sip-development:
 standalone-install: standalone-build install-jitter-development install-site-development install-sip-development install-sherpa
 	install -d $(DESTDIR)$(prefix)/bin $(DESTDIR)$(libdir) $(DESTDIR)$(prefix)/include
 	install -m 0755 $(RUST_OUTPUT)/rpt-advanced $(DESTDIR)$(prefix)/bin/rpt-advanced
-	install -m 0755 $(RUST_OUTPUT)/rpt-advanced-store $(DESTDIR)$(prefix)/bin/rpt-advanced-store
 	install -m 0755 $(RUST_OUTPUT)/rpt-advanced-cli $(DESTDIR)$(prefix)/bin/rpt-advanced-cli
 	install -m 0755 build/librptadv_product.so.3 $(MEDIA_LIBRARIES) \
 		$(STANDALONE_LIBRARIES) $(SITE_LIBRARIES) \

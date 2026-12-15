@@ -18,7 +18,7 @@ const HELP: &str = "Usage: rpt-advanced-cli [--url URL] [--ca FILE] [--cert FILE
   delete REL|HREF --if-match ETAG
   operation draft [--request UUID] | operation submit-draft HREF --if-match ETAG
   operation submit FILE|- [--request UUID] | operation show|wait HREF
-  apply|reload [--request UUID] | restore desired|last_known_good [--request UUID]
+  apply|reload [--request UUID]
   tune PORT-HREF  (one radio_maintenance JSON object per input line; quit or EOF releases)
 Edits use a single HAL resource. Supply a quoted strong ETag as returned by get.
 Operation submit takes a server-shaped JSON document with configuration.submitted=true.
@@ -121,8 +121,7 @@ fn execute(client: &Client, args: &[&str]) -> Result<Value> {
                 _ => (args, None),
             };
             match args {
-                ["apply" | "reload"] => operation::recovery(client, args[0], None, request)?,
-                ["restore", which] => operation::recovery(client, "restore", Some(which), request)?,
+                ["apply" | "reload"] => operation::recovery(client, args[0], request)?,
                 ["operation", "draft"] => {
                     operation::create(client, br#"{"configuration":{"submitted":false}}"#, request)?
                         .1
