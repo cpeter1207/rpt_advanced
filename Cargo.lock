@@ -1337,6 +1337,7 @@ dependencies = [
 name = "rpt-advanced-standalone"
 version = "0.1.0-alpha25"
 dependencies = [
+ "base64",
  "bindgen",
  "crossbeam-queue",
  "libc",
@@ -1345,9 +1346,13 @@ dependencies = [
  "rptadv-json",
  "rptadv-peer-support",
  "rptadv-private-phone-host",
+ "rptadv-station-ipc",
  "serde_json",
+ "tokio",
  "ureq",
+ "uuid",
  "webpki-roots 0.26.11",
+ "zeroize",
 ]
 
 [[package]]
@@ -2278,6 +2283,7 @@ version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
+ "getrandom 0.4.3",
  "serde_core",
 ]
 
