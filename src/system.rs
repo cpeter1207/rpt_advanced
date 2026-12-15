@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 mod packages;
 mod probe;
+mod recovery;
 pub use packages::{inventory, validate};
 
 #[cfg(test)]
@@ -91,7 +92,7 @@ fn invocation() -> Result<Option<Uuid>> {
 }
 
 /// Bound retries by elapsed time, including the cost of failed TLS requests.
-fn during_start(observe: &mut dyn FnMut() -> Result<Value>) -> Result<Value> {
+fn during_start<T>(observe: &mut dyn FnMut() -> Result<T>) -> Result<T> {
     #[cfg(test)]
     const BUDGET: Duration = Duration::from_millis(100);
     #[cfg(not(test))]
@@ -158,12 +159,15 @@ fn health(role: &str) -> Result<Value> {
     Ok(body["status"].clone())
 }
 
+fn station_probe() -> Result<bool> {
+    path("etc/rpt-advanced-management/station-probe")
+        .try_exists()
+        .map_err(|_| UNAVAILABLE)
+}
+
 /// Return a live revision only when the restricted controller probe is ready.
 pub fn active_revision() -> Result<Uuid> {
-    if path("etc/rpt-advanced-management/station-probe")
-        .try_exists()
-        .map_err(|_| UNAVAILABLE)?
-    {
+    if station_probe()? {
         return probe::observe().map_err(|_| UNAVAILABLE);
     }
     let state = health("probe")?;
@@ -196,12 +200,8 @@ pub(crate) fn resume() -> Result<()> {
     control(&["start", UNIT]).map(drop)
 }
 
-/// Start or observe a restored station. When activation is pending, obtain
-/// the desired revision and ETag together. Submit that exact conditional
-/// operation with the operator credential, never the restricted probe.
-/// Return the invocation that remained stable across this revision probe.
-pub fn start(revision: Uuid) -> Result<String> {
-    resume()?;
+/// Activate with the operator credential on an HTTPS-managed image.
+fn activate_https(revision: Uuid) -> Result<()> {
     let status = during_start(&mut || health("cli"))?;
     if status["desired_revision"] != json!(revision) {
         return Err("revision_conflict");
@@ -217,6 +217,23 @@ pub fn start(revision: Uuid) -> Result<String> {
             .ok_or(UNAVAILABLE)?;
         let body = json!({"configuration":{"submitted":true,"action":{"action":"apply_configuration"},"desired_etag":tag}});
         controller("cli", &["operation", "submit", "-"], Some(body))?;
+    }
+    Ok(())
+}
+
+/// Admit only the restored revision and confirm it under a stable invocation.
+pub fn start(revision: Uuid) -> Result<String> {
+    resume()?;
+    if path("etc/rpt-advanced-management/station-recovery")
+        .try_exists()
+        .map_err(|_| UNAVAILABLE)?
+    {
+        if !station_probe()? {
+            return Err(UNAVAILABLE);
+        }
+        recovery::activate(revision)?;
+    } else {
+        activate_https(revision)?;
     }
     let live = during_start(&mut || running(None))?;
     if live["active_revision"] != json!(revision) {

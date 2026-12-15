@@ -57,9 +57,25 @@ stayed stable. A missing socket or invalid reply fails the observation.
 Management never retries it through HTTPS while the marker is present.
 
 The read-only socket cannot activate a pending restore. Keep the separate
-operator credentials and controller API available for conditional activation.
-Before downgrading to a controller without the socket, verify the HTTPS probe
-and its credentials, then remove the marker while no job is running.
+operator credentials and controller API available for conditional activation
+until a compatible standalone station provides the recovery socket.
+
+### Activate restored configuration through the station
+
+On a compatible station, provision `RPT_ADVANCED_STATION_RECOVERY=1`
+alongside the readiness probe. Verify `/run/rpt-advanced/station-recovery.sock`
+and the read-only channel before installing the root-owned
+`/etc/rpt-advanced-management/station-recovery` marker. Neither marker
+is installed by a package upgrade. The worker checks the desired revision,
+records its request under the job directory and confirms the active revision.
+If a reply is lost, the worker looks up the same receipt. A new station
+boot cannot authorize a replay of the old request.
+
+For an indeterminate result, keep the job files and the restored store
+together for reconciliation. Never change transport during an active or
+unresolved restore. Before downgrading, verify the HTTPS roles and
+credentials. With the job queue idle, remove the station-recovery marker
+first and then the station-probe marker.
 
 ## Use System Management
 

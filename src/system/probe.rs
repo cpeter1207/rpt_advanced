@@ -1,5 +1,4 @@
-//! Station protocol v1. The privileged job asks only for readiness and the active
-//! revision. A failure after selection never switches back to the HTTPS client.
+//! Private station v1 framing. Each authority has its own fixed socket.
 use super::path;
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -36,7 +35,7 @@ fn fill(stream: &mut UnixStream, mut data: &mut [u8], deadline: Instant) -> io::
     Ok(())
 }
 
-/// Both fixed requests fit in a single small frame. Bound the reply before parsing.
+/// Bound the reply before parsing. All outgoing fields are fixed or validated.
 fn exchange<T: DeserializeOwned>(
     stream: &mut UnixStream,
     request: &[u8],
@@ -57,10 +56,10 @@ fn exchange<T: DeserializeOwned>(
 
 /// A full local accept queue must not stall backup or restart reconciliation.
 /// The station's systemd state directory supplies its expected account identity.
-pub(super) fn observe() -> io::Result<Uuid> {
+pub(super) fn request<T: DeserializeOwned>(endpoint: &str, body: &[u8]) -> io::Result<T> {
     let deadline = Instant::now() + Duration::from_secs(1);
     let owner = path("var/lib/rpt-advanced").metadata()?.uid();
-    let address = SocketAddrUnix::new(path("run/rpt-advanced/station-probe.sock"))?;
+    let address = SocketAddrUnix::new(path(endpoint))?;
     let socket = net::socket_with(
         AddressFamily::UNIX,
         SocketType::STREAM,
@@ -75,7 +74,12 @@ pub(super) fn observe() -> io::Result<Uuid> {
     if hello.version != 1 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let state: Health = exchange(&mut stream, br#"{"op":"health"}"#, deadline)?;
+    exchange(&mut stream, body, deadline)
+}
+
+/// The read-only endpoint cannot admit or replay a restore request.
+pub(super) fn observe() -> io::Result<Uuid> {
+    let state: Health = request("run/rpt-advanced/station-probe.sock", br#"{"op":"health"}"#)?;
     state
         .active_revision
         .filter(|id| state.ready && !id.is_nil())

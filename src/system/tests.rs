@@ -11,7 +11,8 @@ impl Drop for Sandbox {
 
 thread_local! {
     static ROOT: Sandbox = {
-        let path = std::env::temp_dir().join(format!("management-test-{}", Uuid::new_v4()));
+        // Keep room for the full recovery socket name under a per-run TMPDIR.
+        let path = std::env::temp_dir().join(Uuid::new_v4().simple().to_string());
         for dir in ["usr/bin", "run", "proc/sys/kernel/random", "var/lib/apt/lists", "var/lib/rpt-advanced-management-jobs"] {
             fs::create_dir_all(path.join(dir)).unwrap();
         }
@@ -303,28 +304,29 @@ fn station_probe_reports_descriptor_exhaustion() {
     assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EMFILE));
 }
 
+fn expect(stream: &mut std::os::unix::net::UnixStream, expected: Value) {
+    use std::io::Read;
+    let mut size = [0; 4];
+    stream.read_exact(&mut size).unwrap();
+    let length = u32::from_be_bytes(size);
+    assert!((1..=1024).contains(&length));
+    let mut data = vec![0; length as usize];
+    stream.read_exact(&mut data).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), expected);
+}
+
+fn frame(data: &str) -> Vec<u8> {
+    [
+        (data.len() as u32).to_be_bytes().as_slice(),
+        data.as_bytes(),
+    ]
+    .concat()
+}
+
 #[test]
 fn station_probe_does_not_require_https_or_fall_back_to_it() {
     use std::io::Read;
-    use std::os::unix::net::{UnixListener, UnixStream};
-
-    fn expect(stream: &mut UnixStream, expected: Value) {
-        let mut size = [0; 4];
-        stream.read_exact(&mut size).unwrap();
-        let length = u32::from_be_bytes(size);
-        assert!((1..=1024).contains(&length));
-        let mut data = vec![0; length as usize];
-        stream.read_exact(&mut data).unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), expected);
-    }
-
-    fn frame(data: &str) -> Vec<u8> {
-        [
-            (data.len() as u32).to_be_bytes().as_slice(),
-            data.as_bytes(),
-        ]
-        .concat()
-    }
+    use std::os::unix::net::UnixListener;
 
     controller();
     for name in [
@@ -415,6 +417,145 @@ fn station_probe_does_not_require_https_or_fall_back_to_it() {
     });
     assert_eq!(active_revision(), Err(UNAVAILABLE));
     server.join().unwrap();
+}
+
+#[test]
+fn station_recovery_reuses_one_durable_attempt_after_a_lost_reply() {
+    use std::os::unix::net::UnixListener;
+    controller();
+    for name in [
+        "etc/rpt-advanced-management",
+        "var/lib/rpt-advanced",
+        "run/rpt-advanced",
+    ] {
+        fs::create_dir_all(root().join(name)).unwrap();
+    }
+    for name in ["station-probe", "station-recovery"] {
+        put(&format!("etc/rpt-advanced-management/{name}"), "");
+    }
+    let activation =
+        UnixListener::bind(root().join("run/rpt-advanced/station-recovery.sock")).unwrap();
+    let health = UnixListener::bind(root().join("run/rpt-advanced/station-probe.sock")).unwrap();
+    let revision = identity(REV).unwrap();
+    let boot = Uuid::new_v4();
+    let etag = format!("\"{}\"", "d".repeat(64));
+    let desired = json!({"revision":revision,"boot":boot,"etag":etag,"pending":true});
+    let file = path(JOB_ROOT).join("station-recovery.json");
+    let serve = |station: Value, replies: Vec<(&'static str, Value)>| {
+        let listener = activation.try_clone().unwrap();
+        let checkpoint = file.clone();
+        thread::spawn(move || {
+            for (op, result) in std::iter::once(("desired", station)).chain(replies) {
+                let (mut socket, _) = listener.accept().unwrap();
+                expect(&mut socket, json!({"versions":[1]}));
+                socket.write_all(&frame(r#"{"version":1}"#)).unwrap();
+                let mut message = json!({"op":op});
+                if op != "desired" {
+                    let saved = load(&checkpoint).unwrap();
+                    message["request"] = saved["request"].clone();
+                    message["boot"] = json!(boot);
+                    if op == "apply" {
+                        message["etag"] = json!(format!("\"{}\"", "d".repeat(64)));
+                        message["revision"] = json!(revision);
+                    }
+                }
+                expect(&mut socket, message);
+                if !result.is_null() {
+                    socket.write_all(&frame(&result.to_string())).unwrap();
+                }
+            }
+        })
+    };
+    for (field, value, result) in [
+        ("boot", json!(Uuid::nil()), Err(UNKNOWN)),
+        ("revision", json!(Uuid::new_v4()), Err("revision_conflict")),
+        ("etag", json!("not-quoted"), Err(UNKNOWN)),
+        ("etag", json!("\"abc\""), Err(UNKNOWN)),
+        (
+            "etag",
+            json!(format!("\"{}\"", "Z".repeat(64))),
+            Err(UNKNOWN),
+        ),
+        ("pending", json!(false), Ok(())),
+    ] {
+        let mut station = desired.clone();
+        station[field] = value;
+        let handler = serve(station, vec![]);
+        assert_eq!(recovery::activate(revision), result);
+        handler.join().unwrap();
+        assert!(!file.exists());
+    }
+    let handler = serve(
+        desired.clone(),
+        vec![
+            ("apply", Value::Null),
+            ("receipt", json!({"state":"submitted"})),
+        ],
+    );
+    assert_eq!(start(revision), Err(UNKNOWN));
+    handler.join().unwrap();
+    let saved = load(&file).unwrap();
+    assert_eq!(saved["etag"], etag);
+    assert_eq!(saved["revision"], json!(revision));
+    assert_eq!(saved["boot"], json!(boot));
+    assert!(identity(saved["request"].as_str().unwrap()).is_ok());
+    for (station_boot, tag, second) in [
+        (Uuid::new_v4(), etag.clone(), "receipt"),
+        (boot, etag.replace('d', "f"), "receipt"),
+        (boot, etag.clone(), "apply"),
+    ] {
+        let mut current = desired.clone();
+        current["boot"] = json!(station_boot);
+        current["etag"] = json!(tag);
+        let handler = serve(
+            current,
+            vec![
+                ("receipt", json!({"error":"missing"})),
+                (second, json!({"error":"busy"})),
+            ],
+        );
+        assert_eq!(recovery::activate(revision), Err(UNKNOWN));
+        handler.join().unwrap();
+        assert_eq!(load(&file).unwrap(), saved);
+    }
+    for (reply, expected) in [
+        (json!({"error":"conflict"}), Err(UNKNOWN)),
+        (json!({"state":"indeterminate"}), Err(UNKNOWN)),
+        (json!({"state":"rejected"}), Err("activation_failed")),
+    ] {
+        let handler = serve(desired.clone(), vec![("receipt", reply)]);
+        assert_eq!(recovery::activate(revision), expected);
+        handler.join().unwrap();
+    }
+    let handler = serve(desired, vec![("receipt", json!({"state":"completed"}))]);
+    let witness = thread::spawn(move || {
+        let (mut socket, _) = health.accept().unwrap();
+        expect(&mut socket, json!({"versions":[1]}));
+        socket.write_all(&frame(r#"{"version":1}"#)).unwrap();
+        expect(&mut socket, json!({"op":"health"}));
+        socket
+            .write_all(&frame(
+                &json!({"ready":true,"active_revision":revision}).to_string(),
+            ))
+            .unwrap();
+    });
+    assert_eq!(start(revision), Ok(NEW.to_string()));
+    handler.join().unwrap();
+    witness.join().unwrap();
+    assert_eq!(load(&file).unwrap(), saved);
+    assert!(!log().contains("rpt-advanced-cli"));
+    fs::write(&file, b"{}").unwrap();
+    assert_eq!(recovery::activate(revision), Err(UNKNOWN));
+}
+
+#[test]
+fn recovery_requires_the_station_probe_before_dispatch() {
+    controller();
+    fs::create_dir_all(root().join("etc/rpt-advanced-management")).unwrap();
+    put("etc/rpt-advanced-management/station-recovery", "");
+    assert_eq!(start(Uuid::parse_str(REV).unwrap()), Err(UNAVAILABLE));
+    assert!(!root().join("received").exists());
+    assert!(!log().contains("rpt-advanced-cli"));
 }
 
 #[test]

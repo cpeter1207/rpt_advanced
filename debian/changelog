@@ -1,3 +1,10 @@
+rpt-advanced-management (0.1.0~alpha4-1) trixie; urgency=medium
+
+  * Optionally activate a pending restore on the dedicated station channel.
+    Reconcile a lost reply using its durable request and original receipt.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 21:12:00 +0000
+
 rpt-advanced-management (0.1.0~alpha3-1) trixie; urgency=medium
 
   * Support the standalone station's authenticated local readiness probe.
