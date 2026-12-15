@@ -284,16 +284,30 @@ pub fn serve(root: &Path, credentials: &Path, port: u16) -> Result<()> {
     serve_on(listener, root, endpoint, &APPLIANCE)
 }
 
+/// A timer dispatch may already own the ledger when systemd starts HTTPS.
+/// Wait only during startup. Concurrent API writes still get an immediate conflict.
+fn begin_invocation(root: &Path, mut retries: u8) -> Result<()> {
+    loop {
+        let result = transaction(root, true, |book| {
+            book.rotate();
+            Ok(())
+        });
+        if result != Err("busy") || retries == 0 {
+            return result;
+        }
+        retries -= 1;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn serve_on(
     listener: TcpListener,
     root: &Path,
     endpoint: Endpoint,
     host: &(impl Services + Sync),
 ) -> Result<()> {
-    transaction(root, true, |book| {
-        book.rotate();
-        Ok(())
-    })?;
+    // Cover one worker socket timeout without consuming a systemd restart.
+    begin_invocation(root, 60)?;
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
