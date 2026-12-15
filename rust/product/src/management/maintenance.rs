@@ -1,7 +1,8 @@
 //! Boot-local tuning grants. Only the physical host can change a radio.
 use super::*;
-use rpt_advanced_core::management::patch::{self, PatchPolicy};
+use rpt_advanced_core::management::patch::PatchPolicy;
 use rptadv_peer_support::https::ConnectionProof;
+use stage::Mode;
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -279,21 +280,14 @@ impl<R: Runtime> Backend<R> {
             server_owned: &["/_links", "/meta"],
             secret_slots: &[],
         };
+        let projection;
         let staged = if req.method == Method::PATCH {
-            patch::stage_patch(
-                &json!({"configuration":prior["configuration"]}),
-                req.body.as_bytes(),
-                &policy,
-                super::authoring::LIMITS,
-            )
+            projection = json!({"configuration":prior["configuration"]});
+            Mode::Patch(&projection)
         } else {
-            patch::stage_replacement(req.body.as_bytes(), &policy, super::authoring::LIMITS)
+            Mode::Replace
         }
-        .map_err(|e| match e.kind {
-            patch::PatchErrorKind::Syntax => Fault::Malformed,
-            patch::PatchErrorKind::TestFailed => Fault::Conflict,
-            _ => Fault::Invalid,
-        })?;
+        .stage(&policy, req.body.as_bytes(), Fault::Invalid)?;
         let settings: Settings = serde_json::from_value(staged.authoring["configuration"].clone())
             .map_err(|_| Fault::Invalid)?;
         let rev = settings.expected_active_revision;

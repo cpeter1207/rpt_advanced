@@ -30,6 +30,7 @@ pub(crate) mod resources;
 mod rig_control_options;
 mod schema;
 pub(crate) mod speech_voices;
+pub(crate) mod stage;
 pub(crate) mod status;
 mod tuning;
 mod voicemail;

@@ -27,8 +27,10 @@ Checked account projections carry stable configured identity only; encrypted
 payload adoption and actual runtime preparation are subsequent boundaries.
 The separate peer-audio binding does not require an AllStarLink instance.
 
-The pure management patch stage uses RFC 6901 pointers and RFC 6902 operations
-on one disposable sparse authoring view. Exact decimal comparisons preserve
+Product supplies the [authoring library](https://github.com/cpeter1207/librptadvcontrollerapi)
+with trusted route policy, a public prior where required and a separate
+borrowed HTTP body. This library applies RFC 6901 pointers and RFC 6902 operations
+to one disposable sparse authoring view. Exact decimal comparisons preserve
 numeric test semantics. A shared borrowed JSON traversal rejects duplicates
 without owning credential scalar values; neutral write-only slots and opaque
 zeroizing explicit edits avoid exposing hidden-record presence. Route policy,

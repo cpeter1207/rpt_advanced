@@ -57,6 +57,7 @@ DTMF_MINIMUM_VERSION = "0.1.0~alpha4-1"
 TEMPLATE_MINIMUM_VERSION = "0.1.0~alpha1-1"
 SCHEDULE_MINIMUM_VERSION = "0.1.0~alpha3-1"
 STATUS_MINIMUM_VERSION = "0.1.0~alpha1-1"
+CONTROLLER_API_MINIMUM_VERSION = "0.1.0~alpha1-1"
 USBRADIO_MINIMUM_VERSION = "0.1.0~alpha40-1"
 RADIO_MINIMUM_VERSION = "0.1.0~alpha16"
 LIBRARIES = {PRODUCT, ASTERISK, ASTERISK_CONTROL, FILE, SPEECH}
@@ -72,6 +73,7 @@ ELF_DEPENDENCIES = {
         "librptadvdtmf.so.1",
         "librptadvschedule.so.1",
         "librptadvstatus.so.1",
+        "librptadvcontrollerapi.so.1",
         "librptadvradio.so.5",
         "librptadvtemplate.so.1",
         "libssl.so.3",
@@ -166,7 +168,7 @@ def artifacts(directory: Path, runpath: str = "$ORIGIN/../../rpt_advanced") -> N
             )
         symbols = command("nm", "--defined-only", "--demangle", str(path))
         assert not re.search(
-            r"\b(rpcr3_descriptor|rptadv_samplerate_adapter_descriptor|rptadv_tone_descriptor|rptadv_morse_descriptor|rptadv_dtmf_descriptor|rptadv_template_descriptor|rptadv_schedule_descriptor|rptadv_status_descriptor_v1)$",
+            r"\b(rpcr3_descriptor|rptadv_samplerate_adapter_descriptor|rptadv_tone_descriptor|rptadv_morse_descriptor|rptadv_dtmf_descriptor|rptadv_template_descriptor|rptadv_schedule_descriptor|rptadv_status_descriptor_v1|rptadv_controller_api_descriptor_v1)$",
             symbols,
             re.MULTILINE,
         ), f"static external adapter in {name}"
@@ -424,6 +426,7 @@ def package(control: Path) -> None:
         "librptadvtemplate-dev",
         "librptadvschedule-dev",
         "librptadvstatus-dev",
+        "librptadvcontrollerapi-dev",
         "libusbradioplus-product-dev",
         "${shlibs:Depends}",
         "${misc:Depends}",
@@ -448,7 +451,9 @@ def package(control: Path) -> None:
         f"librptadvschedule-dev (>= {SCHEDULE_MINIMUM_VERSION})",
         f"librptadvschedule1 (>= {SCHEDULE_MINIMUM_VERSION})",
         f"librptadvstatus-dev (>= {STATUS_MINIMUM_VERSION})",
+        f"librptadvcontrollerapi-dev (>= {CONTROLLER_API_MINIMUM_VERSION})",
         f"librptadvstatus1 (>= {STATUS_MINIMUM_VERSION})",
+        f"librptadvcontrollerapi1 (>= {CONTROLLER_API_MINIMUM_VERSION})",
     ):
         assert token in contents, f"missing compatible shared provider: {token}"
     stanzas = {
@@ -491,6 +496,9 @@ def package(control: Path) -> None:
     assert f"librptadvstatus1 (>= {STATUS_MINIMUM_VERSION})" in product, (
         "product must depend directly on the released status runtime"
     )
+    assert (
+        f"librptadvcontrollerapi1 (>= {CONTROLLER_API_MINIMUM_VERSION})" in product
+    ), "product must depend directly on the released authoring runtime"
     assert "asl3-asterisk" not in contents, "ASL3-specific package dependency"
 
 
@@ -903,6 +911,7 @@ def verify_artifact_policy() -> None:
                 "0000 T rptadv_dtmf_descriptor\n",
                 "0000 T rptadv_schedule_descriptor\n",
                 "0000 T rptadv_status_descriptor_v1\n",
+                "0000 T rptadv_controller_api_descriptor_v1\n",
                 "rpt_advanced_core::controller",
             ):
                 symbols.side_effect = lambda *arguments, value=duplicate: (

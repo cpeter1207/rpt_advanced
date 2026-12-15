@@ -8,6 +8,7 @@
 #include <rate_adjusting_pcm_ring3/rate_adjusting_pcm_ring3.h>
 #include <rptadv_samplerate_adapter/rptadv_samplerate_adapter.h>
 #include <rptadvstatus/rptadvstatus.h>
+#include <rptadvcontrollerapi/rptadvcontrollerapi.h>
 #include <rptadvradio/rptadvradio.h>
 #include <rptadv_gpio_adapter/rptadv_gpio_adapter.h>
 #include <rptadv_portaudio_alsa_adapter/rptadv_portaudio_alsa_adapter.h>

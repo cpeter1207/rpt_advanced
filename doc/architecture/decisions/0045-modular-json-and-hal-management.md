@@ -69,6 +69,18 @@ never enter this stage. Shared borrowed JSON validation protects raw private
 scalars and decoded member names until the credential handler resolves them.
 The host still owns original request buffers, final policy and durable commit.
 
+Product calls the v1 descriptor in `librptadvcontrollerapi.so.1` after
+authentication and authorization. The route owner selects the mode and
+supplies trusted writable, server-owned and write-only paths separately
+from the request. Operation drafts retain their placeholder policy. Only
+command authoring can select the existing malformed-admin-array exception.
+Core retains the typed policy and result containers. Product validates the
+borrowed public span, checks each edit against the ordered policy slots and
+copies its token into a zeroizing owner before releasing the provider's
+result. Omission, explicit removal and a supplied JSON value remain distinct.
+No station, storage or listener authority crosses this boundary. The public
+Product descriptor and HTTP contracts remain unchanged.
+
 The first filesystem slice captures only an authoritative registered selection.
 The existing host-glue crate owns safe bounded reads, a preprovisioned stable
 edit lock and content fingerprints; a thin product adapter owns the UUID/kind
