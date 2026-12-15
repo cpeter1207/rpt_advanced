@@ -210,9 +210,17 @@ fn now() -> i64 {
 
 /// Scheduled work is committed first. Worker dispatch is a separate transaction.
 pub fn timer(root: &Path) -> Result<()> {
-    transaction(root, true, |ledger| ledger.dispatch(&APPLIANCE))?;
-    transaction(root, true, |ledger| ledger.tick(now()))?;
-    transaction(root, true, |ledger| ledger.dispatch(&APPLIANCE))
+    let poll = || {
+        transaction(root, true, |ledger| ledger.dispatch(&APPLIANCE))?;
+        transaction(root, true, |ledger| ledger.tick(now()))?;
+        transaction(root, true, |ledger| ledger.dispatch(&APPLIANCE))
+    };
+    // A concurrent edit or worker owns the lease. The next timer poll
+    // resumes the same durable intent without marking this unit failed.
+    match poll() {
+        Err("busy") => Ok(()),
+        result => result,
+    }
 }
 
 struct Endpoint {

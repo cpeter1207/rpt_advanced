@@ -24,6 +24,10 @@ fn roles_respect_the_store_lease_and_fixed_targets() {
     run(&["offline"]).unwrap();
     run(&["finish"]).unwrap();
     let lease = worker::lock(&root).unwrap();
+    // An edit can own the ledger during the timer's regular poll.
+    let before = fs::read(root.join("ledger.json")).unwrap();
+    assert_eq!(run(&["tick"]), Ok(()));
+    assert_eq!(fs::read(root.join("ledger.json")).unwrap(), before);
     assert_eq!(run(&["offline"]), Err("busy"));
     drop(lease);
     fs::remove_dir_all(root).unwrap();
