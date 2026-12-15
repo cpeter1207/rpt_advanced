@@ -11,6 +11,9 @@ use rpt_advanced_core::{
 };
 use std::sync::OnceLock;
 
+#[path = "lifecycle_probe.rs"]
+mod probe;
+
 #[cfg(test)]
 thread_local! {
     static REFUSE_WORKER_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -34,6 +37,7 @@ pub(super) struct ManagementState {
     pub(super) status_edges: OnceLock<Arc<crate::management::status::edges::EdgeQueue>>,
     state: Mutex<(u64, Observed)>,
     observing: AtomicBool,
+    pub(super) probe_shutdown: tokio::sync::Notify,
     pub(super) reload: Mutex<Option<crate::management::HostReload>>,
 }
 impl ManagementState {
@@ -43,6 +47,7 @@ impl ManagementState {
             status_edges: Default::default(),
             state: Default::default(),
             observing: Default::default(),
+            probe_shutdown: Default::default(),
             reload: Default::default(),
         }
     }
@@ -97,6 +102,13 @@ impl Engine {
         self.services.supports_station_binding()
     }
 
+    /// Sample the admission flags while holding the active revision's publication lock.
+    fn status_ready(&self) -> bool {
+        self.accepting.load(Ordering::Acquire)
+            && !self.reloading.load(Ordering::Acquire)
+            && !self.management_state.gate.load(Ordering::Acquire)
+    }
+
     pub(crate) fn modular_observed(&self) -> Observed {
         // Confirmation publishes the active revision and opens the gate under
         // this lock. Read them together before calling the host clock.
@@ -106,9 +118,7 @@ impl Engine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut observed = state.1.clone();
-        observed.status_ready = self.accepting.load(Ordering::Acquire)
-            && !self.reloading.load(Ordering::Acquire)
-            && !self.management_state.gate.load(Ordering::Acquire);
+        observed.status_ready = self.status_ready();
         drop(state);
         observed.status_edges = self.management_state.status_edges.get().cloned();
         observed.clock = Some(self.clock());

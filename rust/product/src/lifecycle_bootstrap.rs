@@ -309,6 +309,7 @@ unsafe extern "C" fn start_management(
             })?;
             engine.start_ticker()?;
             engine.start_domain_observer();
+            engine.start_station_probe();
             let turn = config.webrtc_relay()?;
             let webrtc = config
                 .webrtc_bind_address
