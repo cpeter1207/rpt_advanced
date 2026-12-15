@@ -1,0 +1,33 @@
+[workspace]
+members = ["rust/store-maintenance"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "GPL-2.0-or-later"
+rust-version = "1.88"
+version = "0.1.0-alpha1"
+
+[package]
+name = "rpt-advanced-management"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+argon2 = "0.5"
+base64 = "0.22"
+flate2 = "1"
+httparse = "1"
+json-patch = "4"
+libc = "0.2"
+libloading = "0.8"
+ring = "0.17"
+rustix = { version = "1", features = ["fs", "net", "process", "time"] }
+rustls = { version = "=0.23.45", default-features = false, features = ["ring","std","tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+utoipa = { version = "5", features = ["uuid"] }
+uuid = { version = "1", features = ["v4","serde"] }
+zeroize = "1"

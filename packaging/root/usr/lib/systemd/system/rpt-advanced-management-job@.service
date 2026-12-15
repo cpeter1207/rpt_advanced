@@ -1,0 +1,24 @@
+[Unit]
+Description=Isolated RPT Advanced appliance job
+ConditionPathExists=/etc/rpt-advanced-management/enabled
+After=rpt-advanced-management-offline.service
+Wants=rpt-advanced-management-offline.service
+
+[Service]
+Type=exec
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+ExecStart=/usr/bin/rpt-advanced-management job
+UMask=0077
+StateDirectory=rpt-advanced-management-jobs
+StateDirectoryMode=0700
+Nice=5
+CPUWeight=25
+IOWeight=25
+ImportCredential=rpt-advanced.probe.*
+ImportCredential=rpt-advanced.cli.*
+ImportCredential=rpt-advanced.backup-key
+RuntimeMaxSec=45min
+TimeoutStopSec=20s
+KillMode=control-group

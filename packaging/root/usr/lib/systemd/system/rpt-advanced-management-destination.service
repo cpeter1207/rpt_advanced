@@ -1,0 +1,20 @@
+[Unit]
+Description=Reconcile the RPT Advanced backup destination
+ConditionPathExists=/etc/rpt-advanced-management/enabled
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rpt-advanced-management destination
+UMask=0077
+StateDirectory=rpt-advanced-management-jobs
+StateDirectoryMode=0700
+Nice=5
+CPUWeight=25
+IOWeight=25
+TimeoutStartSec=90s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target

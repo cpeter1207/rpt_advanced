@@ -1,0 +1,7 @@
+rpt-advanced-management (0.1.0~alpha1-1) trixie; urgency=medium
+
+  * Add appliance management with independent systemd jobs.
+  * Take over /usr/bin/rpt-advanced-store from the standalone controller
+    in the coordinated alpha30 package upgrade.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 13:00:00 +0000

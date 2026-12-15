@@ -1,0 +1,11 @@
+[Unit]
+Description=Check RPT Advanced appliance work and the current schedule minute
+ConditionPathExists=/etc/rpt-advanced-management/enabled
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=3s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
