@@ -21,7 +21,8 @@ mod tests;
 
 pub const SOCKET: &str = "/run/rpt-advanced-management-job.sock";
 
-fn peer(stream: impl AsFd, uid: u32) -> Result<()> {
+/// Verify the kernel-reported UID for this connection before exchanging requests.
+pub(crate) fn peer(stream: impl AsFd, uid: u32) -> Result<()> {
     rustix::net::sockopt::socket_peercred(stream)
         .ok()
         .filter(|p| p.uid.as_raw() == uid)

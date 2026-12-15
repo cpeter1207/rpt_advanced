@@ -273,6 +273,151 @@ esac"#,
 }
 
 #[test]
+fn station_probe_reports_descriptor_exhaustion() {
+    use rustix::process::{Resource::Nofile, Rlimit, getrlimit, setrlimit};
+    const CHILD: &str = "RPTADV_PROBE_LIMIT_TEST";
+    const CASE: &str = "system::tests::station_probe_reports_descriptor_exhaustion";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE, "--test-threads=1"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    // Confine the process-wide descriptor limit to this child, as in the
+    // controller's upload test. Restore it before writing coverage data.
+    fs::create_dir_all(root().join("var/lib/rpt-advanced")).unwrap();
+    let prior = getrlimit(Nofile);
+    setrlimit(
+        Nofile,
+        Rlimit {
+            current: Some(0),
+            ..prior
+        },
+    )
+    .unwrap();
+    let result = probe::observe();
+    setrlimit(Nofile, prior).unwrap();
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EMFILE));
+}
+
+#[test]
+fn station_probe_does_not_require_https_or_fall_back_to_it() {
+    use std::io::Read;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn expect(stream: &mut UnixStream, expected: Value) {
+        let mut size = [0; 4];
+        stream.read_exact(&mut size).unwrap();
+        let length = u32::from_be_bytes(size);
+        assert!((1..=1024).contains(&length));
+        let mut data = vec![0; length as usize];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), expected);
+    }
+
+    fn frame(data: &str) -> Vec<u8> {
+        [
+            (data.len() as u32).to_be_bytes().as_slice(),
+            data.as_bytes(),
+        ]
+        .concat()
+    }
+
+    controller();
+    for name in [
+        "etc/rpt-advanced-management",
+        "var/lib/rpt-advanced",
+        "run/rpt-advanced",
+    ] {
+        fs::create_dir_all(root().join(name)).unwrap();
+    }
+    put("etc/rpt-advanced-management/station-probe", "");
+    // The old endpoint returns a valid revision throughout. Losing the
+    // explicitly selected transport must never authorize the old one.
+    assert_eq!(active_revision(), Err(UNAVAILABLE));
+    let listener = UnixListener::bind(root().join("run/rpt-advanced/station-probe.sock")).unwrap();
+    let hello = frame(r#"{"version":1}"#);
+    let revision = Uuid::parse_str(REV).unwrap();
+    let live = frame(&json!({"ready":true,"active_revision":revision}).to_string());
+    for (negotiation, response, expected) in [
+        (frame(r#"{"version":2}"#), None, Err(UNAVAILABLE)),
+        (
+            frame(r#"{"version":1,"version":1}"#),
+            None,
+            Err(UNAVAILABLE),
+        ),
+        (vec![0, 0, 0, 0], None, Err(UNAVAILABLE)),
+        (vec![0, 0, 4, 1], None, Err(UNAVAILABLE)),
+        (hello.clone(), Some(vec![0, 0, 0, 5, 1]), Err(UNAVAILABLE)),
+        (
+            hello.clone(),
+            Some(frame(r#"{"ready":false,"active_revision":null}"#)),
+            Err(UNAVAILABLE),
+        ),
+        (
+            hello.clone(),
+            Some(frame(r#"{"ready":true,"active_revision":null}"#)),
+            Err(UNAVAILABLE),
+        ),
+        (
+            hello.clone(),
+            Some(frame(
+                &json!({"ready":false,"active_revision":revision}).to_string(),
+            )),
+            Err(UNAVAILABLE),
+        ),
+        (
+            hello.clone(),
+            Some(frame(
+                &json!({"ready":true,"active_revision":Uuid::nil()}).to_string(),
+            )),
+            Err(UNAVAILABLE),
+        ),
+        (
+            hello.clone(),
+            Some(frame(r#"{"ready":true,"active_revision":"bad"}"#)),
+            Err(UNAVAILABLE),
+        ),
+        (
+            hello.clone(),
+            Some(frame(
+                r#"{"ready":false,"ready":true,"active_revision":null}"#,
+            )),
+            Err(UNAVAILABLE),
+        ),
+        (hello, Some(live), Ok(revision)),
+    ] {
+        let server = listener.try_clone().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut sock, _) = server.accept().unwrap();
+            expect(&mut sock, json!({"versions":[1]}));
+            sock.write_all(&negotiation).unwrap();
+            if let Some(bytes) = response {
+                expect(&mut sock, json!({"op":"health"}));
+                for chunk in bytes.chunks(3) {
+                    sock.write_all(chunk).unwrap();
+                }
+            }
+        });
+        assert_eq!(active_revision(), expected);
+        worker.join().unwrap();
+    }
+    assert!(!root().join("log").exists());
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        expect(&mut sock, json!({"versions":[1]}));
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut byte = [0];
+        assert_eq!(sock.read(&mut byte).unwrap(), 0);
+    });
+    assert_eq!(active_revision(), Err(UNAVAILABLE));
+    server.join().unwrap();
+}
+
+#[test]
 fn restricted_health_and_restart_require_a_different_invocation() {
     controller();
     let request = Uuid::new_v4();

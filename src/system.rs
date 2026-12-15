@@ -14,6 +14,7 @@ use std::{
 use uuid::Uuid;
 
 mod packages;
+mod probe;
 pub use packages::{inventory, validate};
 
 #[cfg(test)]
@@ -159,6 +160,12 @@ fn health(role: &str) -> Result<Value> {
 
 /// Return a live revision only when the restricted controller probe is ready.
 pub fn active_revision() -> Result<Uuid> {
+    if path("etc/rpt-advanced-management/station-probe")
+        .try_exists()
+        .map_err(|_| UNAVAILABLE)?
+    {
+        return probe::observe().map_err(|_| UNAVAILABLE);
+    }
     let state = health("probe")?;
     if state["ready"] != true {
         return Err(UNAVAILABLE);

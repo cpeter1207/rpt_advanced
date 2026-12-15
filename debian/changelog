@@ -1,3 +1,10 @@
+rpt-advanced-management (0.1.0~alpha3-1) trixie; urgency=medium
+
+  * Support the standalone station's authenticated local readiness probe.
+    Preserve the existing HTTPS probe until appliance provisioning opts in.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 20:29:00 +0000
+
 rpt-advanced-management (0.1.0~alpha2-1) trixie; urgency=medium
 
   * Wait for the dispatch timer to release the ledger during HTTPS startup.

@@ -72,6 +72,29 @@ Move the source, tests and Debian ownership of `/usr/bin/rpt-advanced-store` to 
 
 Add a read-only verification mode to the standalone tool for pre-stop graph and key checks, then repeat authoritative checks after acquiring the writer lease. Retain the controller's ordinary-writer admission guard for incomplete restore reservations. After power loss, the recovery unit retries with the same operation identity, staged source and destination fingerprints. An unresolved reservation blocks normal writes and reports recovery required. For replacement-media recovery, document an authenticated local-admin CLI procedure to export the store UUID and both sets of keys to a passphrase-encrypted offline recovery file and import them into protected service credentials before first activation. Recovering external backup data requires that separate recovery file.
 
+### Observing a station while its public API restarts
+
+On a standalone image with the controller's ADR 0047 provider, the privileged
+job and recovery workers can read readiness and the active revision directly.
+Provision the station first. Select the local transport with the root-owned
+`/etc/rpt-advanced-management/station-probe` marker only after verifying
+the provider. Without that marker the worker uses its restricted HTTPS probe.
+Keep the setting stable for the duration of an operation.
+
+Use the fixed Unix stream at `/run/rpt-advanced/station-probe.sock`. The
+station checks the root peer. The worker checks the station UID against its
+systemd state directory before writing. Negotiate v1, then send only the
+health operation. Use a single one-second deadline, four-byte big-endian
+lengths and at most 1,024 bytes per frame. Reject malformed, incomplete,
+unready and untrusted replies. Retry a transient failure on the same
+transport within the existing readiness budget. Keep both systemd
+invocation checks around restart confirmation.
+
+This socket grants no configuration access. Conditional activation of a
+pending restore still requires the existing separately authorized request
+until a station recovery interface is qualified. Before a provider downgrade,
+verify the restricted HTTPS route and remove the marker.
+
 ## Backup destination
 
 Management exposes and owns the destination configuration, status and switch receipts. All providers use one fixed directory, `/mnt/rpt-advanced-backups`. The default is a systemd bind mount of a private on-appliance backup directory. One external target can replace it at any time. Keep the mountpoint underlay unwritable to backup workers so a failed mount yields an explicit failure instead of writing files onto the SD card unintentionally.
