@@ -37,6 +37,28 @@ fn receipt(boot: &str, request: &str, phase: Phase, time: u64) -> Value {
 }
 
 #[test]
+fn station_recovery_reserves_only_local_apply_receipts() {
+    let (_root, store) = Store::new();
+    let guard = store.try_edit().unwrap();
+    let boot = BOOT.parse().unwrap();
+    let request = REQUEST.parse().unwrap();
+    let actor = station_recovery::actor(boot);
+    assert!(ServiceId::new(&actor).is_ok());
+    assert_eq!(
+        station_recovery::http_actor(&actor, boot),
+        Err(Fault::Forbidden)
+    );
+    assert_eq!(station_recovery::http_actor("cli", boot), Ok("cli"));
+    let row = receipt(BOOT, REQUEST, Phase::Completed, now().unwrap());
+    let bytes = serde_json::to_vec(&json!({"format_version":1,"requests":[row]})).unwrap();
+    guard.replace_operations(None, &bytes, MAX_BYTES).unwrap();
+    let mut ledger = Ledger::read(&guard, boot).unwrap();
+    assert_eq!(ledger.station_receipt(boot, request), Err(Fault::Missing));
+    ledger.rows.get_mut(&(boot, request)).unwrap().actor = actor;
+    assert_eq!(ledger.station_receipt(boot, request), Err(Fault::Missing));
+}
+
+#[test]
 fn host_operations_distinguish_lock_contention_from_storage_failure() {
     let (root, files) = Store::new();
     let headers = HeaderMap::new();

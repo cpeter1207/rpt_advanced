@@ -80,6 +80,10 @@ linked executable client. The `rpt-advanced-management` package owns
 `/usr/bin/rpt-advanced-store`, encrypted backups and offline restore jobs.
 The controller continues to serve apply, reload and historical receipts.
 See [ADR 0045](decisions/0045-modular-json-and-hal-management.md#appliance-management-clients).
+An optional, separately authorized Unix channel lets the root worker
+activate a pending selection through that same station writer and reconcile
+the result by operation identity. See
+[ADR 0048](decisions/0048-private-station-recovery.md).
 State retains explicit bounded recovery manifests at
 its existing commit point, and normal transactions preserve those roots.
 Maintenance never copies delivered key material or marks a runtime active.

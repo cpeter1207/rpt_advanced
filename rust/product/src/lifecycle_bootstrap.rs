@@ -309,7 +309,6 @@ unsafe extern "C" fn start_management(
             })?;
             engine.start_ticker()?;
             engine.start_domain_observer();
-            engine.start_station_probe();
             let turn = config.webrtc_relay()?;
             let webrtc = config
                 .webrtc_bind_address
@@ -342,6 +341,7 @@ unsafe extern "C" fn start_management(
                 Coordinator::for_service(store, key, runtime, ProfileInputs::installed())
             }
             .map_err(|_| RuntimeError::Preparation)?;
+            engine.start_station_channels(coordinator.station_writer());
             let recorded_announcements = coordinator.announcement_publisher();
             engine.run(move |host| {
                 host.install_voice_announcement_publisher(recorded_announcements);
