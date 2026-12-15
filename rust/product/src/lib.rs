@@ -54,6 +54,8 @@ pub mod site;
 #[cfg(test)]
 #[path = "site/iio_tests.rs"]
 mod site_iio_tests;
+#[cfg(target_os = "linux")]
+mod station_ipc;
 pub(crate) mod status_meter;
 pub(crate) mod status_post;
 #[cfg(target_os = "linux")]

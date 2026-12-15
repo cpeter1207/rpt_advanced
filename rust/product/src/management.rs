@@ -179,6 +179,14 @@ pub struct Observed {
     pub owners: BTreeMap<Id, u64>,
 }
 
+/// Minimal state from one live observation, shared by the mTLS and local station probes.
+pub(crate) fn probe_status(status_ready: bool, active_revision: Option<String>) -> Value {
+    json!({
+        "ready": status_ready && active_revision.is_some(),
+        "active_revision": active_revision,
+    })
+}
+
 /// Actual owner token and action policy from the existing lifecycle/dispatcher.
 pub struct OperationOwner {
     /// Real active target, including its site or port authority.
@@ -1969,10 +1977,9 @@ impl<R: Runtime> Coordinator<R> {
                 send_error(Fault::Accept)
             } else {
                 let live = self.runtime.observed();
-                let ready = live.status_ready && live.active_revision.is_some();
                 let body = json!({
                     "_links": self.api.links(rel, &route.profile),
-                    "status": {"ready": ready, "active_revision": live.active_revision},
+                    "status": probe_status(live.status_ready, live.active_revision),
                 });
                 validated_response(req.target.as_str(), "", body, route, media)
             };

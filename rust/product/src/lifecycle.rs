@@ -1031,6 +1031,8 @@ impl Engine {
         let started = Instant::now();
         let defer = |reason| self.stop_pending(reason, started);
         self.accepting.store(false, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        self.management_state.probe_shutdown.notify_one();
         // Callbacks outlive control admission while site safe-output and device
         // retirement are pending. Latch their independent TX gate before joining.
         #[cfg(target_os = "linux")]

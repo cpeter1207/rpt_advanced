@@ -86,6 +86,12 @@ Maintenance never copies delivered key material or marks a runtime active.
 
 ## Controller status publication
 
+The standalone station can answer a root worker's readiness check on a
+private Unix stream independently of the HTTP request queue. Both probes
+use the same live revision and readiness projection. The opt-in listener
+owns no command, store, subscription or radio authority. See
+[ADR 0047](decisions/0047-private-station-probe.md).
+
 The [status-stream design](../../docs/superpowers/specs/2026-11-25-controller-status-stream-design.md)
 extends the management surface in [ADR 0045](decisions/0045-modular-json-and-hal-management.md).
 Product projects public observations into a shared capture for HAL GET and
