@@ -65,6 +65,8 @@ fn maintenance_descriptor_inspects_the_store_and_releases_borrowed_output() {
     assert_eq!(selected["status"], "complete");
     assert_eq!(selected["maintenance"]["status"], "none");
     assert_eq!(selected["required_key_ids"], json!([]));
+    assert_eq!(selected["desired_revision"], "first");
+    assert_eq!(selected["last_known_good_revision"], "first");
     let state_sha256: ContentHash = selected["state_sha256"].as_str().unwrap().parse().unwrap();
     assert_eq!(state_sha256, hash(&state));
     let _: ContentHash = selected["working_sha256"]
@@ -72,6 +74,19 @@ fn maintenance_descriptor_inspects_the_store_and_releases_borrowed_output() {
         .unwrap()
         .parse()
         .unwrap();
+    let absent_key = rptadv_peer_support::working_files::transaction::new_identity()
+        .unwrap()
+        .to_string();
+    for (store, error) in [(SITE, "wrong_store"), (STORE, "secrets_unavailable")] {
+        let verification = serde_json::to_vec(&json!({
+            "store_root": &fixture.0, "store_uuid": store, "write_key_id": absent_key,
+        }))
+        .unwrap();
+        assert_eq!(
+            call(8, &verification),
+            (-1, json!({"status":"failed", "error":error})),
+        );
+    }
 
     // The same descriptor also supports a caller that only needs the result code.
     let status = unsafe {
@@ -133,6 +148,67 @@ fn maintenance_descriptor_inspects_the_store_and_releases_borrowed_output() {
     assert_eq!(call(2, &gc), (0, completed));
     assert_eq!(inspect()["maintenance"]["status"], "completed");
     assert_eq!(fs::read(selector).unwrap(), state);
+}
+
+#[test]
+fn verifies_staged_restore_without_taking_the_writer_lease() {
+    use crate::configuration_transaction::maintenance::execute_test_request;
+
+    if fix1_keys(concat!(
+        "configuration_transaction::tests::private::maintenance::",
+        "verifies_staged_restore_without_taking_the_writer_lease"
+    )) {
+        return;
+    }
+    let (source, store) = fix1_private();
+    let selector = source.0.join("state.json");
+    let original = fs::read(&selector).unwrap();
+    let mut request = json!({"store_root":source.0,"store_uuid":STORE,"write_key_id":"example"});
+    let verify = |request: &Value| execute_test_request(8, request, None);
+
+    assert_eq!(store.try_writer_lease().unwrap_err(), CaptureError::Busy);
+    let verified = verify(&request).unwrap();
+    assert_eq!(verified["desired_revision"], "first");
+    assert_eq!(verified["last_known_good_revision"], "first");
+    assert_eq!(verified["required_key_ids"], json!(["example"]));
+    request["write_key_id"] = json!("alternate");
+    assert_eq!(verify(&request), Err(MaintenanceError::SecretsUnavailable));
+    request["write_key_id"] = json!("example");
+
+    let guard = store.try_edit().unwrap();
+    assert_eq!(verify(&request), Err(MaintenanceError::Conflict));
+    drop(guard);
+    request["write_key_id"] = json!("absent");
+    assert_eq!(verify(&request), Err(MaintenanceError::SecretsUnavailable));
+    request["write_key_id"] = json!("not/a/key");
+    assert_eq!(verify(&request), Err(MaintenanceError::InvalidGraph));
+    request.as_object_mut().unwrap().remove("write_key_id");
+    assert_eq!(verify(&request), Err(MaintenanceError::InvalidGraph));
+    request["write_key_id"] = json!("example");
+    request["store_uuid"] = json!(SITE);
+    assert_eq!(verify(&request), Err(MaintenanceError::WrongStore));
+
+    request["store_uuid"] = json!(STORE);
+    let nonexistent = source.0.join("absent");
+    request["store_root"] = json!(nonexistent);
+    assert_eq!(verify(&request), Err(MaintenanceError::InvalidGraph));
+    assert!(!nonexistent.exists());
+    request["store_root"] = json!(source.0);
+
+    let held_selector = source.0.join("held-selector");
+    fs::rename(&selector, &held_selector).unwrap();
+    assert_eq!(verify(&request), Err(MaintenanceError::InvalidGraph));
+    assert!(!selector.exists());
+    fs::rename(held_selector, &selector).unwrap();
+
+    let keys = PathBuf::from(std::env::var_os("CREDENTIALS_DIRECTORY").unwrap());
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+    let credentials = keys.join("rpt-advanced.aead.example");
+    fs::rename(&credentials, keys.join("withheld")).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(verify(&request), Err(MaintenanceError::SecretsUnavailable));
+    assert_eq!(fs::read(selector).unwrap(), original);
+    assert!(!source.0.join("maintenance.json").exists());
 }
 
 const TEST: &str = "configuration_transaction::tests::private::maintenance::retained_rotation_and_backup_use_real_keys_and_atomic_selectors";

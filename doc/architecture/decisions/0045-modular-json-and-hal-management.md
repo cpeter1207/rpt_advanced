@@ -176,6 +176,16 @@ Read-only backup captures consistent selected immutable bytes under the edit
 guard. Writing/deletion additionally requires the separately opened, same-root
 exclusive directory WriterLease held for the complete offline session.
 
+The version 1 maintenance descriptor also accepts operation 8 for read-only
+restore preflight. The staged selector must match the trusted store UUID.
+Verify the graph and required credentials, including the configured write
+key, under its edit guard. This check grants no authority to write. Restore
+repeats source and destination checks with the destination writer lease.
+Inspection, backup and preflight report the desired and last-known-good
+revisions from the same captured state as the digest. The descriptor
+layout and Product SONAME stay unchanged. Callers using operation 8 need
+`librptadv-product3` from 0.1.0~alpha29-1 or later.
+
 The service checks ordinary writer admission against its provisioned store UUID
 under the edit guard. A pending or invalid maintenance receipt leaves a fresh
 startup read-only with transmit inhibited and releases its attempted writer
@@ -327,6 +337,24 @@ and CSRF checks and authentication callbacks. This leaves the app, API and
 status stream on one browser origin in either deployment. WebRTC signaling
 uses that path. The media and data association retains the separate transport
 defined by ADR 0046.
+
+## Appliance management clients
+
+The dedicated `appliance-management-probe` TLS identity can read only
+`GET /api/v1/health/`. Check the pinned identity before delegated browser
+or machine authorization. Return live readiness and the active revision from
+one observation without inspecting storage or registering user activity.
+Readiness requires an active revision, a runtime accepting work, no reload
+in progress and no management inhibit. Historical activation alone cannot
+establish readiness. The backup worker must match this active revision to
+both revisions in the captured selector.
+
+The accounts service checks the management UID on a separate read-only Unix
+socket. It binds the appliance's configured issuer and Dex PAM subject to
+the current Linux account and its stable UUID. Both global `web_console`
+and `system_administration` grants are required. The API checks each request
+and the worker rechecks authorization before dispatching a manual operation.
+The controller admin socket remains private to its original caller.
 
 ## Shared station equipment
 

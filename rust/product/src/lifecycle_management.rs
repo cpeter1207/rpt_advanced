@@ -98,18 +98,20 @@ impl Engine {
     }
 
     pub(crate) fn modular_observed(&self) -> Observed {
-        let mut observed = self
+        // Confirmation publishes the active revision and opens the gate under
+        // this lock. Read them together before calling the host clock.
+        let state = self
             .management_state
             .state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .1
-            .clone();
-        observed.status_edges = self.management_state.status_edges.get().cloned();
-        observed.clock = Some(self.clock());
+            .unwrap_or_else(|e| e.into_inner());
+        let mut observed = state.1.clone();
         observed.status_ready = self.accepting.load(Ordering::Acquire)
             && !self.reloading.load(Ordering::Acquire)
             && !self.management_state.gate.load(Ordering::Acquire);
+        drop(state);
+        observed.status_edges = self.management_state.status_edges.get().cloned();
+        observed.clock = Some(self.clock());
         if !observed.status_ready {
             observed.domain = Arc::new(crate::management::live::Domain {
                 site_resources: observed.domain.site_resources.clone(),

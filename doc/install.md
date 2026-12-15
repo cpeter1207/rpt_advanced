@@ -150,6 +150,37 @@ both headers on routes that do not require the assertion. Keep OIDC
 credentials and sessions at the proxy. The controller retains the pair only
 as internal request identity. Ordinary management requests omit both headers.
 
+## Prepare for appliance management
+
+These interfaces are optional on a standalone controller. Existing installs
+keep their current store helper, API and access settings until the separate
+management package is installed.
+
+* For read-only health checks, add a client to the service JSON with
+  `"identity": "appliance-management-probe"` and its own pinned
+  `leaf_certificate`. Leave `browser_principal_proxy` false. Use a distinct
+  client certificate and keep its private key with the worker. A verified
+  HTTPS GET to `/api/v1/health/` returns HAL links, `status.ready` and
+  `status.active_revision`. Check both values before declaring a restart
+  or restore successful. An HTTP 200 alone is insufficient.
+* Once the dedicated `rpt-advanced-management` service account exists,
+  set `RPT_ADVANCED_MANAGEMENT_ISSUER` in `/etc/rpt_advanced/accounts.env`
+  to the exact HTTPS issuer of the appliance Dex service. Restart
+  `rpt-advanced-accounts.service` to enable its read-only
+  `/run/rpt-advanced-accounts/management.sock`. The service accepts only
+  the dedicated UID. A browser user needs both the global `web_console`
+  and `system_administration` grants. Other accounts and the controller's
+  administrative socket retain their existing permissions.
+* Before stopping the controller for a restore, run
+  `rpt-advanced-store verify-restore BACKUP UUID KEY_ID` with the store
+  credentials available. Use the locally staged native backup directory,
+  the appliance's trusted UUID and the configured write key ID. A successful
+  check reports the captured `desired_revision`, `last_known_good_revision`
+  (possibly null), state digest, artifact count and required key IDs.
+  `inspect` and `backup` return the same summary. Resolve missing keys,
+  a wrong store or invalid data before downtime. The check leaves the
+  store unchanged and the normal offline restore checks still apply.
+
 ## Check the radio
 
 1. Leave links disconnected during the local test.

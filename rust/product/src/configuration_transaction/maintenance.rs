@@ -32,6 +32,8 @@ pub(super) fn serialize_receipt_fixture(value: &serde_json::Value) -> Option<Vec
 pub enum MaintenanceError {
     /// A selected or registered graph cannot be established.
     InvalidGraph,
+    /// The verified backup belongs to a different store.
+    WrongStore,
     /// A selector, artifact or exclusive writer proof no longer matches.
     Conflict,
     /// A corresponding delivered key is unavailable or cannot authenticate.
@@ -722,6 +724,18 @@ impl<'a, 's> Maintenance<'a, 's> {
     pub fn capture(&self) -> Result<Backup, MaintenanceError> {
         let selected = self.tx.inspect().map_err(MaintenanceError::from)?;
         self.capture_selected(selected)
+    }
+
+    /// Authenticate a staged source and check the delivered write key before downtime.
+    fn verify_restore_source(&self, key: &KeyId) -> Result<Backup, MaintenanceError> {
+        let selected = self.tx.inspect().map_err(MaintenanceError::from)?;
+        if selected.state.store != self.store {
+            return Err(MaintenanceError::WrongStore);
+        }
+        let backup = self.capture_selected(selected)?;
+        backup.check_role_key(&backup.state.desired, key)?;
+        load_systemd_key(key).map_err(|_| MaintenanceError::SecretsUnavailable)?;
+        Ok(backup)
     }
     fn capture_selected(&self, selected: Selected) -> Result<Backup, MaintenanceError> {
         // Inspection warnings here concern the selector, manifests, journal and private records.

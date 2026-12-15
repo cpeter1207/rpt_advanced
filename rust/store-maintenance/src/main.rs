@@ -76,6 +76,10 @@ fn request(args: &[String]) -> Result<(u32, Vec<u8>), ()> {
             value["working_sha256"] = json!(args[6]);
             4
         }
+        ("verify-restore", 4) => {
+            value["write_key_id"] = json!(args[3]);
+            8
+        }
         ("rotate", 6) => {
             value["write_key_id"] = json!(args[3]);
             value["new_key_id"] = json!(args[4]);
@@ -163,7 +167,7 @@ fn dispatch(args: &[String], path: &Path) -> ExitCode {
         Ok(false) => ExitCode::FAILURE,
         Err(()) => {
             eprintln!(
-                "Protected-store command unavailable or invalid. Use init ROOT UUID KEY_ID; inspect ROOT UUID; gc ROOT UUID STATE; backup ROOT UUID DEST; restore ROOT UUID BACKUP KEY_ID STATE_OR_none WORKING_OR_empty; rotate ROOT UUID OLD_KEY_ID NEW_KEY_ID STATE; retain ROOT UUID STATE KEY_ID ROOTS_JSON."
+                "Protected-store command unavailable or invalid. Use init ROOT UUID KEY_ID; inspect ROOT UUID; gc ROOT UUID STATE; backup ROOT UUID DEST; verify-restore BACKUP UUID KEY_ID; restore ROOT UUID BACKUP KEY_ID STATE_OR_none WORKING_OR_empty; rotate ROOT UUID OLD_KEY_ID NEW_KEY_ID STATE; retain ROOT UUID STATE KEY_ID ROOTS_JSON."
             );
             ExitCode::FAILURE
         }
@@ -273,6 +277,11 @@ mod tests {
                 json!({"other_root":"backup","write_key_id":"key","expected_state_sha256":"state","working_sha256":"working"}),
             ),
             (
+                &["verify-restore", "store", "id", "key"],
+                8,
+                json!({"write_key_id":"key"}),
+            ),
+            (
                 &["rotate", "store", "id", "current", "next", "state"],
                 5,
                 json!({"write_key_id":"current","new_key_id":"next","expected_state_sha256":"state"}),
@@ -301,6 +310,8 @@ mod tests {
             &["inspect", "store"][..],
             &["unsupported", "store", "id"],
             &["inspect", "store", "id", "extra"],
+            &["verify-restore", "store", "id"],
+            &["verify-restore", "store", "id", "key", "extra"],
             &["retain", "store", "id", "state", "key", "["],
         ] {
             let args = words.iter().map(|word| (*word).into()).collect::<Vec<_>>();

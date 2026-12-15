@@ -31,6 +31,8 @@ def check_first_store(run, root: Path) -> None:
 
     selected = run("inspect", str(destination), STORE)
     assert selected["state_sha256"] == hashlib.sha256(original).hexdigest()
+    assert selected["desired_revision"] == revision
+    assert selected["last_known_good_revision"] is None
     assert selected["working_sha256"] == state["clean_working_sha256"]
     assert selected["maintenance"]["status"] == "none"
     reference = state["desired"]
@@ -99,6 +101,10 @@ def main() -> None:
         state = json.loads(original_state)
         assert state["store_uuid"] == STORE
         assert initial["state_sha256"] == hashlib.sha256(original_state).hexdigest()
+        assert initial["desired_revision"] == state["desired"]["revision"]
+        assert (
+            initial["last_known_good_revision"] == state["last_known_good"]["revision"]
+        )
         check_first_store(run, root)
         manifest_path = Path("manifests") / (state["desired"]["manifest"] + ".json")
         manifest = json.loads((source / manifest_path).read_bytes())
@@ -113,7 +119,10 @@ def main() -> None:
         try:
             fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             run("inspect", str(source), STORE)
-            run("backup", str(source), STORE, str(backup))
+            captured = run("backup", str(source), STORE, str(backup))
+            fields = ("state_sha256", "desired_revision", "last_known_good_revision")
+            for field in fields:
+                assert captured[field] == initial[field]
             run("gc", str(source), STORE, initial["state_sha256"], success=False)
             assert (source / "state.json").read_bytes() == original_state
         finally:
@@ -122,6 +131,14 @@ def main() -> None:
         for relative in [manifest_path, *objects]:
             assert (backup / relative).read_bytes() == (source / relative).read_bytes()
         assert not (backup / "keys").exists()
+        assert run("verify-restore", str(backup), STORE, "old") == captured
+        wrong_store = "31271e86-b1d8-490a-b576-008d69fa0429"
+        mismatch = run("verify-restore", str(backup), wrong_store, "old", success=False)
+        assert mismatch["error"] == "wrong_store"
+        missing_key = run("verify-restore", str(backup), STORE, "absent", success=False)
+        assert missing_key["error"] == "secrets_unavailable"
+        assert (backup / "state.json").read_bytes() == original_state
+        assert not (backup / "maintenance.json").exists()
         run(
             "retain",
             str(source),

@@ -32,6 +32,7 @@ pub extern "C" fn rptadv_product_store_maintenance_descriptor_v1()
 fn error_name(error: MaintenanceError) -> &'static str {
     match error {
         MaintenanceError::InvalidGraph => "invalid_graph",
+        MaintenanceError::WrongStore => "wrong_store",
         MaintenanceError::Conflict => "conflict",
         MaintenanceError::SecretsUnavailable => "secrets_unavailable",
         MaintenanceError::ExternalEdit => "external_edit",
@@ -93,14 +94,15 @@ fn expected(value: &Value) -> Result<Option<ContentHash>, MaintenanceError> {
     }
 }
 pub(super) fn summary(backup: &Backup) -> Value {
-    let digest: String = backup
-        .digest()
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    json!({"status":"complete","state_sha256":digest,"artifacts":backup.artifacts().count(),
-        "required_key_ids":backup.required_keys().iter().map(KeyId::as_str).collect::<Vec<_>>()})
+    let state = backup.state();
+    json!({
+        "status":"complete",
+        "state_sha256":record::hex(backup.digest()),
+        "artifacts":backup.artifacts().count(),
+        "required_key_ids":backup.required_keys().iter().map(KeyId::as_str).collect::<Vec<_>>(),
+        "desired_revision":state.desired.revision.as_str(),
+        "last_known_good_revision":state.last_known_good.as_ref().map(|r| r.revision.as_str()),
+    })
 }
 fn snapshot(path: &Path, store: ResourceId) -> Result<Backup, MaintenanceError> {
     let owner = WorkingFiles::open(path).map_err(|_| MaintenanceError::InvalidGraph)?;
@@ -471,6 +473,14 @@ pub(crate) fn execute(
             Ok(
                 json!({"status":"complete","revision":restored.desired.revision.as_str(),"activation":"pending"}),
             )
+        }
+        8 => {
+            let key = KeyId::new(text(value, "write_key_id")?)
+                .map_err(|_| MaintenanceError::InvalidGraph)?;
+            let owner = WorkingFiles::open(root).map_err(|_| MaintenanceError::InvalidGraph)?;
+            let guard = owner.try_edit().map_err(|_| MaintenanceError::Conflict)?;
+            let backup = Maintenance::new(&guard, store, LIMITS).verify_restore_source(&key)?;
+            Ok(summary(&backup))
         }
         2 | 5 | 6 => {
             enum Operation {

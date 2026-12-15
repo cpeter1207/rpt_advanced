@@ -30,7 +30,7 @@ issue() {
 }
 issue server backend serverAuth 2
 issue other-server backend serverAuth 2
-for client in cli nginx apache unlisted; do issue "$client" client clientAuth 1; done
+for client in cli nginx apache unlisted appliance-management-probe; do issue "$client" client clientAuth 1; done
 issue expired client clientAuth expired
 issue wrong client serverAuth 1
 issue stranger foreign clientAuth 1

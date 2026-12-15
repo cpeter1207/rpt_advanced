@@ -1,6 +1,10 @@
 """Isolated account-helper privilege and lifecycle checks."""
 
+import base64
 import importlib.util
+import json
+import os
+import socket
 import tempfile
 import unittest
 from io import BytesIO
@@ -14,6 +18,12 @@ SPEC = importlib.util.spec_from_file_location(
 )
 ACCOUNTS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ACCOUNTS)
+
+
+def dex_subject(principal, connector=b"pam"):
+    user_id = (principal + "@rpt-advanced.invalid").encode("ascii")
+    wire = bytes((10, len(user_id))) + user_id + bytes((18, len(connector))) + connector
+    return base64.urlsafe_b64encode(wire).rstrip(b"=").decode("ascii")
 
 
 class ManagedAccounts(unittest.TestCase):
@@ -632,6 +642,167 @@ class ManagedAccounts(unittest.TestCase):
                 with self.assertRaises(ACCOUNTS.AccountError):
                     self.accounts.perform({"op": "user-delete", "username": name})
             runner.assert_not_called()
+
+    def test_management_authorization_rechecks_the_current_unscoped_grants(self):
+        issuer = "https://accounts.example/oidc"
+        account_id = "2d76665b-2362-4951-ac1f-864480adecfe"
+        role_id = "51c435a5-6d25-4061-b781-da94b450c6ca"
+        marker = "managed fixture"
+        self.users["operator"] = SimpleNamespace(
+            pw_uid=1001, pw_gid=1001, pw_gecos=marker
+        )
+        rows = self.accounts.roster()
+        account = ACCOUNTS.entry(1001, marker=marker, identity=account_id)
+        account["roles"] = [role_id]
+        rows["users"]["operator"] = account
+        request = {
+            "op": "authorize",
+            "issuer": issuer,
+            "subject": (
+                "CkJvcGVyYXRvcisyZDc2NjY1Yi0yMzYyLTQ5NTEtYWMxZi04NjQ0"
+                "ODBhZGVjZmVAcnB0LWFkdmFuY2VkLmludmFsaWQSA3BhbQ"
+            ),
+            "principal": f"operator+{account_id}",
+        }
+        web = {"permission": "web_console"}
+        system = {"permission": "system_administration"}
+        for enabled, grants, authorized in (
+            (True, [web, system], True),
+            (True, [web], False),
+            (True, [system], False),
+            (True, [{**web, "port": role_id}, system], False),
+            (True, [web, {**system, "port": role_id}], False),
+            (False, [web, system], False),
+        ):
+            with self.subTest(enabled=enabled, grants=grants):
+                account["enabled"] = enabled
+                rows["roles"][role_id] = {"name": "Appliance access", "grants": grants}
+                self.accounts.save(rows)
+                original = self.accounts.path.read_bytes()
+                if authorized:
+                    self.assertEqual(
+                        self.accounts.authorize_management(request, issuer),
+                        {"account_id": account_id},
+                    )
+                else:
+                    with self.assertRaisesRegex(ACCOUNTS.AccountError, "^protected$"):
+                        self.accounts.authorize_management(request, issuer)
+                self.assertEqual(self.accounts.path.read_bytes(), original)
+
+    def test_management_authorization_rejects_unbound_and_malformed_claims(self):
+        issuer = "https://accounts.example/oidc"
+        owner = self.accounts.perform({"op": "get", "username": "owner"})["account_id"]
+        request = {
+            "op": "authorize",
+            "issuer": issuer,
+            "subject": dex_subject(f"owner+{owner}"),
+            "principal": f"owner+{owner}",
+        }
+        retired = "owner+2d76665b-2362-4951-ac1f-864480adecfe"
+        unknown = f"ordinary+{owner}"
+        for changes, error in (
+            ({"op": "policy-delete"}, "invalid"),
+            ({"username": "owner"}, "invalid"),
+            ({"issuer": "https://wrong.example"}, "protected"),
+            ({"subject": ""}, "invalid"),
+            ({"subject": None}, "invalid"),
+            ({"subject": "not a subject"}, "invalid"),
+            ({"subject": "\N{LATIN SMALL LETTER E WITH ACUTE}"}, "invalid"),
+            ({"subject": "x" * 256}, "invalid"),
+            ({"subject": "opaque-subject"}, "protected"),
+            ({"subject": dex_subject(f"ordinary+{owner}")}, "protected"),
+            ({"subject": dex_subject(f"owner+{owner}", b"local")}, "protected"),
+            ({"principal": None}, "invalid"),
+            ({"principal": "owner"}, "invalid"),
+            ({"principal": "owner+2D76665B-2362-4951-AC1F-864480ADECFE"}, "invalid"),
+            ({"principal": retired, "subject": dex_subject(retired)}, "protected"),
+            ({"principal": unknown, "subject": dex_subject(unknown)}, "protected"),
+        ):
+            with (
+                self.subTest(changes=changes),
+                self.assertRaisesRegex(ACCOUNTS.AccountError, f"^{error}$"),
+            ):
+                self.accounts.authorize_management({**request, **changes}, issuer)
+
+    def test_management_authorization_does_not_bootstrap_the_roster(self):
+        issuer = "https://accounts.example/oidc"
+        principal = "owner+2d76665b-2362-4951-ac1f-864480adecfe"
+        request = {
+            "op": "authorize",
+            "issuer": issuer,
+            "subject": dex_subject(principal),
+            "principal": principal,
+        }
+        with self.assertRaisesRegex(ACCOUNTS.AccountError, "^unavailable$"):
+            self.accounts.authorize_management(request, issuer)
+        self.assertFalse(self.accounts.path.exists())
+
+    def test_management_socket_is_optional_and_checks_the_dedicated_peer_uid(self):
+        issuer = "https://accounts.example/oidc"
+        issuer_env = "RPT_ADVANCED_MANAGEMENT_ISSUER"
+        socket_path = self.accounts.directory / "management.sock"
+        caller_uid = os.getuid() or 998
+        caller = SimpleNamespace(pw_uid=caller_uid, pw_gid=os.getgid())
+
+        def listener():
+            return ACCOUNTS.management_server(
+                self.accounts.directory, self.accounts, pam_uid=997, controller_uid=996
+            )
+
+        owner_id = self.accounts.perform({"op": "get", "username": "owner"})[
+            "account_id"
+        ]
+        principal = f"owner+{owner_id}"
+        request = {
+            "op": "authorize",
+            "issuer": issuer,
+            "subject": dex_subject(principal),
+            "principal": principal,
+        }
+        self.addCleanup(socket_path.unlink, missing_ok=True)
+        with patch.dict(os.environ, {issuer_env: issuer}):
+            self.assertIsNone(listener())
+            self.users["rpt-advanced-management"] = SimpleNamespace(
+                pw_uid=996, pw_gid=0
+            )
+            self.assertIsNone(listener())
+            self.users["rpt-advanced-management"] = caller
+            for invalid in (
+                "",
+                "http://accounts.example",
+                "https://user@accounts.example",
+                "https://accounts.example:bad",
+            ):
+                with (
+                    self.subTest(issuer=invalid),
+                    patch.dict(os.environ, {issuer_env: invalid}),
+                ):
+                    self.assertIsNone(listener())
+            self.assertFalse(socket_path.exists())
+            with patch.object(ACCOUNTS.os, "chown") as owner, listener() as server:
+                self.assertEqual(socket_path.stat().st_mode & 0o777, 0o660)
+                owner.assert_called_once_with(socket_path, 0, caller.pw_gid)
+                self.assertIs(server.RequestHandlerClass, ACCOUNTS.ManagementRequest)
+                local, remote = socket.socketpair()
+                with local, remote:
+                    self.assertEqual(ACCOUNTS.peer_uid(local), os.getuid())
+                    self.assertEqual(
+                        server.verify_request(local, None), os.getuid() == caller_uid
+                    )
+                    with patch.object(ACCOUNTS, "peer_uid", return_value=996):
+                        self.assertFalse(server.verify_request(local, None))
+                for document, expected in (
+                    (request, {"result": {"account_id": owner_id}}),
+                    ({"op": "list"}, {"error": "invalid"}),
+                ):
+                    handler = ACCOUNTS.ManagementRequest.__new__(
+                        ACCOUNTS.ManagementRequest
+                    )
+                    handler.server = server
+                    handler.rfile = BytesIO(json.dumps(document).encode())
+                    handler.wfile = BytesIO()
+                    handler.handle()
+                    self.assertEqual(json.loads(handler.wfile.getvalue()), expected)
 
     def test_pam_proof_is_bound_to_one_attempt_and_can_only_be_used_once(self):
         proofs = ACCOUNTS.Proofs()

@@ -1,3 +1,11 @@
+rpt-advanced (0.1.0~alpha29-1) unstable; urgency=medium
+
+  * Support Network Hub ports and configurable courtesy tone defaults.
+  * Add a restricted appliance readiness probe and read-only account checks.
+  * Report captured store revisions and verify staged restores before downtime.
+
+ -- Codex <codex@users.noreply.github.com>  Mon, 14 Dec 2026 23:00:00 +0000
+
 rpt-advanced (0.1.0~alpha28-1) unstable; urgency=medium
 
   * Support first-time port setup and recalibration of saved ports.

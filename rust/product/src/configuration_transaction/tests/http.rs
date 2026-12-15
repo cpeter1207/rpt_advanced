@@ -1987,7 +1987,7 @@ fn start_review_listener(dir: &Path) -> (Listener, rptadv_peer_support::https::C
     assert!(privkey.status.success());
     let trust = ServiceTrust::new(
         vec![cert(dir, "client")],
-        ["cli", "nginx", "apache"]
+        ["cli", "nginx", "apache", "appliance-management-probe"]
             .into_iter()
             .map(|service| {
                 (

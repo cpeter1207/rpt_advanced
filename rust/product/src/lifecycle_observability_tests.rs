@@ -297,6 +297,26 @@ fn an_observation_captured_before_first_port_confirmation_cannot_replace_live_st
             &engine.modular_observed().domain,
             &current.domain
         ));
+
+        // Suspend the read during clock sampling while an inhibited station
+        // recovers. A probe must not report the old revision as newly ready.
+        engine.inhibit_modular();
+        let (entered, sampled) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let probe = scope.spawn(move || {
+            CLOCK_CUT.replace(Some((Box::new(|| true), entered, resume)));
+            engine.modular_observed()
+        });
+        sampled.recv_timeout(Duration::from_secs(5)).unwrap();
+        let recovered = lifecycle::reload(engine, fixture::station::prepare(&[], &[]));
+        release.send(()).unwrap();
+        let stale = probe.join().unwrap();
+        assert_eq!(recovered, Ok(AdoptionOutcome::Confirmed));
+        assert_eq!(stale.active_revision, current.active_revision);
+        assert!(!stale.status_ready);
+        let fresh = engine.modular_observed();
+        assert_ne!(fresh.active_revision, current.active_revision);
+        assert!(fresh.status_ready);
     });
     assert_eq!(lifecycle::fixture_stop(), 0);
 }
