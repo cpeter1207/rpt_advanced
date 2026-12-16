@@ -5,26 +5,26 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-pub(crate) const NATIVE_RATE: u32 = 48_000;
+pub const NATIVE_RATE: u32 = 48_000;
 #[cfg(test)]
 const BLOCK: usize = (NATIVE_RATE / 20) as usize;
 const RMS_BLOCKS: usize = 2;
 const LUFS_BLOCKS: usize = 8;
 const HOLD_BLOCKS: usize = 40;
 const QUEUE: usize = 4;
-pub(crate) const LOCAL_TAP_COUNT: usize = 11;
+pub const LOCAL_TAP_COUNT: usize = 11;
 
 /// The original mono span and its owner identifiers, copied by the audio callback.
 #[derive(Clone, Copy)]
-pub(crate) struct Span {
-    pub(crate) graph_generation: u64,
-    pub(crate) source_generation: u64,
-    pub(crate) first_sample: u64,
-    pub(crate) end_ms: u64,
+pub struct Span {
+    pub graph_generation: u64,
+    pub source_generation: u64,
+    pub first_sample: u64,
+    pub end_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Quality {
+pub enum Quality {
     #[default]
     Warming,
     Valid,
@@ -33,7 +33,7 @@ pub(crate) enum Quality {
 }
 
 impl Quality {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Warming => "warming",
             Self::Valid => "valid",
@@ -44,7 +44,7 @@ impl Quality {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum SignalState {
+pub enum SignalState {
     #[default]
     Unknown,
     Present,
@@ -52,7 +52,7 @@ pub(crate) enum SignalState {
 }
 
 impl SignalState {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
             Self::Present => "present",
@@ -63,37 +63,37 @@ impl SignalState {
 
 /// One published window. Linear audio is never retained or exposed by the observer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Measurement {
-    pub(crate) graph_generation: u64,
-    pub(crate) measurement_epoch: u64,
+pub struct Measurement {
+    pub graph_generation: u64,
+    pub measurement_epoch: u64,
     /// Identity of this original PCM timeline, qualified by the graph and epoch.
-    pub(crate) source_generation: u64,
+    pub source_generation: u64,
     /// Exclusive sample position of the window endpoint on that PCM timeline.
-    pub(crate) end_sample: u64,
-    pub(crate) monotonic_ms: u64,
-    pub(crate) valid_samples: u64,
-    pub(crate) clipped_samples: u64,
-    pub(crate) dropped_snapshots: u64,
-    pub(crate) peak_dbfs: Option<f64>,
-    pub(crate) rms_dbfs: Option<f64>,
-    pub(crate) lufs: Option<f64>,
-    pub(crate) peak_hold_dbfs: Option<f64>,
-    pub(crate) quality: Quality,
-    pub(crate) signal_state: SignalState,
+    pub end_sample: u64,
+    pub monotonic_ms: u64,
+    pub valid_samples: u64,
+    pub clipped_samples: u64,
+    pub dropped_snapshots: u64,
+    pub peak_dbfs: Option<f64>,
+    pub rms_dbfs: Option<f64>,
+    pub lufs: Option<f64>,
+    pub peak_hold_dbfs: Option<f64>,
+    pub quality: Quality,
+    pub signal_state: SignalState,
 }
 
 /// Known boundaries, including expected provider points without public PCM.
-pub(crate) struct Stage {
-    pub(crate) id: &'static str,
-    pub(crate) purpose: &'static str,
-    pub(crate) inputs: &'static [&'static str],
-    pub(crate) tap: Option<usize>,
+pub struct Stage {
+    pub id: &'static str,
+    pub purpose: &'static str,
+    pub inputs: &'static [&'static str],
+    pub tap: Option<usize>,
 }
 
-pub(crate) struct Chain {
-    pub(crate) id: &'static str,
-    pub(crate) direction: &'static str,
-    pub(crate) stages: &'static [Stage],
+pub struct Chain {
+    pub id: &'static str,
+    pub direction: &'static str,
+    pub stages: &'static [Stage],
 }
 
 const fn stage(
@@ -111,7 +111,7 @@ const fn stage(
 }
 
 /// Ordered local PCM boundaries. Provider internals have no numerical measurements.
-pub(crate) const LOCAL_CHAINS: &[Chain] = &[
+pub const LOCAL_CHAINS: &[Chain] = &[
     Chain {
         id: "local_rx",
         direction: "receive",
@@ -279,15 +279,15 @@ impl KWeight {
 
 /// Complete programme statistics for one bounded commissioning speech sample.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SpeechLevels {
-    pub(crate) peak_dbfs: Option<f64>,
-    pub(crate) rms_dbfs: Option<f64>,
-    pub(crate) lufs: Option<f64>,
+pub struct SpeechLevels {
+    pub peak_dbfs: Option<f64>,
+    pub rms_dbfs: Option<f64>,
+    pub lufs: Option<f64>,
 }
 
 /// BS.1770 integrated mono speech without retaining PCM. The callback
 /// accumulates 100 ms energy blocks and the controller reads the gated result.
-pub(crate) struct SpeechCapture {
+pub struct SpeechCapture {
     weighted_blocks: [f64; SPEECH_BLOCKS],
     weight: KWeight,
     frames: usize,
@@ -297,11 +297,17 @@ pub(crate) struct SpeechCapture {
 
 const SPEECH_BLOCKS: usize = 30;
 
+impl Default for SpeechCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SpeechCapture {
     const BLOCK: usize = NATIVE_RATE as usize / 10;
-    pub(crate) const DURATION_MS: u64 = SPEECH_BLOCKS as u64 * 100;
+    pub const DURATION_MS: u64 = SPEECH_BLOCKS as u64 * 100;
 
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             weighted_blocks: [0.0; SPEECH_BLOCKS],
             weight: KWeight::new(NATIVE_RATE),
@@ -311,7 +317,7 @@ impl SpeechCapture {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.weighted_blocks.fill(0.0);
         self.weight.reset();
         self.frames = 0;
@@ -319,7 +325,7 @@ impl SpeechCapture {
         self.square_sum = 0.0;
     }
 
-    pub(crate) fn observe(&mut self, samples: &[f32]) {
+    pub fn observe(&mut self, samples: &[f32]) {
         let remaining = self.weighted_blocks.len() * Self::BLOCK - self.frames;
         for &sample in samples.iter().take(remaining) {
             let pcm = f64::from(sample);
@@ -331,7 +337,7 @@ impl SpeechCapture {
         }
     }
 
-    pub(crate) fn levels(&self) -> Option<SpeechLevels> {
+    pub fn levels(&self) -> Option<SpeechLevels> {
         // Allow for PTT and callback block alignment around the three-second prompt.
         if self.frames < (SPEECH_BLOCKS - 2) * Self::BLOCK {
             return None;
@@ -474,7 +480,7 @@ impl Windows {
 }
 
 /// One preallocated writer per exact mono signal. It runs only on that signal's sole owner.
-pub(crate) struct Tap {
+pub struct Tap {
     windows: Windows,
     writer: Producer<Measurement>,
     current_epoch: Arc<AtomicU64>,
@@ -482,7 +488,7 @@ pub(crate) struct Tap {
 }
 
 /// One bounded reader on the control side, shared by all management views.
-pub(crate) struct Reader {
+pub struct Reader {
     reader: Consumer<Measurement>,
     current_epoch: Arc<AtomicU64>,
     latest: Option<Measurement>,
@@ -490,14 +496,14 @@ pub(crate) struct Reader {
 
 impl Reader {
     /// Retain only the newest reported value; discard in-flight values from retired epochs.
-    pub(crate) fn latest(&mut self) -> Option<Measurement> {
+    pub fn latest(&mut self) -> Option<Measurement> {
         while let Ok(measurement) = self.reader.pop() {
             self.latest = Some(measurement);
         }
         self.current()
     }
 
-    pub(crate) fn current(&self) -> Option<Measurement> {
+    pub fn current(&self) -> Option<Measurement> {
         self.latest.filter(|measurement| {
             measurement.measurement_epoch == self.current_epoch.load(Ordering::Acquire)
         })
@@ -506,12 +512,12 @@ impl Reader {
 
 impl Tap {
     /// Reserve both endpoints before any audio callback can use them.
-    pub(crate) fn new() -> (Self, Reader) {
+    pub fn new() -> (Self, Reader) {
         Self::at_rate(NATIVE_RATE).expect("the controller's fixed mono rate has 50 ms blocks")
     }
 
     /// Reserve a matched pair for an exact negotiated rate and integral 50 ms windows.
-    pub(crate) fn at_rate(rate: u32) -> Option<(Self, Reader)> {
+    pub fn at_rate(rate: u32) -> Option<(Self, Reader)> {
         if !(8_000..=192_000).contains(&rate) || rate % 20 != 0 {
             return None;
         }
@@ -547,7 +553,7 @@ impl Tap {
     }
 
     /// Retire the existing window immediately on provider loss or malformed PCM.
-    pub(crate) fn invalidate(&mut self, quality: Quality) {
+    pub fn invalidate(&mut self, quality: Quality) {
         let Some((graph_generation, source_generation, end_sample, monotonic_ms)) =
             self.windows.position
         else {
@@ -566,12 +572,12 @@ impl Tap {
     }
 
     /// Advance consecutive samples using their original generation and position.
-    pub(crate) fn observe(&mut self, span: Span, samples: &[f32]) {
+    pub fn observe(&mut self, span: Span, samples: &[f32]) {
         self.observe_samples(span, samples.iter().copied());
     }
 
     /// Advance an exactly silent mixer contribution on the same sample clock.
-    pub(crate) fn observe_silence(&mut self, span: Span, frames: usize) {
+    pub fn observe_silence(&mut self, span: Span, frames: usize) {
         self.observe_samples(span, std::iter::repeat_n(0.0, frames));
     }
 

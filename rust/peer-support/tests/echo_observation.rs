@@ -38,3 +38,33 @@ fn account_status_without_peers_preserves_identity_failure_and_proxy_provenance(
         "foreign bytes cannot inject log lines"
     );
 }
+
+#[cfg(all(feature = "echo-snapshots", target_os = "linux"))]
+#[test]
+fn snapshots_round_trip_full_width_counters_and_refuse_unknown_fields() {
+    let mut account = abi::AccountObservation {
+        generation: u64::MAX,
+        ..Default::default()
+    };
+    account.callsign[..6].copy_from_slice(b"N0CALL");
+    account.proxy.sent = u64::MAX;
+    let mut record = serde_json::to_value(account).unwrap();
+    let observed: abi::AccountObservation = serde_json::from_value(record.clone()).unwrap();
+    assert_eq!(observed.generation, account.generation);
+    assert_eq!(observed.callsign, account.callsign);
+    assert_eq!(observed.proxy.sent, account.proxy.sent);
+    record["proxy"]["unknown"] = true.into();
+    assert!(serde_json::from_value::<abi::AccountObservation>(record).is_err());
+
+    let mut peer = abi::PeerObservation {
+        text_admitted: 3,
+        ..Default::default()
+    };
+    peer.jitter.late_drops = u64::MAX;
+    let mut record = serde_json::to_value(peer).unwrap();
+    let observed: abi::PeerObservation = serde_json::from_value(record.clone()).unwrap();
+    assert_eq!(observed.text_admitted, peer.text_admitted);
+    assert_eq!(observed.jitter.late_drops, peer.jitter.late_drops);
+    record["unknown"] = true.into();
+    assert!(serde_json::from_value::<abi::PeerObservation>(record).is_err());
+}

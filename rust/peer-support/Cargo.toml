@@ -6,6 +6,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
+echo-snapshots = []
 # The independent HTTPS process has no media sessions or codec providers.
 default = ["webrtc"]
 webrtc = ["dep:rptadv-codec-client", "dep:str0m", "dep:turn-client-proto", "dep:turn-client-rustls"]

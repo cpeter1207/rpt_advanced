@@ -8,6 +8,27 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+/// PID 1 disables this socket at more than six dispatches in a
+/// minute. Retain the last five attempts across successful rejoins and
+/// leave headroom for a separate station activation.
+#[derive(Default)]
+pub struct Activations([Option<tokio::time::Instant>; 5]);
+
+impl Activations {
+    /// Earliest safe next connection given a proposed retry time.
+    pub fn earliest(&self, now: tokio::time::Instant) -> tokio::time::Instant {
+        self.0[0].map_or(now, |oldest| {
+            now.max(oldest + std::time::Duration::from_secs(61))
+        })
+    }
+
+    /// Account for a connection before attempting it, including initial activation.
+    pub fn record(&mut self, now: tokio::time::Instant) {
+        self.0.rotate_left(1);
+        self.0[4] = Some(now);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hello {

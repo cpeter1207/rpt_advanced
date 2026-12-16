@@ -1322,6 +1322,7 @@ dependencies = [
  "jsonptr",
  "libloading",
  "rptadv-controller-routes",
+ "rptadv-endpoint-audio",
  "rptadv-json",
  "rtrb",
  "serde",
@@ -1413,11 +1414,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rptadv-endpoint-audio"
+version = "0.1.0-alpha25"
+dependencies = [
+ "crossbeam-queue",
+ "rtrb",
+]
+
+[[package]]
 name = "rptadv-file-adapter"
 version = "0.1.0-alpha25"
 dependencies = [
  "libc",
  "rpt-advanced-core",
+]
+
+[[package]]
+name = "rptadv-gateway-pcm"
+version = "0.1.0-alpha25"
+dependencies = [
+ "rtrb",
+ "rustix",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1520,6 +1539,7 @@ dependencies = [
  "rptadv-control-standalone-adapter",
  "rptadv-controller-api-client",
  "rptadv-controller-routes",
+ "rptadv-endpoint-audio",
  "rptadv-file-adapter",
  "rptadv-jitter-client",
  "rptadv-json",
