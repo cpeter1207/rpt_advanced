@@ -163,6 +163,20 @@ test('first port settings retain a controller-advertised language tag without a 
   assert.match(html, /<option value="1" selected="">legacy_locale<\/option>/);
 });
 
+test('on-air language choices reflect installed packs without rewriting a saved unknown locale', () => {
+  const entry = { body: { _embedded: { 'rpt:message-locales': {
+    locales: ['en-US', 'es', 'es', '', null],
+  } } } };
+  const schema = { language: { type: 'string' } };
+  const html = profileFields(schema, { language: 'fr-CA' }, { entry });
+  assert.match(html, /<select /);
+  assert.match(html, /<option value="current" selected="">/);
+  assert.equal([...html.matchAll(/<option /g)].length, 3);
+  assert.match(profileFields(schema, { language: 'es' }, { entry }), /<option value="1" selected="">/);
+  const limited = profileFields({ language: { type: 'string', enum: ['en-US'] } }, { language: 'en-US' }, { entry });
+  assert.equal([...limited.matchAll(/<option /g)].length, 1);
+});
+
 test('the Settings workspace leaves categories without a visible editor out of navigation', () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { innerWidth: 1280 } });

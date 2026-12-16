@@ -45,7 +45,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
   normalizeAudio = value => value, configuredPort = false, beforePortRead, denyAudioWrite = false, generalRadio = false, changeRadioAfterSiteWrite = false,
   uncertainAudioWrite = false, beforeAudioReceipt, audioNoContent = false, receiptRevision, portReceiptLocation,
   removePortOnInterfaceSave = false, interfaceTxAssignments = false, interfacePreview = false, generalTelemetry = false, interfaceGains,
-  speechVoices, discoverSpeechVoices = true, uploadSpeechModels = false, multiport, factoryProfiles, factoryRadio, commissioning,
+  messageLocales = ['en-US', 'en-GB', 'fr-CA'], speechVoices, discoverSpeechVoices = true, uploadSpeechModels = false, multiport, factoryProfiles, factoryRadio, commissioning,
   setupServices = [], uncertainSetupService, malformedSetupService, deniedSetupService, replaceSetupService,
   beforeServiceRead, serviceCollection, serviceSchema, serviceReceipt, serviceWriteStatus, serviceRegistration,
   serviceCreateLocation, serviceWritable = true } = {}) {
@@ -139,7 +139,7 @@ async function installAuthoring(page, { stale = false, changes, audioReadStatus,
     [mount + '/']: () => ({ _links: { 'rpt:site': link(sitePath), 'rpt:ports': link(portsPath), 'rpt:health': link(mount + '/health/'), describedby: link('openapi.json'),
       ...(commissioning && { 'rpt:commissioning': link(commissioningPath) }),
       ...(speechVoices && discoverSpeechVoices && { 'rpt:speech-voices': link(speechVoicesPath) }),
-    } }),
+    }, ...(messageLocales && { _embedded: { 'rpt:message-locales': { locales: messageLocales } } }) }),
     [commissioningPath]: () => commissioning && ({ interfaces: [], _links: { self: link(commissioningPath) } }),
     ...(speechVoices && {
       [speechVoicesPath]: () => ({ upload_supported: false,
@@ -2066,6 +2066,16 @@ test('refreshing the roster after port creation never replays the accepted write
   expect(calls).toHaveLength(1);
 });
 
+test('port setup on an older controller does not guess announcement languages', async ({ page }) => {
+  await installAuthoring(page, { multiport: false, messageLocales: null });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Set Up Port', exact: true }).press('Enter');
+  const dialog = page.getByRole('dialog', { name: 'Set Up Port', exact: true });
+  const language = dialog.getByRole('combobox', { name: 'Language', exact: true });
+  await expect(language.locator('option')).toHaveText(['Use site language']);
+  await expect(dialog.getByRole('textbox', { name: 'Language', exact: true })).toHaveCount(0);
+});
+
 test('setup creates the single real port only after validated input and keeps its panel open', async ({ page }) => {
   const calls = await installAuthoring(page, { multiport: false });
   await page.goto('/');
@@ -2092,6 +2102,7 @@ test('setup creates the single real port only after validated input and keeps it
   await expect(id).toHaveAccessibleDescription(/internal identifier/i);
   const language = dialog.getByRole('combobox', { name: 'Language', exact: true });
   await expect(language.locator('option:checked')).toHaveText('Use site language');
+  await expect(language.locator('option')).toHaveCount(4);
   const frenchCanada = await page.evaluate(() =>
     new Intl.DisplayNames(undefined, { type: 'language', languageDisplay: 'standard' }).of('fr-CA'));
   await language.selectOption({ label: frenchCanada });
