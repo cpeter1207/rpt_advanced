@@ -111,6 +111,7 @@ mod cases {
         native_new_fault,
         native_local,
         managed_bootstrap,
+        managed_external_api,
         managed_bootstrap_webrtc,
         managed_maintenance,
         managed_offline_first,
@@ -4222,6 +4223,7 @@ pub(super) fn run(
         | "standalone-managed-phone-login-barge"
         | "standalone-managed-phone-mix-minus" => native::managed_phone_incoming::run(&scenario),
         "inspection-after-reconciliation" => native::inspection_after_reconciliation(&scenario),
+        "managed-external-api" => native::external_api(&scenario),
         "managed-bootstrap"
         | "managed-bootstrap-webrtc"
         | "managed-maintenance"

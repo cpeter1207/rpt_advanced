@@ -1,24 +1,27 @@
 //! Translate trusted route context and borrow the released authoring provider for one edit.
 use super::Fault;
-use crate::abi::{
-    self, rptadv_controller_api_v1 as Descriptor, rptadv_edit_v1 as Edit, rptadv_stage_v1 as Output,
-};
+#[cfg(feature = "authoring")]
+use crate::abi::rptadv_edit_v1 as Edit;
+use crate::abi::{self, rptadv_controller_api_v1 as Descriptor, rptadv_stage_v1 as Output};
+#[cfg(feature = "authoring")]
 use rpt_advanced_core::management::patch::{
     PatchPolicy, PrivateChange, PrivateEdit, PrivateValue, StagedPatch,
 };
+#[cfg(feature = "authoring")]
 use serde::Serialize;
 use serde_json::Value;
 use std::{ffi::c_void, ptr, slice};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "authoring"))]
 #[path = "stage_tests.rs"]
 mod tests;
 
 const BODY_LIMIT: usize = 1024 * 1024;
 type Release = unsafe extern "C" fn(*mut c_void);
 
+#[cfg(feature = "authoring")]
 /// Only the authenticated route selects an operation and supplies its public prior.
-pub(crate) enum Mode<'a> {
+pub enum Mode<'a> {
     Patch(&'a Value),
     Draft(&'a Value),
     Replace,
@@ -26,9 +29,10 @@ pub(crate) enum Mode<'a> {
     AdminReplace,
 }
 
+#[cfg(feature = "authoring")]
 impl Mode<'_> {
     /// Preserve the route's existing mapping of a staging limit to an HTTP fault.
-    pub(crate) fn stage(
+    pub fn stage(
         self,
         policy: &PatchPolicy<'_>,
         body: &[u8],
@@ -79,6 +83,7 @@ impl Mode<'_> {
     }
 }
 
+#[cfg(feature = "authoring")]
 /// The public HTTP contract reports a category only, never supplied operation data.
 fn fault(status: i32, limit: Fault) -> Fault {
     match status {
@@ -102,9 +107,7 @@ fn empty_output() -> Output {
 }
 
 /// Generate the public document once, using only trusted owner availability and status metadata.
-pub(super) fn describe(
-    input: &rptadv_controller_routes::schema::Description,
-) -> Result<Value, Fault> {
+pub fn describe(input: &rptadv_controller_routes::schema::Description) -> Result<Value, Fault> {
     let context = serde_json::to_vec(input).map_err(|_| Fault::Unavailable)?;
     // SAFETY: the linked library supplies a process-lifetime table with a size prefix.
     let provider = unsafe { Provider::checked(abi::rptadv_controller_api_descriptor_v1()) }?;
@@ -115,11 +118,15 @@ pub(super) fn describe(
         return Err(Fault::Unavailable);
     }
     // SAFETY: this entry point uses the same owned public result with zero private slots.
-    Ok(unsafe { adopt(output, 0, provider.release) }?.authoring)
+    let body = unsafe { public(&output) };
+    // SAFETY: retire the borrowed spans even on a malformed result.
+    unsafe { (provider.release)(output.owner) };
+    body
 }
 
 struct Provider {
     describe: unsafe extern "C" fn(*const u8, usize, *mut Output) -> i32,
+    #[cfg(feature = "authoring")]
     stage: unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut Output) -> i32,
     release: Release,
 }
@@ -138,6 +145,7 @@ impl Provider {
             return Err(Fault::Unavailable);
         }
         Ok(Self {
+            #[cfg(feature = "authoring")]
             stage: table.stage.ok_or(Fault::Unavailable)?,
             describe: table.describe.ok_or(Fault::Unavailable)?,
             release: table.release.ok_or(Fault::Unavailable)?,
@@ -154,6 +162,7 @@ unsafe fn span<'a, T>(data: *const T, len: usize, limit: usize) -> Result<&'a [T
     Ok(unsafe { slice::from_raw_parts(data, len) })
 }
 
+#[cfg(feature = "authoring")]
 /// Retire one successful output even when a later slot invalidates the whole stage.
 unsafe fn adopt(output: Output, slots: usize, release: Release) -> Result<StagedPatch, Fault> {
     // SAFETY: output spans belong to the still-live owner. Only owned data can escape.
@@ -163,14 +172,11 @@ unsafe fn adopt(output: Output, slots: usize, release: Release) -> Result<Staged
     staged
 }
 
+#[cfg(feature = "authoring")]
 /// Copy private tokens directly into their existing zeroizing station owners.
 unsafe fn unpack(output: &Output, slots: usize) -> Result<StagedPatch, Fault> {
-    // SAFETY: the public authoring body is bounded independently of the private edits.
-    let public = unsafe { span(output.data, output.len, BODY_LIMIT) }?;
-    let authoring: Value = serde_json::from_slice(public).map_err(|_| Fault::Unavailable)?;
-    if !authoring.is_object() {
-        return Err(Fault::Unavailable);
-    }
+    // SAFETY: the original owner still holds the borrowed bytes.
+    let authoring = unsafe { public(output) }?;
     let edits = if output.edit_count == 0 {
         &[][..]
     } else {
@@ -198,4 +204,15 @@ unsafe fn unpack(output: &Output, slots: usize) -> Result<StagedPatch, Fault> {
         authoring,
         private_edits,
     })
+}
+
+/// Copy one bounded object from the installed provider while its owner is live.
+unsafe fn public(output: &Output) -> Result<Value, Fault> {
+    // SAFETY: the public authoring body is bounded independently of the private edits.
+    let public = unsafe { span(output.data, output.len, BODY_LIMIT) }?;
+    let authoring: Value = serde_json::from_slice(public).map_err(|_| Fault::Unavailable)?;
+    if !authoring.is_object() {
+        return Err(Fault::Unavailable);
+    }
+    Ok(authoring)
 }

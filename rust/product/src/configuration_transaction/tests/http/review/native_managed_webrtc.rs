@@ -1,4 +1,5 @@
 //! Authenticated WebRTC media on the isolated foreground station.
+use super::super::account_profile::{OWNER, broker};
 use super::*;
 use rpt_advanced_core::config::resources::candidate::ResourceId;
 use rptadv_peer_support::webrtc::{
@@ -9,6 +10,7 @@ use rptadv_peer_support::webrtc::{
     quality::{Measurement, Quantity, ReceiverQuality},
     relay::RelayTransport,
 };
+use std::os::unix::net::UnixListener;
 use std::{
     f64::consts::TAU,
     path::{Path, PathBuf},
@@ -20,8 +22,59 @@ const RELAY_FIXTURE_HOST: &str = "127.0.0.2";
 const TELEMETRY_MESSAGE: &str = "webrtc-telemetry-marker";
 const TELEMETRY_HZ: f64 = 1450.0;
 
+// The split-listener trial uses the existing account fixture. Interrupt its
+// socket without changing either the station or the browser's grants.
+struct Accounts {
+    restart: PathBuf,
+    socket: PathBuf,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Accounts {
+    fn start(&mut self) {
+        let listener = UnixListener::bind(&self.socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        self.stop.store(false, Ordering::Release);
+        let stop = Arc::clone(&self.stop);
+        self.worker = Some(thread::spawn(move || broker(listener, &stop)));
+    }
+
+    fn interrupt(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.stop.store(true, Ordering::Release);
+            worker.join().unwrap();
+            fs::remove_file(&self.socket).unwrap();
+        }
+    }
+}
+
+impl Drop for Accounts {
+    fn drop(&mut self) {
+        self.interrupt();
+    }
+}
+
+fn browser_login() -> Option<String> {
+    std::env::var_os("RPTADV_TEST_API_RESTART").map(|_| format!("owner+{OWNER}"))
+}
+
 pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
     let (mut provision, address) = provisioning_with_browser(scenario, true);
+    let mut accounts = None;
+    if !transceive && let Some(directory) = std::env::var_os("RPTADV_TEST_API_RESTART") {
+        let mut owner = Accounts {
+            restart: PathBuf::from(directory),
+            socket: scenario.fixture.0.join("acct.sock"),
+            stop: Arc::default(),
+            worker: None,
+        };
+        owner.start();
+        provision["access"] = json!({
+            "account_socket":owner.socket, "issuer":"https://fixture.local/realms/test"
+        });
+        accounts = Some(owner);
+    }
     provision["webrtc_bind_address"] = json!("127.0.0.1");
     let turn = if transceive {
         None
@@ -110,12 +163,13 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
     let peers = format!("{status}peers/");
     if !transceive {
         let wrong_method = browser(&client, "DELETE", collection, None);
-        let wrong_media = client.send_as(
+        let wrong_media = client.send_as_account(
             "GET",
             collection,
             Some(("Accept", "audio/opus")),
             None,
             Some(SUBJECT),
+            browser_login().as_deref(),
         );
         for (reply, code, error) in [
             (wrong_method, 405, "method_not_allowed"),
@@ -147,9 +201,9 @@ pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
             station,
             collection,
             &peers,
-            &carrier,
-            &ptt,
+            (&carrier, &ptt),
             turn.as_deref(),
+            accounts.as_mut(),
         ))
     };
     assert!(live_status::wait_for(&client, &peers, |doc| !webrtc_peer(
@@ -252,7 +306,14 @@ fn href<'a>(doc: &'a Value, relation: &str) -> &'a str {
 }
 
 fn browser(client: &Client<'_>, method: &str, path: &str, body: Option<&Value>) -> Reply {
-    client.send_as(method, path, None, body, Some(SUBJECT))
+    client.send_as_account(
+        method,
+        path,
+        None,
+        body,
+        Some(SUBJECT),
+        browser_login().as_deref(),
+    )
 }
 
 fn webrtc_peer(document: &Value) -> bool {
@@ -446,7 +507,14 @@ async fn connect(
     assert_eq!(created.headers["location"], session);
     let candidates = href(&created.body, "rpt:webrtc-candidates");
     let close = href(&created.body, "rpt:close").to_owned();
-    let found = client.send_as("GET", &session, None, None, Some("other-browser"));
+    let found = client.send_as_account(
+        "GET",
+        &session,
+        None,
+        None,
+        Some("other-browser"),
+        browser_login().as_deref(),
+    );
     assert_eq!(found.code, 403);
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -591,9 +659,9 @@ async fn receive_only(
     station: &str,
     collection: &str,
     peers: &str,
-    carrier: &Path,
-    ptt: &Path,
+    (carrier, ptt): (&Path, &Path),
     turn: Option<&Path>,
+    accounts: Option<&mut Accounts>,
 ) -> String {
     let idle_trace = fs::read(ptt).unwrap();
     assert_eq!(idle_trace.last(), Some(&b'0'));
@@ -740,6 +808,85 @@ async fn receive_only(
             .is_some_and(|(meter, rtp)| meter <= rtp),
         "receiver RTP and authenticated HAL meter did not share the in-band anchor",
     );
+
+    // Interrupt accounts first, then the independent HTTP owner. Keep one
+    // timestamp sequence and the same authenticated ICE binding across both.
+    if let Some(accounts) = accounts {
+        let directory = accounts.restart.clone();
+        let reference = anchor.as_ref().unwrap();
+        let health = "/api/v1/health/";
+        let initial = client.get(health);
+        assert_eq!(initial.code, 200);
+        accounts.interrupt();
+        let denied = browser(client, "GET", &browser_peer.session, None);
+        assert_eq!(denied.code, 503);
+        assert_eq!(denied.body["error"], "unavailable");
+        let live = client.get(health);
+        assert_eq!(live.code, 200);
+        assert_eq!(
+            live.body["status"]["active_revision"],
+            initial.body["status"]["active_revision"]
+        );
+        const BROKER_MARKERS: usize = 30;
+        let mut loss = 0;
+        let mut packets = 0;
+        let mut during = 0;
+        let mut after = 0;
+        let mut previous = None;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match driver.next_event().await.unwrap() {
+                    Event::RtpPacket(packet) => {
+                        assert_eq!(packet.header.payload_type, opus_pt);
+                        assert_eq!(*packet.header.ssrc, reference.ssrc);
+                        let result = decode
+                            .decode(&packet.payload, &mut pcm, &mut spans)
+                            .unwrap();
+                        assert_eq!(result.frames, PACKET_FRAMES as usize);
+                        let timestamp = packet.time.numer();
+                        if let Some(last) = previous {
+                            assert_eq!(timestamp, last + u64::from(PACKET_FRAMES));
+                        }
+                        previous = Some(timestamp);
+                        packets += 1;
+                        if marker(&pcm[..result.frames], 1000.0, 48_000.0) {
+                            if loss < BROKER_MARKERS {
+                                loss += 1;
+                                if loss == BROKER_MARKERS {
+                                    accounts.start();
+                                    let resumed = browser(client, "GET", &browser_peer.session, None);
+                                    assert_eq!(resumed.code, 200);
+                                    assert_eq!(resumed.body["phase"], "active");
+                                    eprintln!("Accounts offline for {loss} marker packets, same session recovered");
+                                    fs::write(directory.join("restart"), b"").unwrap();
+                                }
+                            } else if directory.join("restarted").exists() {
+                                after += 1;
+                                if after >= 5 {
+                                    break;
+                                }
+                            } else if directory.join("down").exists() {
+                                during += 1;
+                            }
+                        }
+                    }
+                    Event::Closed => panic!("media ended with accounts or the API"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("API must resume while the station keeps sending audio");
+        assert!(during >= 10);
+        assert_eq!(
+            browser(client, "GET", &browser_peer.session, None).body["phase"],
+            "active"
+        );
+        assert_eq!(fs::read(ptt).unwrap(), idle_trace);
+        eprintln!(
+            "Continuous WebRTC binding across API restart, {packets} consecutive packets, {during} marker packets during loss, {after} after recovery"
+        );
+    }
 
     let status_root_url = href(&client.get("/api/v1/").body, "rpt:status").to_owned();
     let status_root = client.get(&status_root_url);

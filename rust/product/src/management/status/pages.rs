@@ -1,10 +1,10 @@
 //! Bounded HAL pagination of a single captured status view.
 use super::{
-    SNAPSHOT, STREAM,
     model::{Capture, Owner, RecordKey, Stamp},
     query::Selection,
 };
-use crate::management::{Api, Fault, Id};
+use crate::management::{Fault, Id};
+use rptadv_peer_support::https::StatusPage;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -20,14 +20,6 @@ pub(super) struct Pages {
     id: Id,
     selection: Selection,
     bytes: usize,
-}
-
-pub(super) fn scoped(path: &str, query: &str) -> String {
-    if query.is_empty() {
-        path.to_owned()
-    } else {
-        format!("{path}?{query}")
-    }
 }
 
 impl Pages {
@@ -92,55 +84,21 @@ impl Pages {
         self.bytes
     }
 
-    pub(super) fn document(
-        &self,
-        api: &Api,
-        boot: Id,
-        index: usize,
-        stream: bool,
-    ) -> Result<Value, Fault> {
+    pub(super) fn page(&self, boot: Id, index: usize) -> Result<StatusPage, Fault> {
         let status = self.status.get(index).ok_or(Fault::Missing)?;
-        let complete = index + 1 == self.len();
-        let snapshot = scoped(SNAPSHOT, &self.selection.selector);
-        let target = if index == 0 || stream {
-            snapshot.clone()
-        } else {
-            self.continuation(index)
-        };
-        let mut links = api.links(&target, "status-snapshot");
-        links["canonical"] = api.href(&snapshot);
-        links["rpt:status-stream"] = api.href(&scoped(STREAM, &self.selection.selector));
-        links["rpt:status"] = api.href("/status/");
-        if self.selection.site {
-            links["rpt:ports"] = api.href("/status/ports/");
-        }
-        if !stream && !complete {
-            links["next"] = api.href(&self.continuation(index + 1));
-        }
-        Ok(json!({
-            "_links":links,
-            "snapshot_id":self.id.to_string(),
-            "boot_id":boot.to_string(),
-            "active_revision":self.active_revision,
-            "observed_at":self.stamp.utc,
-            "monotonic_ms":self.stamp.monotonic_ms.to_string(),
-            "state_cursor":self.cursor.to_string(),
-            "selection":self.selection,
-            "page_index":index,
-            "complete":complete,
-            "status":status,
-        }))
-    }
-
-    fn continuation(&self, index: usize) -> String {
-        // Normalized queries always include the site or at least one port.
-        scoped(
-            SNAPSHOT,
-            &format!(
-                "{}&cursor={}&page={index}",
-                self.selection.selector, self.id
-            ),
-        )
+        Ok(StatusPage {
+            selector: self.selection.selector.clone(),
+            id: self.id.uuid(),
+            boot: boot.uuid(),
+            active_revision: self.active_revision.clone(),
+            utc: self.stamp.utc.clone(),
+            monotonic_ms: self.stamp.monotonic_ms,
+            cursor: self.cursor,
+            selection: json!(self.selection),
+            index,
+            complete: index + 1 == self.len(),
+            status: status.clone(),
+        })
     }
 }
 

@@ -19,8 +19,41 @@ pub fn service_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+/// Resolve an installed, dedicated service account at startup without making
+/// station initialization depend on a remote name or identity provider.
+pub fn local_service_uid(account: &str) -> io::Result<u32> {
+    lookup_uid(&std::fs::read_to_string("/etc/passwd")?, account)
+}
+
+fn lookup_uid(users: &str, account: &str) -> io::Result<u32> {
+    let records = users.lines().map(|row| {
+        let mut fields = row.split(':');
+        let name = fields.next().unwrap_or_default();
+        let uid = fields.nth(1).and_then(|field| field.parse::<u32>().ok());
+        (name, uid)
+    });
+    let mut matches = records.clone().filter(|(name, _)| *name == account);
+    let uid = matches
+        .next()
+        .and_then(|(_, uid)| uid)
+        .filter(|uid| (1..u32::MAX).contains(uid))
+        .ok_or(ErrorKind::NotFound)?;
+    if matches.next().is_some() || records.filter(|(_, id)| *id == Some(uid)).count() != 1 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(uid)
+}
+
 /// One authenticated Unix stream. Each endpoint chooses its own hard frame bound.
 pub struct Channel<const LIMIT: u32>(UnixStream);
+
+/// Borrow the authenticated stream for a negotiated descriptor transfer.
+/// Finish the ancillary message before resuming framed JSON reads or writes.
+impl<const LIMIT: u32> AsRef<UnixStream> for Channel<LIMIT> {
+    fn as_ref(&self) -> &UnixStream {
+        &self.0
+    }
+}
 
 impl<const LIMIT: u32> Channel<LIMIT> {
     fn authenticated(stream: UnixStream, uid: u32, pid: Option<i32>) -> io::Result<Self> {
@@ -75,13 +108,24 @@ impl<const LIMIT: u32> Channel<LIMIT> {
     }
 
     /// Check the complete encoded size before committing even a header to the peer.
-    pub async fn send(&mut self, value: &Value) -> io::Result<()> {
+    pub async fn send(&mut self, value: &impl serde::Serialize) -> io::Result<()> {
         let bytes = Zeroizing::new(serde_json::to_vec(value)?);
-        if bytes.len() > LIMIT as usize {
+        self.send_bytes(&bytes).await
+    }
+
+    /// Write one pre-encoded frame without copying a caller-owned private buffer.
+    pub async fn send_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if !(1..=LIMIT as usize).contains(&bytes.len()) {
             return Err(ErrorKind::InvalidData.into());
         }
         self.0.write_u32(bytes.len() as u32).await?;
-        self.0.write_all(&bytes).await
+        self.0.write_all(bytes).await
+    }
+
+    /// Wait for disconnection or unexpected pipelining during a single outstanding
+    /// operation. The caller must retire this channel if the wait completes.
+    pub async fn interrupted(&mut self) {
+        let _ = self.0.read_u8().await;
     }
 }
 

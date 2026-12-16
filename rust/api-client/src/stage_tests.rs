@@ -41,6 +41,27 @@ fn staged_edits_outlive_the_provider_without_exposing_values() {
 }
 
 #[test]
+fn draft_and_admin_modes_preserve_the_public_and_private_split() {
+    let prior = json!({"configuration":{}});
+    let patch = br#"[
+        {"op":"add","path":"/configuration/count","value":1},
+        {"op":"add","path":"/configuration/first","value":"synthetic"}
+    ]"#;
+    let replacement = br#"{"configuration":{"count":1,"first":"synthetic"}}"#;
+    for (mode, body) in [
+        (Mode::Draft(&prior), patch.as_slice()),
+        (Mode::AdminPatch(&prior), patch.as_slice()),
+        (Mode::AdminReplace, replacement.as_slice()),
+    ] {
+        let result = mode.stage(&POLICY, body, Fault::TooLarge).unwrap();
+        assert_eq!(result.authoring, json!({"configuration":{"count":1}}));
+        assert_eq!(result.private_edits.len(), 1);
+        assert_eq!(result.private_edits[0].slot, 0);
+        assert!(!format!("{result:?}").contains("synthetic"));
+    }
+}
+
+#[test]
 fn trusted_context_and_request_are_distinct_and_bounded() {
     let prior = json!({"configuration":{"public":7}});
     for (body, expected) in [

@@ -65,3 +65,4 @@ completion does not imply hardware qualification, release, or deployment.
 | [0047](0047-private-station-probe.md) | Accepted | Optional private Unix readiness and revision probe for the standalone station. |
 | [0048](0048-private-station-recovery.md) | Accepted | Optional root-only Unix channel for conditional activation of a pending selection. |
 | [0049](0049-station-reload.md) | Accepted | Synchronous standalone service reload through a dedicated station channel. |
+| [0050](0050-standalone-api-listener.md) | Accepted | Optional HTTPS and WebSocket listener with station-owned admission. |

@@ -39,8 +39,6 @@ fn main() {
         .allowlist_function("rptadv_samplerate_adapter_descriptor")
         .allowlist_function("rptadv_status_descriptor_v1")
         .allowlist_var("RPTADV_STATUS_ABI")
-        .allowlist_function("rptadv_controller_api_descriptor_v1")
-        .allowlist_var("RPTADV_CONTROLLER_API_ABI")
         .allowlist_var("RPCR3_.*")
         .allowlist_var("URP_NATIVE_.*")
         .allowlist_var("URP_RADIO_FEEDBACK_.*")
@@ -63,7 +61,6 @@ fn main() {
     println!("cargo:rustc-link-lib=rate_adjusting_pcm_ring3");
     println!("cargo:rustc-link-lib=dylib=rptadvradio");
     println!("cargo:rustc-link-lib=dylib=rptadvstatus");
-    println!("cargo:rustc-link-lib=dylib=rptadvcontrollerapi");
     println!("cargo:rustc-link-lib=rptadv_samplerate_adapter");
     println!("cargo:rustc-link-lib=dylib=usbradioplus_product");
 }

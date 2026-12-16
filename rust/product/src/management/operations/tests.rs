@@ -279,8 +279,8 @@ fn blocked_finalization_keeps_unknown_receipts_absent_and_marks_frozen_receipts(
         };
         let unchanged = reject(missing);
         assert_eq!(
-            unchanged.index(&app.api, app.boot),
-            readback.index(&app.api, app.boot)
+            stage::operations(&app.api.mount, &unchanged.index(app.boot)),
+            stage::operations(&app.api.mount, &readback.index(app.boot))
         );
         assert_eq!(
             unchanged.document(&app.api, app.boot, missing),
@@ -406,7 +406,7 @@ fn receipt_index_reads_each_boot_scoped_record_in_stable_order() {
     guard.replace_operations(None, &bytes, MAX_BYTES).unwrap();
 
     let ledger = Ledger::read(&guard, boot).unwrap();
-    let index = ledger.index(&api, boot);
+    let index = stage::operations(&api.mount, &ledger.index(boot));
     let expected = std::iter::once(REQUEST)
         .chain(additional.iter().map(String::as_str))
         .map(|id| json!({"href": format!("/review/v1/operations/{BOOT}/{id}/")}))

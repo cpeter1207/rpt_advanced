@@ -108,6 +108,7 @@ struct PinnedService {
 pub struct ServiceTrust {
     webpki: Arc<dyn ClientCertVerifier>,
     pins: BTreeMap<[u8; 32], PinnedService>,
+    pub(super) rotation: Option<super::profile::PinSource>,
 }
 
 impl fmt::Debug for ServiceTrust {
@@ -145,6 +146,7 @@ impl ServiceTrust {
         Ok(Self {
             webpki,
             pins: identities,
+            rotation: None,
         })
     }
 

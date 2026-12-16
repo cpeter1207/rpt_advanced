@@ -3074,6 +3074,128 @@ pub(super) fn inspection_after_reconciliation(scenario: &Scenario<'_>) {
     assert_eq!(readback(), confirmed);
 }
 
+/// Restart just the TLS frontend. The station receives only client trust material.
+pub(super) fn external_api(scenario: &Scenario<'_>) {
+    use rptadv_peer_support::https::TransportProfile;
+    use rptadv_station_ipc::service_uid;
+    use std::sync::atomic::AtomicUsize;
+    static STATUS_READS: AtomicUsize = AtomicUsize::new(0);
+    let (mut document, address) = provisioning(scenario);
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let tls = TransportProfile::decode(&bytes).unwrap();
+    document["server_key"] = json!("not-delivered-to-station");
+    let station = serde_json::to_vec(&document).unwrap();
+    assert_eq!(managed_check(&station, None), 0);
+    let socket = scenario.client.pki.join("api.sock");
+    let mut poll = crate::lifecycle::bootstrap::private_poll(&station, &socket);
+    let app = Coordinator::with_profile_inputs(
+        scenario.fixture.managed_store().unwrap(),
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        Arc::new(RuntimeFixture::default()),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    let stopping = AtomicBool::new(false);
+    thread::scope(|s| {
+        let running = &stopping;
+        s.spawn(move || {
+            while !running.load(Ordering::Acquire) {
+                if !poll(&app) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let _stop = Stop(&stopping);
+        let client = Client {
+            pki: scenario.client.pki,
+            port: address.port(),
+            proxy: None,
+        };
+        let mut prior = None;
+        let mut draft: Option<Reply> = None;
+        for _ in 0..2 {
+            let (identity, trust, policy) = tls.transport().unwrap();
+            let (_frontend, _unused) = Listener::start(
+                address,
+                identity,
+                trust,
+                policy
+                    .with_station(socket.clone(), service_uid())
+                    .with_presenter(|target, read| {
+                        if target.path().starts_with("/api/v1/status/") {
+                            STATUS_READS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        rptadv_controller_api_client::present(target, read)
+                    }),
+            )
+            .unwrap();
+            let health = client.get("/api/v1/health/");
+            assert_eq!(health.code, 200);
+            let revision = health.body["status"]["desired_revision"].as_str().unwrap();
+            if let Some(expected) = prior.replace(revision.to_owned()) {
+                assert_eq!(revision, expected);
+            }
+            assert_eq!(client.get("/api/v1/").code, 200);
+            let spec = client.get("/api/v1/openapi.json");
+            assert_eq!(spec.code, 200);
+            assert!(spec.body["paths"]["/health/"]["get"].is_object());
+            let snapshot = "/api/v1/status/snapshot/?site=true";
+            let stream = "/api/v1/status/stream/?site=true";
+            let page = client.get(snapshot);
+            assert_eq!(page.code, 200);
+            assert_eq!(page.body["_links"]["rpt:status-stream"]["href"], stream);
+            assert!(!page.headers.contains_key("etag"));
+            let expired = client.get(&format!(
+                "{snapshot}&cursor=361c602c-7664-4600-990d-6bd6cae4b32c&page=1"
+            ));
+            assert_eq!(expired.code, 410);
+            assert_eq!(
+                expired.body["_links"]["rpt:status-snapshot"]["href"],
+                snapshot
+            );
+            let upgrade = client.get(stream);
+            assert_eq!(upgrade.code, 426);
+            assert_eq!(upgrade.headers["upgrade"], "websocket");
+            assert_eq!(
+                upgrade.body["_links"]["rpt:status-snapshot"]["href"],
+                snapshot
+            );
+            assert_eq!(STATUS_READS.swap(0, Ordering::Relaxed), 3);
+            // The station renders the PUT acknowledgment. Both independent TLS
+            // listeners must produce the same representation from the public view.
+            let submitted = draft.get_or_insert_with(|| {
+                let reply = operation(&client, json!({"submitted":false}));
+                assert_eq!(reply.code, 200, "{}", reply.body);
+                assert_eq!(reply.body["receipt"]["state"], "draft");
+                reply
+            });
+            let index = client.get("/api/v1/operations/");
+            assert_eq!(index.code, 200);
+            let link = &submitted.body["_links"]["self"];
+            assert_eq!(
+                index.body["_links"]["item"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| *item == link)
+                    .count(),
+                1
+            );
+            let href = link["href"].as_str().unwrap();
+            let rendered = client.get(href);
+            assert_eq!(rendered.code, 200);
+            assert_eq!(rendered.body, submitted.body);
+            // The PUT returns the document. GET publishes the conditional edit validator.
+            assert_eq!(
+                rendered.headers["etag"],
+                rptadv_controller_api_client::validator(href, "", &submitted.body)
+            );
+        }
+    });
+    assert!(!socket.exists());
+}
+
 /// Exercise the public management descriptor and a real, separately authenticated listener.
 pub(super) fn bootstrap(scenario: &Scenario<'_>) {
     let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());

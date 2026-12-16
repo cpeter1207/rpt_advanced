@@ -1389,6 +1389,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rptadv-controller-api-client"
+version = "0.1.0-alpha25"
+dependencies = [
+ "bindgen",
+ "rpt-advanced-core",
+ "rptadv-controller-routes",
+ "rptadv-json",
+ "rptadv-peer-support",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rptadv-controller-routes"
 version = "0.1.0-alpha.2"
 source = "git+https://github.com/cpeter1207/librptadvcontrollerapi?rev=a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667#a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667"
@@ -1461,6 +1474,7 @@ dependencies = [
  "rptadv-codec-client",
  "rptadv-control-standalone-adapter",
  "rptadv-json",
+ "rptadv-station-ipc",
  "rustix",
  "rustls",
  "serde",
@@ -1504,6 +1518,7 @@ dependencies = [
  "rpt-advanced-core",
  "rpt-advanced-standalone",
  "rptadv-control-standalone-adapter",
+ "rptadv-controller-api-client",
  "rptadv-controller-routes",
  "rptadv-file-adapter",
  "rptadv-jitter-client",
@@ -2242,6 +2257,9 @@ name = "uuid"
 version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "vcpkg"
@@ -2500,6 +2518,9 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"

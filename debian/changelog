@@ -1,3 +1,12 @@
+rpt-advanced (0.1.0~alpha35-1) unstable; urgency=medium
+
+  * Support a separately supervised API listener through bounded station
+    connections. Keep the embedded listener as the default.
+  * Share HAL discovery, OpenAPI and response rendering with the API
+    process while retaining authorization and durable station state.
+
+ -- Codex <codex@users.noreply.github.com>  Wed, 16 Dec 2026 00:48:00 +0000
+
 rpt-advanced (0.1.0~alpha34-1) unstable; urgency=medium
 
   * Use the released status and controller API libraries for status

@@ -6,20 +6,19 @@ mod peer;
 mod query;
 mod webrtc;
 
-use super::{Api, Fault, Id, Observed, Snapshot, fresh, response};
+use super::stage::status as presentation;
+pub(super) use super::stage::status::{SNAPSHOT, STREAM, scoped as scoped_view};
+use super::{Api, Fault, Id, Observed, Snapshot, fresh};
 #[cfg(test)]
 use model::Owner;
 use model::{Capture, RecordKey, Stamp};
-use pages::{Pages, scoped};
-pub(super) fn scoped_view(path: &str, query: &str) -> String {
-    scoped(path, query)
-}
+use pages::Pages;
 pub(super) use query::profile;
 use query::{Query, Selection};
 use rpt_advanced_core::management::routes::{Route, Target};
 use rptadv_peer_support::https::{
-    AdmittedRequest, BrowserPrincipal, Response, ServiceId, StatusCode, StatusMeter,
-    StatusPublisher, StatusResyncReason, StatusStream, same_status_observation,
+    AdmittedRequest, BrowserPrincipal, ReadBody, Response, ServiceId, StatusMeter, StatusPublisher,
+    StatusRead, StatusResyncReason, StatusStream, same_status_observation,
 };
 use serde_json::{Value, json};
 use std::{
@@ -27,9 +26,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-pub(super) const SNAPSHOT: &str = "/status/snapshot/";
-pub(super) const STREAM: &str = "/status/stream/";
 
 const PAGE_TTL: Duration = Duration::from_secs(20);
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -39,6 +35,7 @@ const LINK_DIAGNOSTIC_INTERVAL_MS: u64 = 1_000;
 struct Subscriber {
     selection: Selection,
     sink: StatusPublisher,
+    account: Option<Id>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -96,6 +93,7 @@ impl Published {
         &mut self,
         selection: Selection,
         sink: StatusPublisher,
+        account: Option<Id>,
     ) -> Result<Arc<Capture>, Fault> {
         let capture = self.capture(&selection)?;
         self.subscribers
@@ -104,7 +102,11 @@ impl Published {
             .try_reserve(1)
             .map_err(|_| Fault::Unavailable)?;
         sink.seed_meters(selected_meters(&capture, &selection));
-        self.subscribers.push(Subscriber { selection, sink });
+        self.subscribers.push(Subscriber {
+            selection,
+            sink,
+            account,
+        });
         Ok(capture)
     }
 
@@ -422,6 +424,26 @@ impl StatusApi {
         }
     }
 
+    /// Only the projection worker admits new streams. Fetch one bounded roster
+    /// outside the publication lock so a slow broker cannot hold up station events.
+    pub(super) fn recheck_browsers(&self, load: impl FnOnce() -> Result<BTreeSet<Id>, Fault>) {
+        {
+            let mut hub = self.published.lock().expect("status observations");
+            hub.subscribers.retain(|sub| sub.sink.is_open());
+            if !hub.subscribers.iter().any(|sub| sub.account.is_some()) {
+                return;
+            }
+        }
+        // A missing account or unavailable roster ends delegated streams. Dropping
+        // their publishers wakes both local and relayed readers, even when idle.
+        let permitted = load().unwrap_or_default();
+        self.published
+            .lock()
+            .expect("status observations")
+            .subscribers
+            .retain(|sub| sub.account.is_none_or(|id| permitted.contains(&id)));
+    }
+
     pub(super) fn tick(&self, source: impl FnOnce() -> Option<(Observed, Arc<Snapshot>)>) {
         let now = Instant::now();
         let mut last_tick = self.last_tick.lock().expect("status cadence");
@@ -517,29 +539,30 @@ impl StatusApi {
                     .expect("status observations")
                     .capture(&query.selection)?;
             }
-            let target = scoped(STREAM, &query.selection.selector);
-            let mut links = api.links(&target, &route.profile);
-            links["rpt:status-snapshot"] = api.href(&scoped(SNAPSHOT, &query.selection.selector));
-            let mut reply = response(
-                StatusCode::UPGRADE_REQUIRED,
-                json!({"error":"upgrade_required","_links":links}),
-                Some(route),
-                "application/hal+json",
+            return public_read(
+                request,
+                route,
+                api,
+                StatusRead::Upgrade(query.selection.selector),
             );
-            reply
-                .headers_mut()
-                .insert("upgrade", "websocket".parse().expect("upgrade token"));
-            return Ok(Output::Http(reply));
         }
         let (sink, mut stream) = StatusStream::new(boot.to_string(), Vec::new(), query.meter_hz);
+        // Bind to the account resolved at admission, never to a reusable login name.
+        let account = request
+            .browser_principal()
+            .and_then(|_| super::access::actor_account(request.actor.as_str()));
         let capture = self
             .published
             .lock()
             .expect("status observations")
-            .subscribe(query.selection.clone(), sink)?;
+            .subscribe(query.selection.clone(), sink, account)?;
         let pages = Pages::new(capture, query.selection, fresh()?)?;
         let documents = (0..pages.len())
-            .map(|index| pages.document(api, boot, index, true))
+            .map(|index| {
+                pages
+                    .page(boot, index)
+                    .map(|page| presentation::document(&api.mount, page, true))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         stream.set_snapshot_pages(documents);
         Ok(Output::Stream(stream))
@@ -558,23 +581,15 @@ impl StatusApi {
             browser: request.browser_principal().cloned(),
         };
         let now = Instant::now();
-        let (status, document) = if let Some((id, index)) = query.page {
+        let read = if let Some((id, index)) = query.page {
             let pages = self
                 .published
                 .lock()
                 .expect("status observations")
                 .continuation(id, &reader, &query.selection, now)?;
             match pages {
-                Some(pages) => (StatusCode::OK, pages.document(api, boot, index, false)?),
-                None => {
-                    let fresh = scoped(SNAPSHOT, &query.selection.selector);
-                    let mut links = api.links(&fresh, &route.profile);
-                    links["rpt:status-snapshot"] = api.href(&fresh);
-                    (
-                        StatusCode::GONE,
-                        json!({"error":"expired_snapshot","_links":links}),
-                    )
-                }
+                Some(pages) => StatusRead::Page(Box::new(pages.page(boot, index)?)),
+                None => StatusRead::Expired(query.selection.selector),
             }
         } else {
             let capture = self
@@ -584,18 +599,31 @@ impl StatusApi {
                 .capture(&query.selection)?;
             let id = fresh()?;
             let pages = Pages::new(capture, query.selection, id)?;
-            let document = pages.document(api, boot, 0, false)?;
+            let page = pages.page(boot, 0)?;
             if pages.len() > 1 {
                 self.published
                     .lock()
                     .expect("status observations")
                     .retain_capture(id, reader, pages, Instant::now());
             }
-            (StatusCode::OK, document)
+            StatusRead::Page(Box::new(page))
         };
-        let response = response(status, document, Some(route), "application/hal+json");
-        Ok(Output::Http(response))
+        public_read(request, route, api, read)
     }
+}
+
+fn public_read(
+    request: &AdmittedRequest,
+    route: &Route,
+    api: &Api,
+    read: StatusRead,
+) -> Result<Output, Fault> {
+    let reply = if request.wants_projection() {
+        api.project("", ReadBody::Status(read))?
+    } else {
+        presentation::response(&api.mount, route, read).map_err(|_| Fault::Unavailable)?
+    };
+    Ok(Output::Http(reply))
 }
 
 pub(super) enum Output {
@@ -665,7 +693,7 @@ mod tests {
         let readers = (0..32)
             .map(|_| {
                 let (sink, stream) = StatusStream::new(PORT.to_owned(), Vec::new(), None);
-                assert_eq!(hub.subscribe(scope(port), sink).unwrap().cursor, 0);
+                assert_eq!(hub.subscribe(scope(port), sink, None).unwrap().cursor, 0);
                 stream
             })
             .collect::<Vec<_>>();
@@ -673,6 +701,40 @@ mod tests {
         drop(readers);
         hub.publish(capture(port), &BTreeMap::new());
         assert!(hub.subscribers.is_empty());
+    }
+
+    #[test]
+    fn browser_checks_share_one_unlocked_roster_and_leave_native_streams_alone() {
+        let api = StatusApi::new();
+        let port = PORT.parse().unwrap();
+        let active = fresh().unwrap();
+        let removed = fresh().unwrap();
+        let mut hub = api.published.lock().unwrap();
+        hub.publish(capture(port), &BTreeMap::new());
+        let streams = [None, Some(active), Some(removed), Some(active)].map(|account| {
+            let (sink, stream) = StatusStream::new(PORT.to_owned(), Vec::new(), None);
+            hub.subscribe(scope(port), sink, account).unwrap();
+            stream
+        });
+        drop(hub);
+        let accounts = || {
+            api.published
+                .lock()
+                .unwrap()
+                .subscribers
+                .iter()
+                .map(|subscriber| subscriber.account)
+                .collect::<Vec<_>>()
+        };
+        api.recheck_browsers(|| {
+            assert!(api.published.try_lock().is_ok());
+            Ok([active].into())
+        });
+        assert_eq!(accounts(), [None, Some(active), Some(active)]);
+        api.recheck_browsers(|| Err(Fault::Unavailable));
+        assert_eq!(accounts(), [None]);
+        api.recheck_browsers(|| panic!("native streams need no account lookups"));
+        drop(streams);
     }
 
     #[test]
@@ -821,7 +883,7 @@ mod tests {
         let mut hub = Published::default();
         hub.publish(capture(port), &owners);
         let (sink, _stream) = StatusStream::new(PORT.to_owned(), Vec::new(), None);
-        let cut = hub.subscribe(scope(port), sink).unwrap();
+        let cut = hub.subscribe(scope(port), sink, None).unwrap();
         hub.apply(
             vec![
                 Edge {
@@ -1088,7 +1150,7 @@ mod tests {
         let mut selection = scope(port);
         selection.topics.insert(query::Topic::Meters);
         let (sink, _stream) = StatusStream::new(PORT.to_owned(), Vec::new(), Some(10));
-        let subscribed = hub.subscribe(selection.clone(), sink).unwrap();
+        let subscribed = hub.subscribe(selection.clone(), sink, None).unwrap();
         assert_eq!(subscribed.records.len(), 3);
         let mut pending = capture.clone();
         pending
@@ -1367,7 +1429,7 @@ mod tests {
         let api = Api::new("/api/v1").unwrap();
         let mut ports = 0;
         for index in 0..pages.len() {
-            let page = pages.document(&api, first, index, false).unwrap();
+            let page = presentation::document(&api.mount, pages.page(first, index).unwrap(), false);
             assert_eq!(page["snapshot_id"], PORT);
             assert_eq!(page["selection"]["all_ports"], true);
             assert_eq!(page["selection"]["ports"], json!([]));
@@ -1441,7 +1503,7 @@ mod tests {
             .unwrap();
         let mut rows = 0;
         for index in 0..saved.len() {
-            let page = saved.document(&api, port, index, false).unwrap();
+            let page = presentation::document(&api.mount, saved.page(port, index).unwrap(), false);
             assert!(serde_json::to_vec(&page).unwrap().len() <= 4 * 1024 * 1024);
             assert_eq!(page["snapshot_id"], PORT);
             assert_eq!(page["state_cursor"], "0");
@@ -1512,7 +1574,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let api = Api::new("/api/v1").unwrap();
-        let page = newest.document(&api, port, 0, false).unwrap();
+        let page = presentation::document(&api.mount, newest.page(port, 0).unwrap(), false);
         assert_eq!(
             page["_links"]["next"]["href"],
             format!(
@@ -1520,7 +1582,7 @@ mod tests {
                 id(retained)
             )
         );
-        let stream = newest.document(&api, port, 1, true).unwrap();
+        let stream = presentation::document(&api.mount, newest.page(port, 1).unwrap(), true);
         assert_eq!(
             stream["_links"]["self"]["href"],
             "/api/v1/status/snapshot/?site=true"
