@@ -1,7 +1,7 @@
-//! Optional private health reader for the standalone controller's root job worker.
+//! Separate, optional station channels for the standalone controller's root job worker.
 use super::{Engine, spawn_management_worker};
-use crate::station_ipc::Channel;
-use serde_json::json;
+use crate::{management::StationWriter, station_ipc::Channel};
+use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
     io,
@@ -9,7 +9,12 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::UnixSocket, runtime::Builder, time::timeout};
+use tokio::{net::UnixSocket, runtime::Builder, sync::watch, time::timeout};
+
+enum Endpoint {
+    Probe,
+    Recovery(StationWriter),
+}
 
 /// Only a successful bind owns a path. Refuse existing entries, including other listeners.
 struct BoundPath(PathBuf);
@@ -23,17 +28,25 @@ impl Drop for BoundPath {
 impl Engine {
     /// The standalone systemd unit supplies the private runtime directory. An opt-in
     /// on another host must never bind this appliance endpoint.
-    pub(in crate::lifecycle) fn start_station_probe(self: &Arc<Self>) {
-        self.start_probe_at(
-            std::env::var_os("RPT_ADVANCED_STATION_PROBE").as_deref(),
-            std::env::var_os("RUNTIME_DIRECTORY").as_deref(),
-            Path::new("/run/rpt-advanced"),
-            0,
-        );
+    pub(in crate::lifecycle) fn start_station_channels(self: &Arc<Self>, writer: StationWriter) {
+        let runtime = std::env::var_os("RUNTIME_DIRECTORY");
+        for (endpoint, flag) in [
+            (Endpoint::Probe, "RPT_ADVANCED_STATION_PROBE"),
+            (Endpoint::Recovery(writer), "RPT_ADVANCED_STATION_RECOVERY"),
+        ] {
+            self.start_channel_at(
+                endpoint,
+                std::env::var_os(flag).as_deref(),
+                runtime.as_deref(),
+                Path::new("/run/rpt-advanced"),
+                0,
+            );
+        }
     }
 
-    fn start_probe_at(
+    fn start_channel_at(
         self: &Arc<Self>,
+        endpoint: Endpoint,
         setting: Option<&OsStr>,
         runtime: Option<&OsStr>,
         directory: &Path,
@@ -42,11 +55,24 @@ impl Engine {
         if setting != Some(OsStr::new("1")) || runtime != Some(directory.as_os_str()) {
             return;
         }
-        let path = directory.join("station-probe.sock");
+        let (socket, name, notice) = match endpoint {
+            Endpoint::Probe => (
+                "station-probe.sock",
+                "rpt-station-probe",
+                "station readiness probe unavailable",
+            ),
+            Endpoint::Recovery(_) => (
+                "station-recovery.sock",
+                "rpt-station-recovery",
+                "station recovery unavailable",
+            ),
+        };
+        let path = directory.join(socket);
         let engine = Arc::clone(self);
-        match spawn_management_worker("rpt-station-probe", move || {
-            if engine.serve_probe(path, uid).is_err() {
-                engine.probe_unavailable();
+        let shutdown = self.management_state.station_shutdown.subscribe();
+        match spawn_management_worker(name, move || {
+            if engine.serve_channel(endpoint, path, uid, shutdown).is_err() {
+                engine.services.scheduler_notice(notice);
             }
         }) {
             Ok(job) => self
@@ -54,18 +80,19 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(job),
-            Err(_) => self.probe_unavailable(),
+            Err(_) => self.services.scheduler_notice(notice),
         }
-    }
-
-    fn probe_unavailable(&self) {
-        self.services
-            .scheduler_notice("station readiness probe unavailable");
     }
 
     /// Bind off the station executor. Limit outstanding connects and run just one
     /// exchange at a time on a dedicated, cancellable I/O thread.
-    fn serve_probe(&self, path: PathBuf, uid: u32) -> io::Result<()> {
+    fn serve_channel(
+        &self,
+        endpoint: Endpoint,
+        path: PathBuf,
+        uid: u32,
+        mut shutdown: watch::Receiver<()>,
+    ) -> io::Result<()> {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         runtime.block_on(async {
             let socket = UnixSocket::new_stream()?;
@@ -75,23 +102,37 @@ impl Engine {
             loop {
                 let next = async {
                     let (stream, _) = listener.accept().await?;
-                    let exchange = self.probe_exchange(stream, uid);
+                    let exchange = self.exchange(&endpoint, stream, uid);
                     let _ = timeout(Duration::from_secs(1), exchange).await;
                     io::Result::Ok(())
                 };
                 tokio::select! {
                     biased;
-                    _ = self.management_state.probe_shutdown.notified() => return Ok(()),
+                    _ = shutdown.changed() => return Ok(()),
                     result = next => result?,
                 }
             }
         })
     }
 
-    /// Read exactly one observation, without touching storage, grants, or interactive activity.
-    async fn probe_exchange(&self, stream: tokio::net::UnixStream, uid: u32) -> io::Result<()> {
+    async fn exchange(
+        &self,
+        endpoint: &Endpoint,
+        stream: tokio::net::UnixStream,
+        uid: u32,
+    ) -> io::Result<()> {
         let mut peer = Channel::<1024>::negotiate(stream, uid).await?;
-        if peer.receive().await? != json!({"op":"health"}) {
+        let request = peer.receive().await?;
+        let response = match endpoint {
+            Endpoint::Probe => self.read_probe(request)?,
+            Endpoint::Recovery(writer) => writer.recover(request).await?,
+        };
+        peer.send(&response).await
+    }
+
+    /// Read exactly one observation, without touching storage, grants, or interactive activity.
+    fn read_probe(&self, request: Value) -> io::Result<Value> {
+        if request != json!({"op":"health"}) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         // Never wait behind publication or consult the host clock for a two-field read.
@@ -103,8 +144,7 @@ impl Engine {
                 .map_err(|_| io::ErrorKind::WouldBlock)?;
             (self.status_ready(), state.1.active_revision.clone())
         };
-        peer.send(&crate::management::probe_status(ready, revision))
-            .await
+        Ok(crate::management::probe_status(ready, revision))
     }
 }
 

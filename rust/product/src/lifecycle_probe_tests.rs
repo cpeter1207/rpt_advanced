@@ -90,20 +90,45 @@ fn station_probe_is_an_optional_private_reader_of_live_station_health() {
         (enabled, None),
         (enabled, Some(OsStr::new("/run/asterisk"))),
     ] {
-        engine.start_probe_at(setting, actual, directory, uid);
+        engine.start_channel_at(Endpoint::Probe, setting, actual, directory, uid);
         assert!(engine.jobs.lock().unwrap().is_empty());
         assert!(!path.exists());
     }
     fs::write(&path, b"not a socket").unwrap();
-    engine.start_probe_at(enabled, runtime, directory, uid);
+    engine.start_channel_at(Endpoint::Probe, enabled, runtime, directory, uid);
     wait_for(|| lifecycle::fixture_jobs_finished(&engine));
     assert_eq!(fs::read(&path).unwrap(), b"not a socket");
     fs::remove_file(&path).unwrap();
     REFUSE_WORKER_START.set(true);
-    engine.start_probe_at(enabled, runtime, directory, uid);
+    engine.start_channel_at(Endpoint::Probe, enabled, runtime, directory, uid);
     assert!(!path.exists());
-    engine.start_probe_at(enabled, runtime, directory, uid);
+    engine.start_channel_at(Endpoint::Probe, enabled, runtime, directory, uid);
     wait_for(|| UnixStream::connect(&path).is_ok());
+    let recovery = directory.join("station-recovery.sock");
+    engine.start_channel_at(
+        Endpoint::Recovery(StationWriter::disconnected()),
+        enabled,
+        runtime,
+        directory,
+        uid,
+    );
+    wait_for(|| UnixStream::connect(&recovery).is_ok());
+    let recovery_client = || {
+        let mut client = UnixStream::connect(&recovery).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        send(&mut client, HELLO);
+        assert_eq!(receive(&mut client), json!({"version":1}));
+        client
+    };
+    let mut client = recovery_client();
+    send(&mut client, HEALTH);
+    closed(&mut client);
+    let mut client = recovery_client();
+    send(&mut client, r#"{"op":"desired"}"#);
+    assert_eq!(receive(&mut client), json!({"error":"unavailable"}));
+    closed(&mut client);
     let hello = || {
         let mut client = connect();
         send(&mut client, HELLO);
@@ -126,6 +151,7 @@ fn station_probe_is_an_optional_private_reader_of_live_station_health() {
     }
     for invalid in [
         HELLO,
+        r#"{"op":"desired"}"#,
         r#"{"op":"apply_configuration"}"#,
         r#"{"op":"health","revision":"other"}"#,
         r#"{"op":"health","op":"health"}"#,
@@ -193,9 +219,12 @@ fn station_probe_is_an_optional_private_reader_of_live_station_health() {
     send(&mut oversize, HEALTH);
     closed(&mut oversize);
     let mut pending = hello();
+    let mut recovery_pending = recovery_client();
     assert_eq!(lifecycle::fixture_stop(), 0);
     closed(&mut pending);
+    closed(&mut recovery_pending);
     assert!(!path.exists());
+    assert!(!recovery.exists());
     fs::remove_dir(directory).unwrap();
 }
 

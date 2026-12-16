@@ -37,7 +37,7 @@ pub(super) struct ManagementState {
     pub(super) status_edges: OnceLock<Arc<crate::management::status::edges::EdgeQueue>>,
     state: Mutex<(u64, Observed)>,
     observing: AtomicBool,
-    pub(super) probe_shutdown: tokio::sync::Notify,
+    pub(super) station_shutdown: tokio::sync::watch::Sender<()>,
     pub(super) reload: Mutex<Option<crate::management::HostReload>>,
 }
 impl ManagementState {
@@ -47,7 +47,7 @@ impl ManagementState {
             status_edges: Default::default(),
             state: Default::default(),
             observing: Default::default(),
-            probe_shutdown: Default::default(),
+            station_shutdown: tokio::sync::watch::channel(()).0,
             reload: Default::default(),
         }
     }

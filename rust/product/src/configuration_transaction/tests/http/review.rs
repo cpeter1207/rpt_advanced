@@ -59,6 +59,7 @@ mod cases {
         macro_draft_preserves_its_public_receipt_across_boots,
         uncertain_draft_submission,
         host_reload_lost_confirmation,
+        station_recovery,
         shutdown_pending_save,
         single_port_mode,
         legacy_multiport_mode,
@@ -684,7 +685,7 @@ fn host_reload_lost_confirmation(fixture: &Fixture) {
     assert_eq!(state.last_known_good.unwrap().revision.as_str(), "first");
 }
 
-fn shutdown_pending_save(scenario: &mut Scenario<'_>) {
+fn pending_save(scenario: &mut Scenario<'_>) -> String {
     let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
     let (backup, revision, last_good) = scenario.serve(inputs(), |client, runtime| {
         let health = client.get("/api/v1/health/");
@@ -724,7 +725,11 @@ fn shutdown_pending_save(scenario: &mut Scenario<'_>) {
     assert_eq!(state.desired.revision.as_str(), revision);
     assert_eq!(state.last_known_good.unwrap().revision.as_str(), last_good);
     drop(backup);
+    revision
+}
 
+fn shutdown_pending_save(scenario: &mut Scenario<'_>) {
+    let revision = pending_save(scenario);
     scenario.serve(inputs(), |client, _| {
         let health = client.get("/api/v1/health/");
         assert_eq!(health.code, 200);
@@ -750,6 +755,98 @@ fn shutdown_pending_save(scenario: &mut Scenario<'_>) {
         assert_eq!(confirmed.body["status"]["active_revision"], revision);
         assert_eq!(confirmed.body["status"]["last_known_good"], revision);
     });
+}
+
+/// Use the pending-save fixture and the real durable writer without serving HTTP.
+fn station_recovery(scenario: &mut Scenario<'_>) {
+    let revision = pending_save(scenario);
+    let runtime = Arc::new(RuntimeFixture::default());
+    let open = || {
+        Coordinator::with_profile_inputs(
+            scenario.fixture.managed_store().unwrap(),
+            KeyId::new("example").unwrap(),
+            "/api/v1",
+            Arc::clone(&runtime),
+            Arc::new(inputs()),
+        )
+        .unwrap()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let app = open();
+    let writer = app.station_writer();
+    let ask = |body| rt.block_on(writer.recover(body)).unwrap();
+    for invalid in [
+        json!({"op":"health"}),
+        json!({"op":"desired","actor":"cli"}),
+        json!({"op":"receipt","boot":"bad","request":"bad"}),
+        json!({"op":"apply","action":"reload_configuration"}),
+    ] {
+        assert!(rt.block_on(writer.recover(invalid)).is_err());
+    }
+    let desired = ask(json!({"op":"desired"}));
+    assert_eq!(desired["revision"], revision);
+    assert_eq!(desired["pending"], true);
+    assert_eq!(desired["etag"].as_str().unwrap().len(), 66);
+    let boot = &desired["boot"];
+    let id = || {
+        rptadv_peer_support::working_files::transaction::new_identity()
+            .unwrap()
+            .to_string()
+    };
+    let request = id();
+    let apply = json!({"op":"apply","boot":boot,"request":request,
+        "revision":revision,"etag":desired["etag"]});
+    let receipt = json!({"op":"receipt","boot":boot,"request":request});
+    assert_eq!(ask(receipt.clone()), json!({"error":"missing"}));
+    for (field, bad) in [
+        ("boot", id()),
+        ("revision", id()),
+        ("etag", format!("\"{}\"", "0".repeat(64))),
+    ] {
+        let mut stale = apply.clone();
+        stale[field] = json!(bad);
+        assert_eq!(ask(stale), json!({"error":"precondition"}));
+    }
+    assert_eq!(runtime.adoptions.load(Ordering::Acquire), 0);
+    let files = WorkingFiles::open(&scenario.fixture.0).unwrap();
+    let guard = files.try_edit().unwrap();
+    assert_eq!(ask(apply.clone()), json!({"error":"conflict"}));
+    drop(guard);
+    runtime.hold.store(true, Ordering::Release);
+    rt.block_on(async {
+        // Simulate the socket timing out while the native owner holds the adoption.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), writer.recover(apply.clone()))
+                .await
+                .is_err()
+        );
+    });
+    assert_eq!(ask(receipt.clone()), json!({"error":"busy"}));
+    assert_eq!(runtime.confirm_pending(), revision);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let completed = json!({"state":"completed"});
+    while ask(receipt.clone()) != completed {
+        assert!(Instant::now() < deadline, "lost the writer's completion");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ask(apply.clone()), completed);
+    assert_eq!(ask(json!({"op":"desired"}))["pending"], false);
+    let mut fresh = apply.clone();
+    fresh["request"] = json!(id());
+    assert_eq!(ask(fresh), json!({"error":"precondition"}));
+    drop(app);
+    assert_eq!(ask(receipt.clone()), json!({"error":"unavailable"}));
+    let reopened = open();
+    let writer = reopened.station_writer();
+    assert_eq!(rt.block_on(writer.recover(receipt)).unwrap(), completed);
+    assert_eq!(
+        rt.block_on(writer.recover(apply)).unwrap(),
+        json!({"error":"precondition"})
+    );
+    assert_eq!(runtime.adoptions.load(Ordering::Acquire), 1);
 }
 
 fn uncertain_draft_submission(scenario: &mut Scenario<'_>) {
@@ -3944,6 +4041,7 @@ pub(super) fn run(
         "full-operation-ledger" => full_operation_ledger(&mut scenario),
         "uncertain-draft-submission" => uncertain_draft_submission(&mut scenario),
         "host-reload-lost-confirmation" => host_reload_lost_confirmation(fixture),
+        "station-recovery" => station_recovery(&mut scenario),
         "shutdown-pending-save" => shutdown_pending_save(&mut scenario),
         "single-port-mode" => scenario.serve(inputs(), single_port_mode),
         "legacy-multiport-mode" | "legacy-multiport-reload-single" => {

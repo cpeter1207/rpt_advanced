@@ -1,5 +1,6 @@
 //! Boot-scoped request identities and durable admission before any side effect.
 mod protected;
+mod station_recovery;
 use super::*;
 use protected::Operands;
 use rpt_advanced_core::{
@@ -11,6 +12,7 @@ use rptadv_peer_support::{
     https::ServiceId,
     working_files::{EditGuard, immutable::InstallError},
 };
+pub(super) use station_recovery::RecoveryRequest;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // The leading @ is outside the authenticated TLS ServiceId alphabet.
@@ -550,7 +552,7 @@ impl<R: Runtime> Backend<R> {
         );
         self.edit_operation(
             OperationInput {
-                actor: req.actor.as_str(),
+                actor: station_recovery::http_actor(req.actor.as_str(), boot)?,
                 connection: Some(&req.connection),
                 method: req.method.clone(),
                 headers: &req.headers,
@@ -562,9 +564,8 @@ impl<R: Runtime> Backend<R> {
         )
     }
 
-    /// Capture the validated working state before creating a normal, durable submission.
-    /// The queue accepts no paths, actors, actions or validators from the signal caller.
-    pub(super) fn service_reload(&self) -> Result<(), Fault> {
+    /// Capture one validated selection and the same desired validator served over HTTPS.
+    fn service_selection(&self) -> Result<(Arc<Snapshot>, String), Fault> {
         self.refresh(false)?;
         let snapshot = self
             .cached
@@ -573,13 +574,34 @@ impl<R: Runtime> Backend<R> {
             .clone()
             .ok_or(Fault::Unavailable)?;
         let tag = self.desired_validator(&snapshot)?;
+        Ok((snapshot, tag))
+    }
+
+    /// The queue accepts no paths, actors, actions or validators from the signal caller.
+    pub(super) fn service_reload(&self) -> Result<(), Fault> {
+        let (snapshot, tag) = self.service_selection()?;
         let fingerprint = snapshot.working.as_ref().ok_or(Fault::Storage)?;
-        let body = serde_json::to_vec(&json!({"configuration":{
+        let configuration = json!({
             "submitted":true, "action":{"action":"reload_configuration"},
             "desired_etag":tag, "working_fingerprint":fingerprint
-        }}))
-        .map_err(|_| Fault::Storage)?;
-        let request = fresh()?;
+        });
+        let receipt = self.service_operation(HOST_RELOAD, fresh()?, configuration)?;
+        match receipt["receipt"]["state"].as_str() {
+            Some("completed") => Ok(()),
+            Some("rejected") => Err(Fault::Conflict),
+            _ => Err(Fault::DurabilityUnknown),
+        }
+    }
+
+    /// Submit through the same operation ledger, writer lease and guarded activation.
+    fn service_operation(
+        &self,
+        actor: &str,
+        request: Id,
+        configuration: Value,
+    ) -> Result<Value, Fault> {
+        let body = serde_json::to_vec(&json!({"configuration":configuration}))
+            .map_err(|_| Fault::Storage)?;
         let target = format!("{}/operations/{}/{request}/", self.api.mount, self.boot);
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -588,7 +610,7 @@ impl<R: Runtime> Backend<R> {
         );
         let (_, receipt) = self.edit_operation(
             OperationInput {
-                actor: HOST_RELOAD,
+                actor,
                 connection: None,
                 method: Method::PUT,
                 target: &target,
@@ -598,11 +620,7 @@ impl<R: Runtime> Backend<R> {
             self.boot,
             request,
         )?;
-        match receipt["receipt"]["state"].as_str() {
-            Some("completed") => Ok(()),
-            Some("rejected") => Err(Fault::Conflict),
-            _ => Err(Fault::DurabilityUnknown),
-        }
+        Ok(receipt)
     }
 
     fn edit_operation(
@@ -761,6 +779,13 @@ impl<R: Runtime> Backend<R> {
                 self.runtime.inhibit_uncertain(None, fault);
                 fault
             })?;
+            // Recovery retries already returned their frozen receipt above. A new
+            // appliance apply also requires a pending selection under this edit guard.
+            if req.actor == station_recovery::actor(boot)
+                && selected.state.activation != Activation::Pending
+            {
+                return Err(Fault::PreconditionFailed);
+            }
             if selected.status == StartupStatus::SecretsUnavailable {
                 self.runtime.inhibit_uncertain(
                     Some(selected.state.desired.revision.as_str()),

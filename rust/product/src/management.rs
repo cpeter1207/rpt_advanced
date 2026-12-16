@@ -1445,22 +1445,31 @@ fn lock_error(error: CaptureError) -> Fault {
 enum WriteRequest {
     Http(Box<AdmittedRequest>),
     HostReload(SyncSender<Result<(), Fault>>),
+    StationRecovery(
+        operations::RecoveryRequest,
+        tokio::sync::oneshot::Sender<Result<Value, Fault>>,
+    ),
     RecordedAnnouncement(recorded_announcements::Edit, SyncSender<Result<Id, Fault>>),
 }
 
 /// Weak sender held by the native service frontend. The store worker drains on
 /// coordinator drop even if a frontend still owns its last receipt.
-pub(crate) struct HostReload {
+pub(crate) struct StationWriter {
     writer: std::sync::Weak<SyncSender<WriteRequest>>,
     busy: Arc<std::sync::atomic::AtomicBool>,
-    receipt: Option<mpsc::Receiver<Result<(), Fault>>>,
 }
 
-impl HostReload {
-    pub(crate) fn begin(&mut self) -> Result<(), Fault> {
-        if self.receipt.is_some() {
-            return Err(Fault::Conflict);
+impl StationWriter {
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self {
+            writer: Default::default(),
+            busy: Default::default(),
         }
+    }
+
+    /// Share the existing single admission slot with HTTP edits and lifecycle reload.
+    fn submit(&self, request: WriteRequest) -> Result<(), Fault> {
         let writer = self.writer.upgrade().ok_or(Fault::Unavailable)?;
         self.busy
             .compare_exchange(
@@ -1470,11 +1479,27 @@ impl HostReload {
                 std::sync::atomic::Ordering::Acquire,
             )
             .map_err(|_| Fault::Conflict)?;
-        let (send, receive) = mpsc::sync_channel(1);
-        if writer.try_send(WriteRequest::HostReload(send)).is_err() {
+        if writer.try_send(request).is_err() {
             self.busy.store(false, std::sync::atomic::Ordering::Release);
             return Err(Fault::Unavailable);
         }
+        Ok(())
+    }
+}
+
+/// One lifecycle reload receipt remains attached to the originating host.
+pub(crate) struct HostReload {
+    writer: StationWriter,
+    receipt: Option<mpsc::Receiver<Result<(), Fault>>>,
+}
+
+impl HostReload {
+    pub(crate) fn begin(&mut self) -> Result<(), Fault> {
+        if self.receipt.is_some() {
+            return Err(Fault::Conflict);
+        }
+        let (send, receive) = mpsc::sync_channel(1);
+        self.writer.submit(WriteRequest::HostReload(send))?;
         self.receipt = Some(receive);
         Ok(())
     }
@@ -1747,6 +1772,14 @@ impl<R: Runtime> Coordinator<R> {
                             let _foreground = writer.runtime.user_activity();
                             let _ = reply.send(writer.service_reload());
                         }
+                        Ok(WriteRequest::StationRecovery(request, reply)) => {
+                            // The durable writer completes an admitted operation even if its
+                            // connection has gone away. Release admission before waking the reader.
+                            let outcome = writer.station_recovery(request);
+                            pending.store(false, std::sync::atomic::Ordering::Release);
+                            let _ = reply.send(outcome);
+                            continue;
+                        }
                         Ok(WriteRequest::RecordedAnnouncement(edit, reply)) => {
                             let _foreground = writer.runtime.user_activity();
                             let _ = reply.send(writer.record_announcement(edit));
@@ -1844,10 +1877,16 @@ impl<R: Runtime> Coordinator<R> {
         })
     }
 
-    pub(crate) fn host_reload(&self) -> HostReload {
-        HostReload {
+    pub(crate) fn station_writer(&self) -> StationWriter {
+        StationWriter {
             writer: Arc::downgrade(self.send.as_ref().expect("running coordinator")),
             busy: Arc::clone(&self.busy),
+        }
+    }
+
+    pub(crate) fn host_reload(&self) -> HostReload {
+        HostReload {
+            writer: self.station_writer(),
             receipt: None,
         }
     }
@@ -2449,8 +2488,10 @@ mod request_validation_tests {
         let writer = Arc::new(writer);
         let busy = Arc::new(AtomicBool::new(false));
         let mut reload = HostReload {
-            writer: Arc::downgrade(&writer),
-            busy: Arc::clone(&busy),
+            writer: StationWriter {
+                writer: Arc::downgrade(&writer),
+                busy: Arc::clone(&busy),
+            },
             receipt: None,
         };
         assert_eq!(reload.poll(), Ok(true));
