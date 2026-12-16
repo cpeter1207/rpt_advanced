@@ -17,6 +17,8 @@ use tokio::{net::UnixStream, time::timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod group;
+pub use group::{ListenerAccount, Selection};
 mod listener;
 pub use listener::Listener;
 mod outbound;
@@ -63,7 +65,8 @@ pub struct Active {
 
 struct Session {
     owner: Gateway,
-    account: Authority,
+    account: Option<Authority>,
+    table: Option<group::Table>,
     channel: Channel<LIMIT>,
     grant: Value,
     registering: bool,
@@ -115,6 +118,23 @@ impl Gateway {
         codecs: &[String],
         registration: Option<Registration<'_>>,
     ) -> io::Result<Prepared> {
+        self.open(Some(account), codecs, registration).await
+    }
+
+    /// Negotiate an empty grouped listener with no registrar or dial authority.
+    pub async fn group(self) -> io::Result<Listener> {
+        if self.dial_only {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.open(None, &[], None).await?.activate().await?.shared()
+    }
+
+    async fn open(
+        self,
+        account: Option<Authority>,
+        codecs: &[String],
+        registration: Option<Registration<'_>>,
+    ) -> io::Result<Prepared> {
         if self.dial_only && registration.is_some() {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -122,40 +142,57 @@ impl Gateway {
             let stream = UnixStream::connect(&self.path).await?;
             let mut channel = Channel::connect(stream, self.uid, Some(self.pid)).await?;
             let hello = channel.receive().await?;
-            let worker = hello["worker"].as_str()
+            let worker = hello["worker"]
+                .as_str()
                 .and_then(|value| Uuid::parse_str(value).ok())
                 .ok_or(ErrorKind::InvalidData)?;
-            let mut expected=json!({"worker":worker});
-            if self.dial_only {expected["role"]=json!("dial");}
+            let mut expected = json!({"worker":worker});
+            if self.dial_only {
+                expected["role"] = json!("dial");
+            }
             if worker.is_nil() || hello != expected {
                 return Err(ErrorKind::InvalidData.into());
             }
-            let grant = json!({
-                "station":self.station, "worker":worker, "request_id":Uuid::new_v4(),
-                "port_id":Uuid::from_bytes(account.station), "account_id":Uuid::from_bytes(account.account),
-                "generation":account.generation
-            });
-            {
+            let mut grant =
+                json!({"station":self.station, "worker":worker, "request_id":Uuid::new_v4()});
+            if let Some(account) = account {
+                grant["port_id"] = json!(Uuid::from_bytes(account.station));
+                grant["account_id"] = json!(Uuid::from_bytes(account.account));
+                grant["generation"] = json!(account.generation);
                 let mut bytes = Zeroizing::new([0; LIMIT as usize]);
-                let size = frame(account, codecs, registration, &grant, self.dial_only,&mut bytes[..])?;
+                let size = frame(
+                    account,
+                    codecs,
+                    registration,
+                    &grant,
+                    self.dial_only,
+                    &mut bytes[..],
+                )?;
                 channel.send_bytes(&bytes[..size]).await?;
+            } else {
+                grant["listener_id"] = json!(Uuid::new_v4());
+                channel
+                    .send(&json!({"grant":grant,"op":"prepare_group"}))
+                    .await?;
             }
             let mut session = Session {
                 owner: self,
                 account,
+                table: account.is_none().then(group::Table::default),
                 channel,
                 grant,
                 registering: registration.is_some(),
                 worker,
-                sequence:0,
-                shared:false,
-                attached:None,
-                events:None,
-                codecs:codecs.to_owned(),
+                sequence: 0,
+                shared: false,
+                attached: None,
+                events: None,
+                codecs: codecs.to_owned(),
             };
             session.receipt("prepared").await?;
             Ok(Prepared(session))
-        }).await?
+        })
+        .await?
     }
 }
 
@@ -263,8 +300,8 @@ impl Prepared {
 }
 
 impl Active {
-    pub(crate) fn authority(&self) -> Authority {
-        self.session.account
+    pub(crate) fn authority(&self) -> io::Result<Authority> {
+        self.session.account.ok_or(ErrorKind::InvalidInput.into())
     }
 
     /// Require the scalar event profile on every subsequent call under
@@ -506,10 +543,21 @@ impl Active {
     /// attachment for final adoption. Dropping an unused proof must cancel
     /// the reservation. Run authorization off the station audio callback.
     pub async fn listen<P, F: Future<Output = Option<P>>>(
-        mut self,
+        self,
         jitter_ms: [u32; 3],
         expires: u64,
         authorize: impl FnOnce(Caller) -> F,
+        current: impl FnMut(&P) -> bool,
+    ) -> io::Result<(Self, Option<(Peer, P)>)> {
+        self.listen_on(jitter_ms, expires, |_, caller| authorize(caller), current)
+            .await
+    }
+
+    async fn listen_on<P, F: Future<Output = Option<P>>>(
+        mut self,
+        jitter_ms: [u32; 3],
+        expires: u64,
+        authorize: impl FnOnce(Authority, Caller) -> F,
         mut current: impl FnMut(&P) -> bool,
     ) -> io::Result<(Self, Option<(Peer, P)>)> {
         let session = &mut self.session;
@@ -521,11 +569,18 @@ impl Active {
         };
         check()?;
         let receive = async {
-            let mut body = json!({"endpoint":endpoint,"sequence":sequence,"expires":expires,"jitter_ms":jitter_ms});
+            let mut body = json!({"endpoint":endpoint,"sequence":sequence,"expires":expires});
             let mut receipt = json!({"grant":session.grant,"endpoint":endpoint,"sequence":sequence,"state":"refused"});
             if session.shared {
                 body["lease"] = json!("shared");
                 receipt["lease"] = json!("shared");
+            }
+            if let Some(table) = &session.table {
+                let ticket = table.current()?.ticket();
+                body["ticket"] = json!(ticket);
+                receipt["ticket"] = json!(ticket);
+            } else {
+                body["jitter_ms"] = json!(jitter_ms);
             }
             session.request("listen", body).await?;
             let ready = session.channel.receive().await?;
@@ -554,16 +609,27 @@ impl Active {
             query["state"] = json!("authorize");
             query["remote"] = json!(remote);
             query["source"] = json!(source);
+            let (local, jitter_ms) = if let Some(table) = &session.table {
+                let (row, codecs) = table.current()?.resolve(&identity, remote)?;
+                query["port_id"] = json!(Uuid::from_bytes(row.authority.station));
+                session.codecs = codecs;
+                (row.authority, row.jitter_ms)
+            } else {
+                (session.account.ok_or(ErrorKind::InvalidInput)?, jitter_ms)
+            };
             if identity != query {
                 return Err(ErrorKind::InvalidData.into());
             }
             check()?;
             let proof = match timeout(
                 Duration::from_millis(750),
-                authorize(Caller {
-                    remote: remote.into(),
-                    source,
-                }),
+                authorize(
+                    local,
+                    Caller {
+                        remote: remote.into(),
+                        source,
+                    },
+                ),
             )
             .await
             {
@@ -587,6 +653,9 @@ impl Active {
             }
             if query["state"] != "allow" {
                 return Err(ErrorKind::InvalidData.into());
+            }
+            if session.table.is_some() {
+                receipt["port_id"] = query["port_id"].clone();
             }
             let peer = session
                 .attach(endpoint, expires, jitter_ms, result, receipt, recheck)

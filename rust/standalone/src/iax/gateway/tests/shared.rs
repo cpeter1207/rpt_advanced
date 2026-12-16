@@ -130,7 +130,6 @@ async fn concurrent_listener_keeps_distinct_receipts_and_rejects_downgrade() {
             continue;
         }
         let mut listener = active.shared().unwrap();
-        assert_eq!(listener.authority(), selected(4569));
         assert_eq!(listener.registration(), None);
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         let mut routes = Vec::new();
@@ -140,7 +139,8 @@ async fn concurrent_listener_keeps_distinct_receipts_and_rejects_downgrade() {
             listener.listen(
                 [20, 40, 100],
                 expires,
-                move |caller| async move {
+                move |local, caller| async move {
+                    assert_eq!(local, selected(4569));
                     assert_eq!(caller.remote, (716800 + sequence).to_string());
                     if sequence == 2 {
                         std::future::pending().await

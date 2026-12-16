@@ -101,19 +101,18 @@ impl GatewayAdmission {
         expires: u64,
         current: impl Fn(Authority) -> bool + Send + Sync + 'static,
     ) -> io::Result<Listener> {
-        let local = listener.authority();
         let publish = Arc::new(current);
         let current = &Arc::clone(&publish);
         listener
             .listen(
                 jitter_ms,
                 expires,
-                |caller| async move {
+                |local, caller| async move {
                     current(local).then_some(())?;
-                    self.reserve(local, caller).await
+                    Some((local, self.reserve(local, caller).await?))
                 },
-                |_| current(local),
-                move |offer, route| Self::present(offer, route, move || publish(local)),
+                |(local, _)| current(*local),
+                move |(local, offer), route| Self::present(offer, route, move || publish(local)),
             )
             .await
     }
@@ -129,7 +128,7 @@ impl GatewayAdmission {
         expires: u64,
         current: impl Fn(Authority) -> bool,
     ) -> io::Result<Active> {
-        let local = active.authority();
+        let local = active.authority()?;
         let current = &current;
         let (active, leg) = active
             .listen(

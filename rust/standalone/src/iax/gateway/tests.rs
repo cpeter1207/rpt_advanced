@@ -1,5 +1,6 @@
 use super::*;
 
+mod group;
 mod product;
 mod shared;
 use rptadv_station_ipc::service_uid;

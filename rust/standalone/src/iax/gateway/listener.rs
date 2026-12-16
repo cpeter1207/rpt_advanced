@@ -13,7 +13,7 @@ const CAPACITY: usize = 16;
 /// from the non-audio owner. Loss of the single control grant retires all
 /// attached queues and never authorizes a replacement listener.
 pub struct Listener {
-    active: Active,
+    pub(super) active: Active,
     slots: Vec<Slot>,
     pumps: JoinSet<u64>,
 }
@@ -42,10 +42,6 @@ impl Active {
 }
 
 impl Listener {
-    pub(crate) fn authority(&self) -> Authority {
-        self.active.authority()
-    }
-
     /// The registrar state last reported on activation or observation.
     pub fn registration(&self) -> Option<RegistrarState> {
         self.active.registration()
@@ -92,7 +88,7 @@ impl Listener {
         self,
         jitter_ms: [u32; 3],
         expires: u64,
-        authorize: impl FnOnce(Caller) -> F,
+        authorize: impl FnOnce(Authority, Caller) -> F,
         current: impl FnMut(&P) -> bool,
         publish: impl FnOnce(P, Route) -> R + Send + 'static,
     ) -> io::Result<Self> {
@@ -104,7 +100,7 @@ impl Listener {
         }
         let (active, leg) = listener
             .active
-            .listen(jitter_ms, expires, authorize, current)
+            .listen_on(jitter_ms, expires, authorize, current)
             .await?;
         listener.active = active;
         if let Some((peer, proof)) = leg {
