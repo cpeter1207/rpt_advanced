@@ -61,7 +61,7 @@ impl Listener {
         self.active.withdraw().await
     }
 
-    async fn flush(mut self) -> io::Result<Self> {
+    pub(crate) async fn flush(mut self) -> io::Result<Self> {
         while let Some(result) = self.pumps.try_join_next() {
             let retired = result.map_err(io::Error::other)?;
             self.slots.retain(|slot| slot.generation != retired);

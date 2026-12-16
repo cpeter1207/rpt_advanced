@@ -398,3 +398,138 @@ fn managed_dial_selection_never_silently_enables_the_native_path() {
         assert!(status.success());
     }
 }
+
+#[test]
+fn asynchronous_finish_holds_the_fence_without_blocking_station_state() {
+    use crate::host_services::managed_asl::peers::{Attachment, Entry};
+    use crate::host_services::managed_asl::{CodecOrders, Owner, Pending};
+    use std::num::NonZeroU64;
+    unsafe extern "C" fn authorize(
+        _: *const abi::rptadv_asl_identity_v1,
+        _: abi::rptadv_peer_bytes_v1,
+        _: abi::rptadv_peer_bytes_v1,
+        _: *mut *mut c_void,
+    ) -> i32 {
+        -1
+    }
+    unsafe extern "C" fn authorize2(
+        _: *const abi::rptadv_asl_identity_v1,
+        _: abi::rptadv_peer_bytes_v1,
+        _: abi::rptadv_peer_bytes_v1,
+        _: *mut *mut c_void,
+    ) -> i32 {
+        -2
+    }
+    unsafe extern "C" fn complete(_: *mut c_void, _: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn complete2(_: *mut c_void, _: *mut c_void) -> i32 {
+        1
+    }
+    let table = abi::rptadv_asl_admission_v1 {
+        struct_size: size_of::<abi::rptadv_asl_admission_v1>() as u32,
+        abi_version: 1,
+        authorize: Some(authorize),
+        complete: Some(complete),
+    };
+    let old = abi::rptadv_asl_admission_v1 {
+        complete: Some(complete2),
+        ..table
+    };
+    let host = HostServicesOwner::new(None).unwrap();
+    let local = account();
+    for mode in [
+        "incumbent",
+        "pending",
+        "late",
+        "lost",
+        "closed",
+        "stop",
+        "basis",
+        "replacement",
+        "authorize",
+        "complete",
+        "unchanged",
+        "release",
+        "retired",
+        "reverse",
+    ] {
+        let mut state = State {
+            callbacks: Some(old),
+            ingress: mode != "unchanged",
+            ..State::default()
+        };
+        let job =
+            Arc::new(unsafe { state.selection(0, 1, &[], CodecOrders::new(), table) }.unwrap());
+        state.callbacks = Some(table);
+        state.pending = Some(Pending {
+            selection: job.clone(),
+            queued: None,
+            running: true,
+            reply: None,
+        });
+        let (_owner, control) = Receiver::pair();
+        let mut entry = Some(Entry {
+            authority: local,
+            delays: Delays::new(20, 40, 100).unwrap(),
+            phase: Attachment::Retiring,
+            control,
+            queued: None,
+        });
+        state.peers.fence(&BTreeSet::from([local.station]));
+        if mode == "pending" {
+            state
+                .peers
+                .entries
+                .insert(NonZeroU64::MIN, entry.take().unwrap());
+        }
+        if mode == "incumbent" {
+            state.committed = Some(NonZeroU64::MIN);
+        }
+        let shared = Shared {
+            state: Mutex::new(state),
+            wake: Condvar::new(),
+            network: host.network_access(),
+        };
+        if mode == "reverse" {
+            let mut owner = Owner::default();
+            let shared = Arc::new(shared);
+            assert_eq!(owner.phase(&shared, &job, 3), Ok(true));
+            assert!(shared.lock().matches_callbacks(old));
+            continue;
+        }
+        let result = shared.finalize(&job, || {
+            let mut state = shared
+                .state
+                .try_lock()
+                .expect("listener I/O must leave the station responsive");
+            assert!(state.peers.fenced.contains(&local.station));
+            match mode {
+                "late" => {
+                    state
+                        .peers
+                        .entries
+                        .insert(NonZeroU64::MIN, entry.take().unwrap());
+                }
+                "lost" => return Err(()),
+                "closed" => state.ingress = false,
+                "stop" => state.shutdown = true,
+                "basis" => state.committed = Some(NonZeroU64::MIN),
+                "replacement" => state.pending = None,
+                "authorize" => state.callbacks.as_mut().unwrap().authorize = Some(authorize2),
+                "complete" => state.callbacks = Some(old),
+                "retired" => state.callbacks = None,
+                "unchanged" | "release" => {}
+                _ => panic!("unexpected listener effect for {mode}"),
+            }
+            Ok(())
+        });
+        let expected = match mode {
+            "pending" => Ok(false),
+            "release" | "unchanged" => Ok(true),
+            _ => Err(()),
+        };
+        assert_eq!(result, expected, "{mode}");
+        assert!(shared.lock().peers.fenced.contains(&local.station));
+    }
+}

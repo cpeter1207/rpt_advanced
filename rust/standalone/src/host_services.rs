@@ -55,8 +55,8 @@ struct ManagedNetwork {
 unsafe impl Send for ManagedNetwork {}
 unsafe impl Sync for ManagedNetwork {}
 
-#[derive(Clone)]
 struct NetworkAccess {
+    asl_listener: Option<crate::iax::gateway::Gateway>,
     incumbent: Option<Arc<PeerIngress>>,
     selected: Arc<std::sync::OnceLock<ManagedNetwork>>,
 }
@@ -119,7 +119,9 @@ impl HostServicesOwner {
         Ok(())
     }
     pub(crate) fn install_asl(&mut self) -> Result<(), crate::runtime::RuntimeError> {
-        let access = self.network_access();
+        let mut access = self.network_access();
+        access.asl_listener =
+            managed_asl::transport::select(std::env::var_os("RPT_ADVANCED_ASL_GATEWAY"))?;
         self.context.asl_dial = crate::iax::gateway::Outbound::select(std::env::var_os(
             "RPT_ADVANCED_ASL_DIAL_GATEWAY",
         ))?;
@@ -167,6 +169,7 @@ impl HostServicesOwner {
     fn network_access(&self) -> NetworkAccess {
         // HostServicesOwner::new publishes a resolver and incumbent ingress together.
         NetworkAccess {
+            asl_listener: None,
             incumbent: self.context.ingress.clone(),
             selected: self.context.managed_network.clone(),
         }
@@ -1937,6 +1940,7 @@ mod tests {
             client: selected.client.clone(),
         };
         let incumbent = super::NetworkAccess {
+            asl_listener: None,
             incumbent: Some(Arc::new(ingress(providers.iax_executor().unwrap()))),
             selected: Arc::clone(&access.selected),
         };
@@ -1947,6 +1951,7 @@ mod tests {
         let mut incomplete = providers.iax_executor().unwrap();
         incomplete.ordinary = None;
         let incumbent = super::NetworkAccess {
+            asl_listener: None,
             incumbent: Some(Arc::new(ingress(incomplete))),
             selected: Arc::clone(&access.selected),
         };

@@ -100,6 +100,19 @@ impl Gateway {
         }
     }
 
+    pub(crate) fn session(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            ..*self
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn test_listener(path: PathBuf) -> Self {
+        Self {
+            dial_only: false,
+            ..Self::test_dial(path)
+        }
+    }
     #[cfg(test)]
     pub(crate) fn test_dial(path: PathBuf) -> Self {
         Self {

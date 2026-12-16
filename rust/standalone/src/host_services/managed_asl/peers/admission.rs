@@ -101,8 +101,27 @@ impl GatewayAdmission {
         expires: u64,
         current: impl Fn(Authority) -> bool + Send + Sync + 'static,
     ) -> io::Result<Listener> {
-        let publish = Arc::new(current);
-        let current = &Arc::clone(&publish);
+        let live = Arc::new(current);
+        let check = Arc::clone(&live);
+        self.poll_selected(
+            listener,
+            jitter_ms,
+            expires,
+            move |local| check(local),
+            move |local| live(local),
+        )
+        .await
+    }
+
+    pub(in super::super) async fn poll_selected(
+        &mut self,
+        listener: Listener,
+        jitter_ms: [u32; 3],
+        expires: u64,
+        current: impl Fn(Authority) -> bool,
+        publish: impl Fn(Authority) -> bool + Send + 'static,
+    ) -> io::Result<Listener> {
+        let current = &current;
         listener
             .listen(
                 jitter_ms,

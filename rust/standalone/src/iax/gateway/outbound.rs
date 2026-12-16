@@ -79,10 +79,7 @@ impl Outbound {
             if jobs.len() >= LIMIT {
                 return None;
             }
-            let owner = Gateway {
-                path: self.target.path.clone(),
-                ..self.target
-            };
+            let owner = self.target.session();
             let Dial {
                 destination,
                 address,

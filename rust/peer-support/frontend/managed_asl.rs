@@ -25,6 +25,7 @@ struct Selection {
     basis: Option<NonZeroU64>,
     next: Rows,
     previous: Rows,
+    previous_callbacks: Option<abi::rptadv_asl_admission_v1>,
     affected: BTreeSet<Station>,
     callbacks: abi::rptadv_asl_admission_v1,
 }
@@ -165,6 +166,28 @@ unsafe fn callbacks(
 }
 
 impl State {
+    fn matches_callbacks(&self, table: abi::rptadv_asl_admission_v1) -> bool {
+        self.callbacks.is_some_and(|active| {
+            active
+                .authorize
+                .zip(table.authorize)
+                .is_some_and(|(a, b)| std::ptr::fn_addr_eq(a, b))
+                && active
+                    .complete
+                    .zip(table.complete)
+                    .is_some_and(|(a, b)| std::ptr::fn_addr_eq(a, b))
+        })
+    }
+    fn current_publication(&self, job: &Selection) -> bool {
+        !self.shutdown
+            && self.committed == job.basis
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| std::ptr::eq(p.selection.as_ref(), job))
+            && self.matches_callbacks(job.callbacks)
+    }
+
     unsafe fn selection(
         &mut self,
         basis: u64,
@@ -286,6 +309,7 @@ impl State {
             basis,
             next,
             previous: self.published.clone(),
+            previous_callbacks: self.callbacks,
             affected,
             callbacks,
         })
@@ -474,6 +498,33 @@ fn drain(from: &Rows, to: &Rows) -> bool {
 }
 
 impl Shared {
+    // The existing peer fence stays in force through finalization. Never
+    // hold station state during a listener exchange or native port teardown.
+    fn finalize(
+        &self,
+        job: &Selection,
+        finish: impl FnOnce() -> Result<(), ()>,
+    ) -> Result<bool, ()> {
+        let ingress = {
+            let state = self.lock();
+            state.current_publication(job).then_some(()).ok_or(())?;
+            if !state.peers.drained(&job.next) {
+                return Ok(false);
+            }
+            state.ingress
+        };
+        finish()?;
+        let mut state = self.lock();
+        if !state.current_publication(job)
+            || (ingress && !state.ingress)
+            || !state.peers.drained(&job.next)
+        {
+            return Err(());
+        }
+        state.committed = Some(job.attempt);
+        Ok(true)
+    }
+
     fn start_registrars(&self, from: &Rows, to: &Rows) -> Result<(), ()> {
         for (_, worker) in changed_workers(from, to) {
             let mut worker = worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -489,7 +540,7 @@ impl Shared {
 }
 
 impl Owner {
-    fn phase(&mut self, shared: &Shared, job: &Selection, phase: u32) -> Result<bool, ()> {
+    fn phase(&mut self, shared: &Arc<Shared>, job: &Selection, phase: u32) -> Result<bool, ()> {
         // A completed listener reversal cannot be published or finalized while its registrars drain.
         if self.listeners_reversed && !self.restored && phase != 3 {
             return Err(());
@@ -498,6 +549,12 @@ impl Owner {
             1 => {
                 if self.restored {
                     return Err(());
+                }
+                // An asynchronous authorization may outlive its control
+                // deadline. The pending selection bars new turns. Let the
+                // previous callbacks drain before replacing their table.
+                if shared.lock().polling {
+                    return Ok(false);
                 }
                 if !self.materialized {
                     prepare_transport(&mut self.listeners, job)?;
@@ -556,23 +613,24 @@ impl Owner {
                 }
                 let restored = self.previous.as_ref().ok_or(())?;
                 shared.start_registrars(restored, &job.previous)?;
-                shared.lock().published = restored.clone();
+                let mut state = shared.lock();
+                state.published = restored.clone();
+                state.callbacks = job.previous_callbacks;
                 self.restored = true;
                 self.published = false;
                 Ok(true)
             }
             4 => {
-                let mut state = shared.lock();
                 if self.published {
-                    if !state.peers.drained(&job.next) {
+                    if !shared
+                        .finalize(job, || self.listeners.finish(job.attempt).map_err(|_| ()))?
+                    {
                         return Ok(false);
                     }
-                    self.listeners.finish(job.attempt).map_err(|_| ())?;
-                    state.committed = Some(job.attempt);
                 } else if self.materialized && !self.restored {
                     return Err(());
                 }
-                state.peers.released();
+                shared.lock().peers.released();
                 self.materialized = false;
                 self.listeners_reversed = false;
                 self.applied = false;
@@ -589,17 +647,16 @@ impl Owner {
 fn run(shared: Arc<Shared>) {
     let mut owner = Owner::default();
     loop {
-        let (work, callbacks) = {
+        let work = {
             let mut state = shared.lock();
             if state.shutdown {
                 return;
             }
-            let work = state.pending.as_mut().and_then(|p| {
+            state.pending.as_mut().and_then(|p| {
                 let phase = p.queued.take()?;
                 p.running = true;
                 Some((p.selection.clone(), phase))
-            });
-            (work, state.callbacks.filter(|_| state.ingress))
+            })
         };
         if let Some((job, phase)) = work {
             let result = match owner.phase(&shared, &job, phase) {
@@ -612,6 +669,12 @@ fn run(shared: Arc<Shared>) {
             pending.running = false;
             pending.reply = Some((phase, result));
         }
+        // Publish and reverse can replace the callback pair. Borrow only
+        // the pair from the selection which is visible after this phase.
+        let callbacks = {
+            let state = shared.lock();
+            state.callbacks.filter(|_| state.ingress)
+        };
         if let Some(callbacks) = callbacks {
             poll_transport(&mut owner.listeners, &shared, callbacks);
         }

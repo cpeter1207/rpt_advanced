@@ -446,8 +446,48 @@ impl<'a> Admission<'a> {
     }
 }
 
-struct PollGuard<'a>(&'a Shared);
-impl Drop for PollGuard<'_> {
+// Keep the poll guard with the blocking callback until even a late
+// directory answer has surrendered its proof. Closing ingress can check
+// quiescence without waiting for any socket or resolver on the caller.
+pub(super) fn reserve_turn(shared: &Arc<Shared>) -> Option<GatewayAdmission> {
+    let table = {
+        let mut state = shared.lock();
+        if !state.ingress
+            || state.shutdown
+            || state.polling
+            || state.pending.is_some()
+            || state.published.is_empty()
+        {
+            return None;
+        }
+        let table = state.callbacks?;
+        state.polling = true;
+        table
+    };
+    let guard = PollGuard(shared.clone());
+    // SAFETY: the host waits for PollGuard to retire before unloading
+    // callbacks. The output is the exact peer type for this station.
+    unsafe {
+        GatewayAdmission::new(&table, move |local, caller, route| {
+            eligible(&guard.0, local).then_some(())?;
+            gateway_peer(&guard.0, local, caller, route)
+        })
+    }
+}
+
+pub(super) fn eligible(shared: &Arc<Shared>, local: Authority) -> bool {
+    let state = shared.lock();
+    state.ingress
+        && !state.shutdown
+        && state.pending.is_none()
+        && state
+            .published
+            .get(&local.station)
+            .is_some_and(|row| row.authority == local)
+}
+
+struct PollGuard(Arc<Shared>);
+impl Drop for PollGuard {
     fn drop(&mut self) {
         self.0.lock().polling = false;
     }
@@ -465,7 +505,7 @@ impl Incoming for Admission<'_> {
             }
             state.polling = true;
         }
-        let _guard = PollGuard(self.shared);
+        let _guard = PollGuard(Arc::clone(self.shared));
         let mut scoped = Self::new(self.shared, self.table);
         poll(&mut scoped)
     }
