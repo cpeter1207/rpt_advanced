@@ -193,7 +193,7 @@ fn wrap(
     let member = Member::publish(shared, a, delays, control)?;
     let mut handle = IaxHandle::new(peer, &a.wire.to_string(), remote);
     handle.managed = Some(member);
-    Some(Box::new(PeerHandle::Iax(handle)))
+    Some(Box::new(PeerHandle::Iax(Asl::Native(handle))))
 }
 
 unsafe fn text<'a>(span: abi::rptadv_peer_bytes_v1) -> Option<&'a str> {
@@ -704,7 +704,7 @@ mod tests {
         });
         let incoming = take_accepted().unwrap();
         for peer in [&outgoing, &incoming] {
-            let PeerHandle::Iax(handle) = peer.as_ref() else {
+            let PeerHandle::Iax(Asl::Native(handle)) = peer.as_ref() else {
                 panic!("expected the negotiated IAX peer");
             };
             assert_eq!(handle.peer.codec().as_deref(), Some("ulaw"));
@@ -724,7 +724,7 @@ mod tests {
             assert_eq!(&selector, b"ulawXXXX");
         }
 
-        let PeerHandle::Iax(handle) = outgoing.as_ref() else {
+        let PeerHandle::Iax(Asl::Native(handle)) = outgoing.as_ref() else {
             panic!("expected the outgoing IAX peer");
         };
         let attaching = handle.managed.as_ref().unwrap().attaching().unwrap();
@@ -760,7 +760,7 @@ mod tests {
         completed(4);
         let incoming = take_accepted().unwrap();
         for peer in [&outgoing, &incoming] {
-            let PeerHandle::Iax(handle) = peer.as_ref() else {
+            let PeerHandle::Iax(Asl::Native(handle)) = peer.as_ref() else {
                 panic!("expected the negotiated IAX peer");
             };
             assert_eq!(handle.peer.codec().as_deref(), Some("ulaw"));
@@ -822,7 +822,7 @@ mod tests {
         completed(5);
         let exercise_attachment = |peer: &mut PeerHandle, preused: bool| {
             let (id, raw) = {
-                let PeerHandle::Iax(handle) = &*peer else {
+                let PeerHandle::Iax(Asl::Native(handle)) = &*peer else {
                     panic!("expected negotiated IAX peer");
                 };
                 (

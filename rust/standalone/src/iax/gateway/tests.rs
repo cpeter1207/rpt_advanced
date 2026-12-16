@@ -497,8 +497,12 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
         "success",
         "events",
         "missing-events",
+        "scheduled",
+        "downgrade",
+        "future",
     ] {
-        let events = matches!(mode, "events" | "missing-events");
+        let scheduled = matches!(mode, "scheduled" | "downgrade" | "future");
+        let events = scheduled || matches!(mode, "events" | "missing-events");
         let (socket, owner) = fixture();
         let station = owner.station;
         let expires = if mode == "expired" {
@@ -528,7 +532,8 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
                 "endpoint":endpoint,"sequence":1,"expires":expires,"jitter_ms":[20,40,100]
             }}});
             if events {
-                expected["op"]["listen"]["events"] = json!("asl-v1");
+                expected["op"]["listen"]["events"] =
+                    json!(if scheduled { "asl-v2" } else { "asl-v1" });
             }
             assert_eq!(pending, expected);
             let mut response =
@@ -577,18 +582,25 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
                 response["state"] = json!("answered");
                 response["codec"] = json!("ulaw");
                 response["rate"] = json!(8000);
-                if mode == "events" {
+                if mode == "events" || mode == "downgrade" {
                     response["events"] = json!("asl-v1");
+                } else if scheduled {
+                    response["events"] = json!("asl-v2");
+                    response["origin_ns"] =
+                        json!(if mode == "future" { expires } else { now_ns() });
                 }
             } else {
                 response["state"] = json!("refused");
             }
             control.send(&response).await.unwrap();
-            if matches!(mode, "false-answer" | "authority-lost" | "missing-events") {
+            if matches!(
+                mode,
+                "false-answer" | "authority-lost" | "missing-events" | "downgrade" | "future"
+            ) {
                 assert!(control.receive().await.is_err());
                 return;
             }
-            if matches!(mode, "success" | "events") {
+            if matches!(mode, "success" | "events" | "scheduled") {
                 let attachment = Grant {
                     station,
                     worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
@@ -621,7 +633,13 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
             .activate()
             .await
             .unwrap();
-        let active = if events { active.with_events() } else { active };
+        let active = if scheduled {
+            active.with_scheduled()
+        } else if events {
+            active.with_events()
+        } else {
+            active
+        };
         let mut checked = 0;
         let mut calls = 0;
         let outcome = active
@@ -647,10 +665,11 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
             )
             .await;
         match mode {
-            "success" | "events" => {
+            "success" | "events" | "scheduled" => {
                 let (active, proof) = outcome.unwrap();
                 let (peer, token) = proof.unwrap();
                 assert_eq!(peer.signals.is_some(), events);
+                assert_eq!(peer.scheduled.is_some(), scheduled);
                 assert_eq!((peer.rate, token, checked), (8000, 99, 3));
                 active.withdraw().await.unwrap();
             }
@@ -669,6 +688,9 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
                     | "success"
                     | "events"
                     | "missing-events"
+                    | "scheduled"
+                    | "future"
+                    | "downgrade"
             ))
         );
         task.await.unwrap();
@@ -818,6 +840,7 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             live.supervise(leg, |route| async move {
                 assert_eq!(route.generation, 1);
                 assert_eq!(route.signals.is_some(), fault == "renewed");
+                assert!(route.scheduled.is_none());
                 assert_eq!((route.rate, route.codec.as_str()), (8000, "ulaw"));
                 assert!(!route.endpoint.is_nil());
                 let audio = shared.insert(route.audio);

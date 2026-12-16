@@ -45,8 +45,11 @@ unsafe extern "C" fn peer_codec(
     capacity: usize,
 ) -> usize {
     boundary(0, || {
-        let Some(codec) = (unsafe { iax_peer_ref(handle) }).and_then(|peer| peer.peer.codec())
-        else {
+        let codec = match unsafe { handle.cast::<PeerHandle>().as_ref() } {
+            Some(HostPeer::Iax(Asl::Gateway(peer))) => Some(peer.codec.clone()),
+            _ => unsafe { iax_peer_ref(handle) }.and_then(|peer| peer.peer.codec()),
+        };
+        let Some(codec) = codec else {
             return 0;
         };
         if selector.is_null() || codec.len() > capacity {

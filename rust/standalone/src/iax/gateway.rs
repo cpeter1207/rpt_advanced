@@ -64,7 +64,7 @@ struct Session {
     worker: Uuid,
     sequence: u64,
     attached: Option<(Uuid, u64)>,
-    events: bool,
+    events: Option<&'static str>,
     codecs: Vec<String>,
 }
 
@@ -118,7 +118,7 @@ impl Gateway {
                 worker,
                 sequence:0,
                 attached:None,
-                events:false,
+                events:None,
                 codecs:codecs.to_owned(),
             };
             session.receipt("prepared").await?;
@@ -236,7 +236,14 @@ impl Active {
     /// Require the scalar event profile on every subsequent call under
     /// this selection. A peer that omits the profile cannot attach.
     pub fn with_events(mut self) -> Self {
-        self.session.events = true;
+        self.session.events = Some("asl-v1");
+        self
+    }
+
+    /// Require source-timed egress and native receipts for the queue-backed
+    /// Product peer. Legacy or partially negotiated replies cannot attach.
+    pub fn with_scheduled(mut self) -> Self {
+        self.session.events = Some("asl-v2");
         self
     }
 
@@ -287,6 +294,7 @@ pub struct Peer {
     /// Bounded callback rings for this endpoint only.
     audio: rptadv_gateway_pcm::Audio,
     signals: Option<Signals>,
+    scheduled: Option<Scheduled>,
 }
 
 impl Active {
@@ -335,8 +343,8 @@ impl Active {
 
 impl Session {
     async fn request(&mut self, operation: &str, mut body: Value) -> io::Result<()> {
-        if self.events {
-            body["events"] = json!("asl-v1");
+        if let Some(profile) = self.events {
+            body["events"] = json!(profile);
         }
         self.channel
             .send(&json!({"grant":self.grant,"op":{(operation):body}}))
@@ -371,9 +379,20 @@ impl Session {
         receipt["state"] = json!("answered");
         receipt["codec"] = json!(codec);
         receipt["rate"] = json!(rate);
-        if self.events {
-            receipt["events"] = json!("asl-v1");
+        if let Some(profile) = self.events {
+            receipt["events"] = json!(profile);
         }
+        let origin = if self.events == Some("asl-v2") {
+            let now = rptadv_gateway_pcm::now_ns();
+            let origin = result["origin_ns"]
+                .as_u64()
+                .filter(|origin| *origin <= now)
+                .ok_or(ErrorKind::InvalidData)?;
+            receipt["origin_ns"] = json!(origin);
+            Some(origin)
+        } else {
+            None
+        };
         if result != receipt {
             return Err(ErrorKind::InvalidData.into());
         }
@@ -396,9 +415,18 @@ impl Session {
         let (mut transport, audio) = offer.confirm()?;
         let signals = self
             .events
-            .then(|| transport.events())
+            .map(|_| transport.events())
             .transpose()?
             .map(Signals::new);
+        let scheduled = origin
+            .map(|origin| {
+                transport.scheduled_sender().map(|sender| Scheduled {
+                    origin,
+                    expires,
+                    sender,
+                })
+            })
+            .transpose()?;
         authorize()?;
         self.attached = Some((endpoint, sequence));
         Ok(Peer {
@@ -409,6 +437,7 @@ impl Session {
             transport,
             audio,
             signals,
+            scheduled,
         })
     }
 }
@@ -521,7 +550,7 @@ pub struct Signals {
 }
 
 impl Signals {
-    fn new(events: rptadv_gateway_pcm::Events) -> Self {
+    pub(crate) fn new(events: rptadv_gateway_pcm::Events) -> Self {
         Self {
             events,
             sequence: 0,
@@ -552,10 +581,15 @@ impl Signals {
     /// Read a remote digit, remote key transition or the exact current
     /// provider receipt. No socket, allocation or waiting on this path.
     pub fn receive(&mut self, now: u64) -> Option<rptadv_gateway_pcm::Event> {
+        self.next(now)
+            .filter(|ev| !matches!(ev.kind, rptadv_gateway_pcm::Kind::Audio(_)))
+    }
+
+    pub(crate) fn next(&mut self, now: u64) -> Option<rptadv_gateway_pcm::Event> {
         use rptadv_gateway_pcm::Kind;
         let event = self.events.receive(now)?;
         match event.kind {
-            Kind::Digit(_) | Kind::Key(_) => Some(event),
+            Kind::Audio(_) | Kind::Digit(_) | Kind::Key(_) => Some(event),
             Kind::DigitReceipt(_) if self.pending == Some((event.token, event.expires)) => {
                 self.pending = None;
                 Some(event)
@@ -563,6 +597,12 @@ impl Signals {
             _ => None,
         }
     }
+}
+
+pub(crate) struct Scheduled {
+    pub(crate) sender: rptadv_gateway_pcm::ScheduledSender,
+    pub(crate) origin: u64,
+    pub(crate) expires: u64,
 }
 
 /// One published endpoint. No station audio callback owns a socket.
@@ -579,6 +619,7 @@ pub struct Route {
     pub audio: rptadv_gateway_pcm::Audio,
     /// Only present after exact event negotiation on this endpoint.
     pub signals: Option<Signals>,
+    pub(crate) scheduled: Option<Scheduled>,
 }
 
 impl Active {
@@ -605,6 +646,7 @@ impl Active {
                     rate: peer.rate,
                     audio: peer.audio,
                     signals: peer.signals,
+                    scheduled: peer.scheduled,
                 })
                 .await
             };
