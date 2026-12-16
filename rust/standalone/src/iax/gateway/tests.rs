@@ -493,7 +493,10 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
         "allowed-refused",
         "authority-lost",
         "success",
+        "events",
+        "missing-events",
     ] {
+        let events = matches!(mode, "events" | "missing-events");
         let (socket, owner) = fixture();
         let station = owner.station;
         let expires = if mode == "expired" {
@@ -519,12 +522,13 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
             let pending = control.receive().await.unwrap();
             let endpoint: Uuid =
                 serde_json::from_value(pending["op"]["listen"]["endpoint"].clone()).unwrap();
-            assert_eq!(
-                pending,
-                json!({"grant":grant,"op":{"listen":{
-                    "endpoint":endpoint,"sequence":1,"expires":expires,"jitter_ms":[20,40,100]
-                }}})
-            );
+            let mut expected = json!({"grant":grant,"op":{"listen":{
+                "endpoint":endpoint,"sequence":1,"expires":expires,"jitter_ms":[20,40,100]
+            }}});
+            if events {
+                expected["op"]["listen"]["events"] = json!("asl-v1");
+            }
+            assert_eq!(pending, expected);
             let mut response =
                 json!({"grant":grant,"endpoint":endpoint,"sequence":1,"state":"listening"});
             if mode == "busy" {
@@ -567,19 +571,22 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
                 });
                 assert_eq!(control.receive().await.unwrap(), ask);
             }
-            if matches!(mode, "success" | "authority-lost" | "false-answer") {
+            if events || matches!(mode, "success" | "authority-lost" | "false-answer") {
                 response["state"] = json!("answered");
                 response["codec"] = json!("ulaw");
                 response["rate"] = json!(8000);
+                if mode == "events" {
+                    response["events"] = json!("asl-v1");
+                }
             } else {
                 response["state"] = json!("refused");
             }
             control.send(&response).await.unwrap();
-            if matches!(mode, "false-answer" | "authority-lost") {
+            if matches!(mode, "false-answer" | "authority-lost" | "missing-events") {
                 assert!(control.receive().await.is_err());
                 return;
             }
-            if mode == "success" {
+            if matches!(mode, "success" | "events") {
                 let attachment = Grant {
                     station,
                     worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
@@ -612,6 +619,7 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
             .activate()
             .await
             .unwrap();
+        let active = if events { active.with_events() } else { active };
         let mut checked = 0;
         let mut calls = 0;
         let outcome = active
@@ -637,9 +645,10 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
             )
             .await;
         match mode {
-            "success" => {
+            "success" | "events" => {
                 let (active, proof) = outcome.unwrap();
                 let (peer, token) = proof.unwrap();
+                assert_eq!(peer.signals.is_some(), events);
                 assert_eq!((peer.rate, token, checked), (8000, 99, 3));
                 active.withdraw().await.unwrap();
             }
@@ -656,6 +665,8 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
                     | "false-answer"
                     | "authority-lost"
                     | "success"
+                    | "events"
+                    | "missing-events"
             ))
         );
         task.await.unwrap();
@@ -690,6 +701,10 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             let endpoint: Uuid =
                 serde_json::from_value(req["op"]["dial"]["endpoint"].clone()).unwrap();
             let mut answer = json!({"state":"answered","endpoint":endpoint,"grant":grant,"sequence":1,"codec":"ulaw","rate":8000});
+            if fault == "renewed" {
+                assert_eq!(req["op"]["dial"]["events"], "asl-v1");
+                answer["events"] = json!("asl-v1");
+            }
             control.send(&answer).await.unwrap();
             let attachment = Grant {
                 station,
@@ -728,7 +743,16 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             if fault == "stalled" {
                 assert!(control.receive().await.is_err());
             } else {
-                if fault == "during" {
+                if fault == "renewed" {
+                    control
+                        .send(&json!({"grant":grant,"state":"active","registration":"off"}))
+                        .await
+                        .unwrap();
+                    // The next heartbeat proves the first reply was processed.
+                    // Revoking immediately after send races that outstanding read.
+                    command(&mut control, "observe", &grant).await;
+                }
+                if matches!(fault, "during" | "renewed") {
                     // Observe is in flight. Revoke the local route first.
                     // The media descriptor must close before this receipt arrives.
                     witness.store(false, Ordering::Release);
@@ -745,14 +769,6 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
                     .send(&json!({"grant":grant,"state":"active","registration":"off"}))
                     .await
                     .unwrap();
-                if fault == "renewed" {
-                    witness.store(false, Ordering::Release);
-                    command(&mut control, "observe", &grant).await;
-                    control
-                        .send(&json!({"grant":grant,"state":"active","registration":"off"}))
-                        .await
-                        .unwrap();
-                }
                 command(&mut control, "withdraw", &grant).await;
                 control
                     .send(&json!({"grant":grant,"state":"withdrawn"}))
@@ -770,6 +786,11 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             .activate()
             .await
             .unwrap();
+        let live = if fault == "renewed" {
+            live.with_events()
+        } else {
+            live
+        };
         let (live, leg) = live
             .dial(
                 Dial {
@@ -791,9 +812,10 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
         let counter = &mut received;
         let shared = &mut ring;
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(15),
             live.supervise(leg, |route| async move {
                 assert_eq!(route.generation, 1);
+                assert_eq!(route.signals.is_some(), fault == "renewed");
                 assert_eq!((route.rate, route.codec.as_str()), (8000, "ulaw"));
                 assert!(!route.endpoint.is_nil());
                 let audio = shared.insert(route.audio);
@@ -834,4 +856,76 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
         one("during"),
         one("stalled"),
     );
+}
+
+#[tokio::test]
+async fn digits_have_one_exact_live_receipt_and_remote_state_never_becomes_a_command() {
+    use rptadv_gateway_pcm::{Event, Grant, Kind, Worker, now_ns};
+    let (station, gateway) = UnixStream::pair().unwrap();
+    let expires = now_ns() + 5_000_000_000;
+    let attachment = Grant {
+        station: Uuid::new_v4(),
+        worker: Uuid::new_v4(),
+        endpoint: Uuid::new_v4(),
+        generation: 1,
+        downlink: 0,
+        uplink: 0,
+        rate: 8000,
+        expires,
+    };
+    let offer = attachment.offer(&station).unwrap();
+    let (mut remote, _peer) = Worker::accept_offer(&gateway, attachment).unwrap();
+    let (mut owner, _local) = offer.confirm().unwrap();
+    let mut source = remote.events().unwrap();
+    let mut signals = Signals::new(owner.events().unwrap());
+    let tx = tokio::spawn(owner.run());
+    let rx = tokio::spawn(remote.run());
+    let now = now_ns();
+    assert!(signals.digit(now, b'Z', expires).is_none());
+    assert!(signals.digit(now, b'7', now).is_none());
+    assert_eq!(signals.digit(now, b'7', expires), Some(1));
+    assert!(signals.digit(now, b'8', expires).is_none());
+    let expected = Event {
+        kind: Kind::Digit(b'7'),
+        token: 1,
+        expires,
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(source.receive(now_ns()), Some(expected));
+    for (kind, token) in [
+        (Kind::Digit(b'9'), 1),
+        (Kind::Key(true), 1),
+        (Kind::Key(false), 2),
+        (Kind::Audio(true), 3),
+        (Kind::DigitReceipt(false), 1),
+    ] {
+        let event = Event {
+            kind,
+            token,
+            expires,
+        };
+        assert!(source.send(now_ns(), event));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let expected = (!matches!(kind, Kind::Audio(_))).then_some(event);
+        assert_eq!(signals.receive(now_ns()), expected);
+    }
+    assert_eq!(signals.digit(now_ns(), b'*', expires), Some(2));
+    for (token, deadline) in [(2, expires - 1), (3, expires)] {
+        assert!(source.send(
+            now_ns(),
+            Event {
+                kind: Kind::DigitReceipt(true),
+                token,
+                expires: deadline
+            }
+        ));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(signals.receive(now_ns()).is_none());
+    }
+    assert!(signals.digit(now_ns(), b'8', expires).is_none());
+    tx.abort();
+    rx.abort();
+    let _ = tx.await;
+    let _ = rx.await;
+    assert!(signals.receive(now_ns()).is_none());
 }

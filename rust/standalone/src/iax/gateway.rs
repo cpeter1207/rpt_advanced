@@ -63,6 +63,7 @@ struct Session {
     worker: Uuid,
     sequence: u64,
     attached: Option<(Uuid, u64)>,
+    events: bool,
     codecs: Vec<String>,
 }
 
@@ -115,6 +116,7 @@ impl Gateway {
                 worker,
                 sequence:0,
                 attached:None,
+                events:false,
                 codecs:codecs.to_owned(),
             };
             session.receipt("prepared").await?;
@@ -225,6 +227,13 @@ impl Prepared {
 }
 
 impl Active {
+    /// Require the scalar event profile on every subsequent call under
+    /// this selection. A peer that omits the profile cannot attach.
+    pub fn with_events(mut self) -> Self {
+        self.session.events = true;
+        self
+    }
+
     /// Last matching remote observation, or None when no registrar was selected.
     pub fn registration(&self) -> Option<RegistrarState> {
         self.registration
@@ -271,6 +280,7 @@ pub struct Peer {
     transport: rptadv_gateway_pcm::Worker,
     /// Bounded callback rings for this endpoint only.
     audio: rptadv_gateway_pcm::Audio,
+    signals: Option<Signals>,
 }
 
 impl Active {
@@ -293,15 +303,14 @@ impl Active {
         };
         let session = &mut self.session;
         let (endpoint, sequence) = session.next()?;
-        let grant = &session.grant;
-        let request = json!({"grant":grant,"op":{"dial":{
+        let request = json!({
             "endpoint":endpoint,"sequence":sequence,"destination":dial.destination,
             "address":dial.address,"expires":dial.expires,"jitter_ms":dial.jitter_ms
-        }}});
+        });
         // Four seconds of native setup plus bounded descriptor delivery and receipts.
         let peer = timeout(Duration::from_secs(7), async {
             authorize()?;
-            session.channel.send(&request).await?;
+            session.request("dial",request).await?;
             let result = session.channel.receive().await?;
             let receipt =
                 json!({"grant":session.grant,"endpoint":endpoint,"sequence":sequence,"state":"refused"});
@@ -319,6 +328,15 @@ impl Active {
 }
 
 impl Session {
+    async fn request(&mut self, operation: &str, mut body: Value) -> io::Result<()> {
+        if self.events {
+            body["events"] = json!("asl-v1");
+        }
+        self.channel
+            .send(&json!({"grant":self.grant,"op":{(operation):body}}))
+            .await
+    }
+
     fn next(&mut self) -> io::Result<(Uuid, u64)> {
         self.sequence = self
             .sequence
@@ -347,6 +365,9 @@ impl Session {
         receipt["state"] = json!("answered");
         receipt["codec"] = json!(codec);
         receipt["rate"] = json!(rate);
+        if self.events {
+            receipt["events"] = json!("asl-v1");
+        }
         if result != receipt {
             return Err(ErrorKind::InvalidData.into());
         }
@@ -366,7 +387,12 @@ impl Session {
         if self.channel.receive().await? != receipt {
             return Err(ErrorKind::InvalidData.into());
         }
-        let (transport, audio) = offer.confirm()?;
+        let (mut transport, audio) = offer.confirm()?;
+        let signals = self
+            .events
+            .then(|| transport.events())
+            .transpose()?
+            .map(Signals::new);
         authorize()?;
         self.attached = Some((endpoint, sequence));
         Ok(Peer {
@@ -376,6 +402,7 @@ impl Session {
             rate,
             transport,
             audio,
+            signals,
         })
     }
 }
@@ -410,12 +437,9 @@ impl Active {
         };
         check()?;
         let receive = async {
-            session
-                .channel
-                .send(&json!({"grant":session.grant,"op":{"listen":{
+            session.request("listen",json!({
                     "endpoint":endpoint,"sequence":sequence,"expires":expires,"jitter_ms":jitter_ms
-                }}}))
-                .await?;
+                })).await?;
             let receipt = json!({"grant":session.grant,"endpoint":endpoint,"sequence":sequence,"state":"refused"});
             let ready = session.channel.receive().await?;
             if ready == receipt {
@@ -482,6 +506,59 @@ impl Active {
     }
 }
 
+/// Optional callback-safe queues. Only a single station-approved DTMF digit
+/// can be outstanding. Remote key state is an observation and grants no TX.
+pub struct Signals {
+    events: rptadv_gateway_pcm::Events,
+    sequence: u64,
+    pending: Option<(u64, u64)>,
+}
+
+impl Signals {
+    fn new(events: rptadv_gateway_pcm::Events) -> Self {
+        Self {
+            events,
+            sequence: 0,
+            pending: None,
+        }
+    }
+
+    /// Queue a digit with an absolute monotonic deadline. Return its local
+    /// token on admission. An expired or lost receipt must never cause replay.
+    pub fn digit(&mut self, now: u64, symbol: u8, expires: u64) -> Option<u64> {
+        if self.pending.is_some_and(|(_, deadline)| now < deadline) {
+            return None;
+        }
+        let token = self.sequence.checked_add(1)?;
+        let event = rptadv_gateway_pcm::Event {
+            kind: rptadv_gateway_pcm::Kind::Digit(symbol),
+            token,
+            expires,
+        };
+        if !self.events.send(now, event) {
+            return None;
+        }
+        self.sequence = token;
+        self.pending = Some((token, expires));
+        Some(token)
+    }
+
+    /// Read a remote digit, remote key transition or the exact current
+    /// provider receipt. No socket, allocation or waiting on this path.
+    pub fn receive(&mut self, now: u64) -> Option<rptadv_gateway_pcm::Event> {
+        use rptadv_gateway_pcm::Kind;
+        let event = self.events.receive(now)?;
+        match event.kind {
+            Kind::Digit(_) | Kind::Key(_) => Some(event),
+            Kind::DigitReceipt(_) if self.pending == Some((event.token, event.expires)) => {
+                self.pending = None;
+                Some(event)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One published endpoint. No station audio callback owns a socket.
 pub struct Route {
     /// Exact endpoint grant to revoke when this route ends.
@@ -494,6 +571,8 @@ pub struct Route {
     pub rate: u32,
     /// Callback-safe bounded queues, invalidated on loss of the owner.
     pub audio: rptadv_gateway_pcm::Audio,
+    /// Only present after exact event negotiation on this endpoint.
+    pub signals: Option<Signals>,
 }
 
 impl Active {
@@ -519,6 +598,7 @@ impl Active {
                     codec: peer.codec,
                     rate: peer.rate,
                     audio: peer.audio,
+                    signals: peer.signals,
                 })
                 .await
             };
