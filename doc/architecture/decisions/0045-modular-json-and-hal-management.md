@@ -81,6 +81,15 @@ result. Omission, explicit removal and a supplied JSON value remain distinct.
 No station, storage or listener authority crosses this boundary. The public
 Product descriptor and HTTP contracts remain unchanged.
 
+Core and Product use the same
+[route and resource definitions](https://github.com/cpeter1207/librptadvcontrollerapi/tree/a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667/src/contract)
+as the installed API provider. Core uses only the typed inventory. Product
+selects the mount, commissioned services and status profile and passes these
+public inputs to the provider's `describe` entry point. The entry is appended
+to the v1 table. Require alpha2 or later and check the descriptor size before
+accessing it. Keep SONAME 1. Registry presence, authorization and controller
+effects stay local. Rolling back the controller requires no store migration.
+
 The first filesystem slice captures only an authoritative registered selection.
 The existing host-glue crate owns safe bounded reads, a preprovisioned stable
 edit lock and content fingerprints; a thin product adapter owns the UUID/kind

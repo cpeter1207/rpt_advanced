@@ -6,6 +6,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+rptadv-controller-routes = { git = "https://github.com/cpeter1207/librptadvcontrollerapi", rev = "a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667" }
 libloading = "0.8"
 rtrb = "0.3.2"
 url = "2.5"

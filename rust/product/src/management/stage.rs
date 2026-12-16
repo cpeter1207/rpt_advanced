@@ -59,14 +59,7 @@ impl Mode<'_> {
         }
         // SAFETY: the linked getter returns an immutable descriptor for this process.
         let provider = unsafe { Provider::checked(abi::rptadv_controller_api_descriptor_v1()) }?;
-        let mut output = Output {
-            owner: ptr::null_mut(),
-            data: ptr::null(),
-            len: 0,
-            edits: ptr::null(),
-            edit_count: 0,
-            operation: usize::MAX,
-        };
+        let mut output = empty_output();
         // SAFETY: context and request are distinct and live throughout the call.
         // HTTP retains and wipes the original request including all private tokens.
         let status = unsafe {
@@ -97,7 +90,36 @@ fn fault(status: i32, limit: Fault) -> Fault {
     }
 }
 
+fn empty_output() -> Output {
+    Output {
+        owner: ptr::null_mut(),
+        data: ptr::null(),
+        len: 0,
+        edits: ptr::null(),
+        edit_count: 0,
+        operation: usize::MAX,
+    }
+}
+
+/// Generate the public document once, using only trusted owner availability and status metadata.
+pub(super) fn describe(
+    input: &rptadv_controller_routes::schema::Description,
+) -> Result<Value, Fault> {
+    let context = serde_json::to_vec(input).map_err(|_| Fault::Unavailable)?;
+    // SAFETY: the linked library supplies a process-lifetime table with a size prefix.
+    let provider = unsafe { Provider::checked(abi::rptadv_controller_api_descriptor_v1()) }?;
+    let mut output = empty_output();
+    // SAFETY: the serialized description stays alive for the call and the output is exclusive.
+    let code = unsafe { (provider.describe)(context.as_ptr(), context.len(), &mut output) };
+    if code != 0 {
+        return Err(Fault::Unavailable);
+    }
+    // SAFETY: this entry point uses the same owned public result with zero private slots.
+    Ok(unsafe { adopt(output, 0, provider.release) }?.authoring)
+}
+
 struct Provider {
+    describe: unsafe extern "C" fn(*const u8, usize, *mut Output) -> i32,
     stage: unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut Output) -> i32,
     release: Release,
 }
@@ -117,6 +139,7 @@ impl Provider {
         }
         Ok(Self {
             stage: table.stage.ok_or(Fault::Unavailable)?,
+            describe: table.describe.ok_or(Fault::Unavailable)?,
             release: table.release.ok_or(Fault::Unavailable)?,
         })
     }

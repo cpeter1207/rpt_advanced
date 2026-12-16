@@ -90,6 +90,20 @@ fn trusted_context_and_request_are_distinct_and_bounded() {
 }
 
 #[test]
+fn oversized_status_metadata_cannot_supply_a_partial_document() {
+    let input = rptadv_controller_routes::schema::Description {
+        mount: "/api/v1".into(),
+        webrtc: false,
+        preview: false,
+        access: false,
+        voice: false,
+        commissioning: false,
+        stream_profile: json!({"padding":"x".repeat(BODY_LIMIT)}),
+    };
+    assert_eq!(describe(&input), Err(Fault::Unavailable));
+}
+
+#[test]
 fn provider_requires_a_complete_v1_descriptor() {
     // SAFETY: the linked getter promises the installed immutable v1 table.
     let table = unsafe { *abi::rptadv_controller_api_descriptor_v1() };
@@ -104,6 +118,10 @@ fn provider_requires_a_complete_v1_descriptor() {
         },
         Descriptor {
             stage: None,
+            ..table
+        },
+        Descriptor {
+            describe: None,
             ..table
         },
         Descriptor {

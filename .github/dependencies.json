@@ -59,6 +59,16 @@
     "packages": ["librptadvschedule1", "librptadvschedule-dev"]
   },
   {
+    "repository": "librptadvstatus",
+    "sha": "e6527fda4d0c08a2f6949024a2bc7cd2495a3736",
+    "packages": ["librptadvstatus1", "librptadvstatus-dev"]
+  },
+  {
+    "repository": "librptadvcontrollerapi",
+    "sha": "a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667",
+    "packages": ["librptadvcontrollerapi1", "librptadvcontrollerapi-dev"]
+  },
+  {
     "repository": "USBRadioPlus",
     "sha": "b2d7e53905ed68f0a3c6e7862acb92e54d3851ba",
     "packages": ["libusbradioplus-product1", "libusbradioplus-product-dev"]

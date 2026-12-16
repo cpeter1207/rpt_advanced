@@ -4,55 +4,10 @@ use super::{
     JsonResourceError, LocalMetadata, PortKey, PortMetadata, ResourceResolution, ResourceWarning,
     ScopeParent, SiteMetadata, decode_object, into_string,
 };
+pub use rptadv_controller_routes::resource::{InvalidResourceId, ResourceId, ResourceKind};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::{fmt, str::FromStr};
-use uuid::Uuid;
-
-/// Stable resource identity assigned by the caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ResourceId(Uuid);
-
-impl ResourceId {
-    /// Typed UUID for descriptor-relative immutable and journal operations.
-    pub fn uuid(self) -> Uuid {
-        self.0
-    }
-}
-
-impl From<Uuid> for ResourceId {
-    fn from(value: Uuid) -> Self {
-        Self(value)
-    }
-}
-
-impl FromStr for ResourceId {
-    type Err = InvalidResourceId;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Uuid::parse_str(text)
-            .map(Self)
-            .map_err(|_| InvalidResourceId)
-    }
-}
-
-impl fmt::Display for ResourceId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-/// An invalid UUID, with the supplied text omitted from diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidResourceId;
-
-impl fmt::Display for InvalidResourceId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("resource ID must be a UUID")
-    }
-}
-
-impl std::error::Error for InvalidResourceId {}
+use std::fmt;
 
 /// Resource owner and its role. The UUID is also that owner's metadata ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,88 +30,6 @@ impl ResourceScope {
             scope: self,
             kind: ResourceKind::Metadata,
         }
-    }
-}
-
-/// Kinds accepted by the modular section envelope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ResourceKind {
-    /// Scope identity metadata and common settings.
-    Metadata,
-    /// General radio settings.
-    Radio,
-    /// Receive audio.
-    RxAudio,
-    /// Receive signaling.
-    RxSignaling,
-    /// Transmit audio.
-    TxAudio,
-    /// Transmit signaling.
-    TxSignaling,
-    /// The radio interface.
-    Interface,
-    /// Protocol-neutral peer audio.
-    PeerAudio,
-    /// Radio control.
-    Control,
-    /// Remote-base memories.
-    Memories,
-    /// Remote-base scan lists.
-    ScanLists,
-    /// AllStarLink defaults or an explicit instance.
-    Allstarlink,
-    /// EchoLink defaults or an explicit instance.
-    Echolink,
-    /// Phone-patch defaults or an explicit instance.
-    PhonePatch,
-    /// command resource.
-    Command,
-    /// limits resource.
-    Limits,
-    /// power resource.
-    Power,
-    /// event resource.
-    Event,
-    /// macro resource.
-    Macro,
-    /// message resource.
-    Message,
-    /// Scalar speech, Morse, ducking and clock defaults for this scope.
-    TelemetrySettings,
-    /// Named periodic identification recipe.
-    Identifier,
-    /// Named release announcement.
-    Announcement,
-    /// Named composable tail.
-    Tail,
-    /// Named receiver or peer courtesy.
-    Courtesy,
-    /// Site-owned physical device settings.
-    Device,
-    /// sensor resource.
-    Sensor,
-    /// input resource.
-    Input,
-    /// output resource.
-    Output,
-    /// alarm resource.
-    Alarm,
-    /// fan resource.
-    Fan,
-    /// mailbox resource.
-    Mailbox,
-    /// permanent-group resource.
-    PermanentGroup,
-    /// echolink-proxy resource.
-    EcholinkProxy,
-}
-
-impl ResourceKind {
-    const PROTOCOLS: [Self; 3] = [Self::Allstarlink, Self::Echolink, Self::PhonePatch];
-
-    /// Identify protocol defaults and instances using the candidate's presence rules.
-    pub(super) fn is_protocol(self) -> bool {
-        Self::PROTOCOLS.contains(&self)
     }
 }
 

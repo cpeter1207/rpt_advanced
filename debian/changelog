@@ -1,3 +1,12 @@
+rpt-advanced (0.1.0~alpha34-1) unstable; urgency=medium
+
+  * Use the released status and controller API libraries for status
+    selection, discovery, edit staging and OpenAPI generation.
+  * Share the resource and route definitions with the installed API
+    provider. Retain station authorization and durable effect handling.
+
+ -- Codex <codex@users.noreply.github.com>  Wed, 16 Dec 2026 00:34:00 +0000
+
 rpt-advanced (0.1.0~alpha33-1) unstable; urgency=medium
 
   * Use a private station socket for synchronous standalone service

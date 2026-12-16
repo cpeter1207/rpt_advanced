@@ -84,9 +84,11 @@ packages required by that release. Packages ending in `-dev` are not needed to r
 Keep the signed repository enabled for other dependencies. Both hosts use
 `librptadvstatus1` (at least `0.1.0~alpha1-1`) for status queries. Source
 builds require `librptadvstatus-dev` at the same minimum version.
-Resource editing also requires `librptadvcontrollerapi1` at least
-`0.1.0~alpha1-1` for both hosts. Install `librptadvcontrollerapi-dev` at
-that minimum version when building from source.
+Both hosts use `librptadvcontrollerapi1` for resource editing and OpenAPI
+discovery. Use `0.1.0~alpha2-1` or later. Source builds need the matching
+`librptadvcontrollerapi-dev` package. Keep both libraries installed when
+rolling back the controller until the package manager reports that no
+installed host needs them.
 
 ## Set up standalone
 

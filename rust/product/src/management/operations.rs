@@ -276,7 +276,7 @@ impl Ledger {
             .map_err(|_| Fault::Storage)?;
         let result = guard
             .replace_operations_checked(self.digest.as_ref(), &bytes, MAX_BYTES, after_rename)
-            .map_err(Fault::from);
+            .map_err(install_fault);
         if result.is_ok() || result == Err(Fault::DurabilityUnknown) {
             self.digest = Some(artifact_sha256(&bytes));
         }

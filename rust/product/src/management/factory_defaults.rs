@@ -5,16 +5,7 @@ use rpt_advanced_core::config::resources::profiles::public_messages::telemetry::
 use serde_json::{Map, Value, json};
 use std::{fs::File, io::Read, path::Path};
 
-/// Stable provisionable site sections shared by the first-publication proof.
-pub(crate) const SITE_SECTIONS: [Kind; 7] = [
-    Kind::Radio,
-    Kind::RxAudio,
-    Kind::RxSignaling,
-    Kind::TxAudio,
-    Kind::TxSignaling,
-    Kind::PeerAudio,
-    Kind::TelemetrySettings,
-];
+pub(crate) use rptadv_controller_routes::schema::SITE_SECTIONS;
 
 const MAX_BYTES: u64 = 64 * 1024;
 
