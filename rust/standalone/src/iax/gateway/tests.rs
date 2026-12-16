@@ -284,7 +284,7 @@ fn oversized_or_unbound_selections_cannot_yield_a_frame() {
     let order = ["ulaw".into()];
     let secret = SecretBytes::new(vec![42; 4097]);
     let encode = |a, codecs: &[String], r: Option<Registration<'_>>, buf: &mut [u8]| {
-        frame(a, codecs, r, &json!({}), false, buf)
+        frame(a, codecs, r, &json!({}), Preparation::Account, buf)
     };
     let account = selected(4569);
     for broken in [

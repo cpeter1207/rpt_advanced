@@ -119,6 +119,7 @@ impl HostServicesOwner {
         Ok(())
     }
     pub(crate) fn install_asl(&mut self) -> Result<(), crate::runtime::RuntimeError> {
+        managed_asl::registration_policy()?;
         let mut access = self.network_access();
         access.asl_listener =
             managed_asl::transport::select(std::env::var_os("RPT_ADVANCED_ASL_GATEWAY"))?;

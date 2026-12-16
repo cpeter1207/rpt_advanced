@@ -5,7 +5,7 @@ use crate::{
         managed::{Authority, Incoming},
         playout::Delays,
     },
-    registration::{ManagedRegistrar, RegistrarIdentity, RegistrarState},
+    registration::{RegistrarIdentity, RegistrarState},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,9 +16,15 @@ use std::{
 };
 
 pub(super) mod peers;
+mod registrar;
 pub(super) mod transport;
 use peers::{Admission, PeerRegistry};
+use registrar::ManagedRegistrar;
 use transport::Listeners;
+pub(super) fn registration_policy() -> Result<(), crate::runtime::RuntimeError> {
+    registrar::configured().map(|_| ())
+}
+
 fn frontend<'a>(raw: *mut c_void) -> Option<&'a Frontend> {
     if raw.is_null() {
         return None;

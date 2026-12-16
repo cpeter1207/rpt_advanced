@@ -54,6 +54,13 @@ pub struct Gateway {
     dial_only: bool,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Preparation {
+    Account,
+    Dial,
+    Registration,
+}
+
 /// Reversible selection. Neither the socket nor registrar is active yet.
 pub struct Prepared(Session);
 
@@ -100,6 +107,13 @@ impl Gateway {
         }
     }
 
+    pub(crate) fn systemd_registration() -> Self {
+        Self {
+            path: "/run/rpt-advanced-asl-register.sock".into(),
+            ..Self::systemd()
+        }
+    }
+
     pub(crate) fn session(&self) -> Self {
         Self {
             path: self.path.clone(),
@@ -131,7 +145,26 @@ impl Gateway {
         codecs: &[String],
         registration: Option<Registration<'_>>,
     ) -> io::Result<Prepared> {
-        self.open(Some(account), codecs, registration).await
+        let role = if self.dial_only {
+            Preparation::Dial
+        } else {
+            Preparation::Account
+        };
+        self.open(Some(account), codecs, registration, role).await
+    }
+
+    pub(crate) async fn prepare_registration(
+        self,
+        account: Authority,
+        settings: Registration<'_>,
+    ) -> io::Result<Prepared> {
+        self.open(
+            Some(account),
+            &[],
+            Some(settings),
+            Preparation::Registration,
+        )
+        .await
     }
 
     /// Negotiate an empty grouped listener with no registrar or dial authority.
@@ -139,7 +172,11 @@ impl Gateway {
         if self.dial_only {
             return Err(ErrorKind::InvalidInput.into());
         }
-        self.open(None, &[], None).await?.activate().await?.shared()
+        self.open(None, &[], None, Preparation::Account)
+            .await?
+            .activate()
+            .await?
+            .shared()
     }
 
     async fn open(
@@ -147,6 +184,7 @@ impl Gateway {
         account: Option<Authority>,
         codecs: &[String],
         registration: Option<Registration<'_>>,
+        role: Preparation,
     ) -> io::Result<Prepared> {
         if self.dial_only && registration.is_some() {
             return Err(ErrorKind::InvalidInput.into());
@@ -160,8 +198,10 @@ impl Gateway {
                 .and_then(|value| Uuid::parse_str(value).ok())
                 .ok_or(ErrorKind::InvalidData)?;
             let mut expected = json!({"worker":worker});
-            if self.dial_only {
-                expected["role"] = json!("dial");
+            match role {
+                Preparation::Account => {}
+                Preparation::Dial => expected["role"] = json!("dial"),
+                Preparation::Registration => expected["role"] = json!("registration"),
             }
             if worker.is_nil() || hello != expected {
                 return Err(ErrorKind::InvalidData.into());
@@ -173,14 +213,7 @@ impl Gateway {
                 grant["account_id"] = json!(Uuid::from_bytes(account.account));
                 grant["generation"] = json!(account.generation);
                 let mut bytes = Zeroizing::new([0; LIMIT as usize]);
-                let size = frame(
-                    account,
-                    codecs,
-                    registration,
-                    &grant,
-                    self.dial_only,
-                    &mut bytes[..],
-                )?;
+                let size = frame(account, codecs, registration, &grant, role, &mut bytes[..])?;
                 channel.send_bytes(&bytes[..size]).await?;
             } else {
                 grant["listener_id"] = json!(Uuid::new_v4());
@@ -216,13 +249,20 @@ fn frame(
     codecs: &[String],
     registration: Option<Registration<'_>>,
     grant: &Value,
-    dial_only: bool,
+    role: Preparation,
     frame: &mut [u8],
 ) -> io::Result<usize> {
-    if account.station == [0; 16] || account.account == [0; 16] || codecs.is_empty() {
+    if account.station == [0; 16]
+        || account.account == [0; 16]
+        || codecs.is_empty() != (role == Preparation::Registration)
+    {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let op = if dial_only { "prepare_dial" } else { "prepare" };
+    let op = match role {
+        Preparation::Dial => "prepare_dial",
+        Preparation::Account => "prepare",
+        Preparation::Registration => "prepare_registration",
+    };
     let mut writer = io::Cursor::new(&mut *frame);
     write!(
         writer,
