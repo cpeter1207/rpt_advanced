@@ -62,6 +62,7 @@ struct Session {
     registering: bool,
     worker: Uuid,
     sequence: u64,
+    attached: Option<(Uuid, u64)>,
     codecs: Vec<String>,
 }
 
@@ -113,6 +114,7 @@ impl Gateway {
                 registering: registration.is_some(),
                 worker,
                 sequence:0,
+                attached:None,
                 codecs:codecs.to_owned(),
             };
             session.receipt("prepared").await?;
@@ -254,8 +256,8 @@ pub struct Dial<'a> {
     pub expires: u64,
 }
 
-/// A uniquely confirmed media attachment. The station supervises the transport
-/// on its existing non-audio executor and alone admits the samples to a route.
+/// A uniquely confirmed media attachment. Pass it to Active::supervise
+/// on a non-audio executor. Only the station admits samples to a route.
 pub struct Peer {
     /// New UUID for this one call on this exact worker.
     pub endpoint: Uuid,
@@ -266,9 +268,9 @@ pub struct Peer {
     /// PCM clock in frames per second for this attachment.
     pub rate: u32,
     /// Descriptor owner. Cancel and join on authority withdrawal or control loss.
-    pub transport: rptadv_gateway_pcm::Worker,
+    transport: rptadv_gateway_pcm::Worker,
     /// Bounded callback rings for this endpoint only.
-    pub audio: rptadv_gateway_pcm::Audio,
+    audio: rptadv_gateway_pcm::Audio,
 }
 
 impl Active {
@@ -366,6 +368,7 @@ impl Session {
         }
         let (transport, audio) = offer.confirm()?;
         authorize()?;
+        self.attached = Some((endpoint, sequence));
         Ok(Peer {
             endpoint,
             generation: sequence,
@@ -476,5 +479,72 @@ impl Active {
         };
         let attached = timeout(Duration::from_secs(4), receive).await??;
         Ok((self, attached))
+    }
+}
+
+/// One published endpoint. No station audio callback owns a socket.
+pub struct Route {
+    /// Exact endpoint grant to revoke when this route ends.
+    pub endpoint: Uuid,
+    /// Generation under the confirmed listener.
+    pub generation: u64,
+    /// Codec negotiated by the worker.
+    pub codec: String,
+    /// Both sample counters use the negotiated rate.
+    pub rate: u32,
+    /// Callback-safe bounded queues, invalidated on loss of the owner.
+    pub audio: rptadv_gateway_pcm::Audio,
+}
+
+impl Active {
+    /// Drive one confirmed call on a non-audio executor. The station must
+    /// keep routing and TX authorization current and end the route future
+    /// on revocation. Cancelling this task drops control and both queues.
+    /// No observation, attachment or dial is retried after a lost receipt.
+    pub async fn supervise<F: Future<Output = ()>>(
+        mut self,
+        peer: Peer,
+        publish: impl FnOnce(Route) -> F,
+    ) -> io::Result<Self> {
+        if self.session.attached.take() != Some((peer.endpoint, peer.generation)) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let connection = async move {
+            // Check for immediate descriptor loss or an already expired grant
+            // before handing the callback side to the station.
+            let route = async move {
+                publish(Route {
+                    endpoint: peer.endpoint,
+                    generation: peer.generation,
+                    codec: peer.codec,
+                    rate: peer.rate,
+                    audio: peer.audio,
+                })
+                .await
+            };
+            tokio::select! {
+                biased;
+                _=peer.transport.run()=>{},
+                ()=route=>{},
+            }
+        };
+        tokio::pin!(connection);
+        loop {
+            tokio::select! {
+                biased;
+                ()=&mut connection=>return self.observe().await,
+                _=tokio::time::sleep(Duration::from_secs(5))=>{},
+            }
+            // The PCM pump must keep moving even while awaiting a paused
+            // worker. Retire it immediately if the station revokes the route.
+            // Always finish the outstanding read before reusing that stream.
+            let pending = self.observe();
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                ()=&mut connection=>return pending.await,
+                admitted=&mut pending=>self=admitted?,
+            }
+        }
     }
 }

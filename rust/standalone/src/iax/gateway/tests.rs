@@ -661,3 +661,177 @@ async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
         task.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() {
+    use rptadv_gateway_pcm::{Grant, Worker, now_ns};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    async fn one(fault: &'static str) {
+        let (server, owner) = fixture();
+        let station = owner.station;
+        let expires = now_ns() + 20_000_000_000;
+        let active = Arc::new(AtomicBool::new(false));
+        let witness = active.clone();
+        let task = tokio::spawn(async move {
+            let (mut control, grant) = server.request(station, false).await;
+            control
+                .send(&json!({"grant":grant,"state":"prepared"}))
+                .await
+                .unwrap();
+            command(&mut control, "activate", &grant).await;
+            control
+                .send(&json!({"grant":grant,"state":"active","registration":"off"}))
+                .await
+                .unwrap();
+            let req = control.receive().await.unwrap();
+            let endpoint: Uuid =
+                serde_json::from_value(req["op"]["dial"]["endpoint"].clone()).unwrap();
+            let mut answer = json!({"state":"answered","endpoint":endpoint,"grant":grant,"sequence":1,"codec":"ulaw","rate":8000});
+            control.send(&answer).await.unwrap();
+            let attachment = Grant {
+                station,
+                worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
+                endpoint,
+                generation: 1,
+                rate: 8000,
+                uplink: 0,
+                downlink: 0,
+                expires,
+            };
+            let socket = control.as_ref();
+            let (transport, mut audio) = socket
+                .async_io(tokio::io::Interest::READABLE, || {
+                    Worker::accept_offer(socket, attachment.clone())
+                })
+                .await
+                .unwrap();
+            answer["state"] = json!("attached");
+            control.send(&answer).await.unwrap();
+            if fault == "foreign" {
+                assert!(control.receive().await.is_err());
+                return;
+            }
+            let pump = tokio::spawn(transport.run());
+            let now = now_ns();
+            assert!(audio.publish(now, 0, now + 180_000_000, &[0.35; 160]));
+            while !witness.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if fault == "owner-lost" {
+                pump.abort();
+                return;
+            }
+            command(&mut control, "observe", &grant).await;
+            if fault == "stalled" {
+                assert!(control.receive().await.is_err());
+            } else {
+                if fault == "during" {
+                    // Observe is in flight. Revoke the local route first.
+                    // The media descriptor must close before this receipt arrives.
+                    witness.store(false, Ordering::Release);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                    while audio.active(now_ns()) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "route stayed active until receipt"
+                        );
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+                control
+                    .send(&json!({"grant":grant,"state":"active","registration":"off"}))
+                    .await
+                    .unwrap();
+                if fault == "renewed" {
+                    witness.store(false, Ordering::Release);
+                    command(&mut control, "observe", &grant).await;
+                    control
+                        .send(&json!({"grant":grant,"state":"active","registration":"off"}))
+                        .await
+                        .unwrap();
+                }
+                command(&mut control, "withdraw", &grant).await;
+                control
+                    .send(&json!({"grant":grant,"state":"withdrawn"}))
+                    .await
+                    .unwrap();
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), pump)
+                .await
+                .unwrap();
+            assert!(!audio.active(now_ns()));
+        });
+        let live = select(owner, false)
+            .await
+            .unwrap()
+            .activate()
+            .await
+            .unwrap();
+        let (live, leg) = live
+            .dial(
+                Dial {
+                    address: "127.0.0.1:4570".parse().unwrap(),
+                    destination: "716799",
+                    jitter_ms: [20, 40, 100],
+                    expires,
+                },
+                || true,
+            )
+            .await
+            .unwrap();
+        let mut leg = leg.unwrap();
+        if fault == "foreign" {
+            leg.endpoint = Uuid::new_v4();
+        }
+        let mut received = 0;
+        let mut ring = None;
+        let counter = &mut received;
+        let shared = &mut ring;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            live.supervise(leg, |route| async move {
+                assert_eq!(route.generation, 1);
+                assert_eq!((route.rate, route.codec.as_str()), (8000, "ulaw"));
+                assert!(!route.endpoint.is_nil());
+                let audio = shared.insert(route.audio);
+                loop {
+                    if let Some(block) = audio.receive(now_ns()) {
+                        assert_eq!(block.samples(), [0.35; 160]);
+                        *counter += 1;
+                        active.store(true, Ordering::Release);
+                    }
+                    if *counter > 0
+                        && (fault == "route-cancelled" || !active.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(received, usize::from(fault != "foreign"));
+        if let Some(mut audio) = ring {
+            assert!(!audio.active(now_ns()));
+            assert!(audio.receive(now_ns()).is_none());
+        }
+        if matches!(fault, "route-cancelled" | "renewed" | "during") {
+            result.unwrap().withdraw().await.unwrap();
+        } else {
+            assert!(result.is_err(), "{fault}");
+        }
+        task.await.unwrap();
+    }
+    tokio::join!(
+        one("foreign"),
+        one("route-cancelled"),
+        one("owner-lost"),
+        one("renewed"),
+        one("during"),
+        one("stalled"),
+    );
+}
