@@ -10,7 +10,7 @@ use std::{
 };
 use uuid::Uuid;
 
-fn account() -> Authority {
+pub(super) fn account() -> Authority {
     Authority {
         station: [1; 16],
         account: [2; 16],
@@ -19,21 +19,21 @@ fn account() -> Authority {
         port: 4569u16.try_into().unwrap(),
     }
 }
-fn caller() -> Caller {
+pub(super) fn caller() -> Caller {
     Caller {
         remote: "716799".into(),
         source: "127.0.0.1".parse().unwrap(),
     }
 }
-struct Fixture {
-    route: Route,
+pub(super) struct Fixture {
+    pub(super) route: Route,
     owner: Worker,
     remote: Worker,
     audio: Audio,
     events: Events,
     rx: ScheduledReceiver,
 }
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
     let expires = now_ns() + 5_000_000_000;
     let endpoint = Uuid::new_v4();
@@ -61,6 +61,8 @@ fn fixture() -> Fixture {
         codec: "ulaw".to_owned(),
         audio: station,
         signals: Some(signals),
+        playout: None,
+        jitter_ms: [20, 40, 100],
         scheduled: Some(Scheduled {
             sender,
             origin: now_ns(),

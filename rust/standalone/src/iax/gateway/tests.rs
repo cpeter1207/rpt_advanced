@@ -705,6 +705,7 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
         atomic::{AtomicBool, Ordering},
     };
     async fn one(fault: &'static str) {
+        let editing = fault.starts_with("edit");
         let (server, owner) = fixture();
         let station = owner.station;
         let expires = now_ns() + 20_000_000_000;
@@ -728,6 +729,10 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             if fault == "renewed" {
                 assert_eq!(req["op"]["dial"]["events"], "asl-v1");
                 answer["events"] = json!("asl-v1");
+            } else if editing {
+                assert_eq!(req["op"]["dial"]["events"], "asl-v2");
+                answer["events"] = json!("asl-v2");
+                answer["origin_ns"] = json!(now_ns());
             }
             control.send(&answer).await.unwrap();
             let attachment = Grant {
@@ -762,6 +767,35 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             if fault == "owner-lost" {
                 pump.abort();
                 return;
+            }
+            if editing {
+                for (id, tuple) in [(1, [30, 50, 150]), (2, [20, 40, 100])] {
+                    let mut edit =
+                        json!({"id":id,"sequence":1,"endpoint":endpoint,"jitter_ms":tuple});
+                    assert_eq!(
+                        control.receive().await.unwrap(),
+                        json!({"op":{"playout":edit},"grant":grant})
+                    );
+                    if fault == "edit-lost" {
+                        return;
+                    }
+                    if fault == "edit-foreign" {
+                        edit["endpoint"] = json!(Uuid::new_v4());
+                    }
+                    let state = if fault == "edit-refused" && id == 1 {
+                        "refused"
+                    } else {
+                        "applied"
+                    };
+                    control
+                        .send(&json!({"grant":grant,"playout":edit,"state":state}))
+                        .await
+                        .unwrap();
+                    if fault == "edit-foreign" {
+                        assert!(control.receive().await.is_err());
+                        return;
+                    }
+                }
             }
             command(&mut control, "observe", &grant).await;
             if fault == "stalled" {
@@ -812,6 +846,8 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             .unwrap();
         let live = if fault == "renewed" {
             live.with_events()
+        } else if editing {
+            live.with_scheduled()
         } else {
             live
         };
@@ -837,10 +873,11 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
         let shared = &mut ring;
         let result = tokio::time::timeout(
             Duration::from_secs(15),
-            live.supervise(leg, |route| async move {
+            live.supervise(leg, |mut route| async move {
                 assert_eq!(route.generation, 1);
-                assert_eq!(route.signals.is_some(), fault == "renewed");
-                assert!(route.scheduled.is_none());
+                assert_eq!(route.signals.is_some(), fault == "renewed" || editing);
+                assert_eq!(route.scheduled.is_some(), editing);
+                assert_eq!(route.playout.is_some(), editing);
                 assert_eq!((route.rate, route.codec.as_str()), (8000, "ulaw"));
                 assert!(!route.endpoint.is_nil());
                 let audio = shared.insert(route.audio);
@@ -849,6 +886,25 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
                         assert_eq!(block.samples(), [0.35; 160]);
                         *counter += 1;
                         active.store(true, Ordering::Release);
+                        if let Some(control) = &mut route.playout {
+                            for (index, [min, target, max]) in
+                                [[30, 50, 150], [20, 40, 100]].into_iter().enumerate()
+                            {
+                                let receipt = control
+                                    .request(
+                                        crate::iax::playout::Delays::new(min, target, max).unwrap(),
+                                    )
+                                    .unwrap();
+                                while receipt.applied().is_none() {
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
+                                }
+                                assert_eq!(
+                                    receipt.applied(),
+                                    Some(index != 0 || fault != "edit-refused")
+                                );
+                            }
+                            break;
+                        }
                     }
                     if *counter > 0
                         && (fault == "route-cancelled" || !active.load(Ordering::Acquire))
@@ -866,7 +922,10 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             assert!(!audio.active(now_ns()));
             assert!(audio.receive(now_ns()).is_none());
         }
-        if matches!(fault, "route-cancelled" | "renewed" | "during") {
+        if matches!(
+            fault,
+            "route-cancelled" | "renewed" | "during" | "edit" | "edit-refused"
+        ) {
             result.unwrap().withdraw().await.unwrap();
         } else {
             assert!(result.is_err(), "{fault}");
@@ -880,6 +939,10 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
         one("renewed"),
         one("during"),
         one("stalled"),
+        one("edit"),
+        one("edit-refused"),
+        one("edit-foreign"),
+        one("edit-lost"),
     );
 }
 

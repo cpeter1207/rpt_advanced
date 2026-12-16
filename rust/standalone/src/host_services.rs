@@ -445,7 +445,10 @@ enum PeerRegistration {
     Phone(rptadv_private_phone_host::calls::Registration),
     Iax(*mut c_void, Option<managed_asl::peers::Attach>),
     Echo(Registration),
-    Gateway(rptadv_gateway_pcm::Registration),
+    Gateway(
+        rptadv_gateway_pcm::Registration,
+        Option<managed_asl::peers::Attach>,
+    ),
 }
 struct IaxHandle {
     peer: IaxPeer,
@@ -638,12 +641,23 @@ unsafe extern "C" fn peer_step_attach(
             if !peer.live() {
                 return -1;
             }
+            let member = match &peer.managed {
+                Some(member) => match member.attaching() {
+                    Some(ticket) => Some(ticket),
+                    None => return -1,
+                },
+                None => None,
+            };
             // The callback may reenter this wrapper immediately.
             let clock = Arc::clone(&peer.clock);
-            let Ok(token) = (unsafe { clock.attach(step, step_context) }) else {
+            let result = unsafe { clock.attach(step, step_context) };
+            if let Some(ticket) = &member {
+                ticket.completed(result.is_ok());
+            }
+            let Ok(token) = result else {
                 return -1;
             };
-            *output = Box::into_raw(Box::new(PeerRegistration::Gateway(token))).cast();
+            *output = Box::into_raw(Box::new(PeerRegistration::Gateway(token, member))).cast();
             return 0;
         }
         let Some(ingress) = context.selected_ingress() else {
@@ -703,7 +717,12 @@ unsafe extern "C" fn peer_step_stop(context: *mut c_void, token: *mut c_void) {
     match unsafe { token.cast::<PeerRegistration>().as_ref() } {
         Some(PeerRegistration::Phone(token)) => token.request_stop(),
         Some(PeerRegistration::Echo(token)) => token.stop(),
-        Some(PeerRegistration::Gateway(token)) => token.stop(),
+        Some(PeerRegistration::Gateway(token, member)) => {
+            if let Some(ticket) = member {
+                ticket.retiring();
+            }
+            token.stop()
+        }
         Some(PeerRegistration::Iax(token, member)) => {
             if let Some(member) = member {
                 member.retiring();
@@ -832,7 +851,12 @@ unsafe extern "C" fn peer_step_detach(context: *mut c_void, token: *mut c_void) 
     match *token {
         PeerRegistration::Phone(token) => drop(token),
         PeerRegistration::Echo(token) => drop(token),
-        PeerRegistration::Gateway(token) => drop(token),
+        PeerRegistration::Gateway(token, member) => {
+            if let Some(ticket) = member {
+                ticket.retiring();
+            }
+            drop(token)
+        }
         PeerRegistration::Iax(token, member) => {
             if let Some(member) = member {
                 member.retiring();
@@ -1291,7 +1315,7 @@ unsafe extern "C" fn peer_step_wake(context: *mut c_void, registration: *mut c_v
     match unsafe { registration.cast::<PeerRegistration>().as_ref() } {
         Some(PeerRegistration::Phone(token)) => token.wake(),
         Some(PeerRegistration::Echo(token)) => token.wake(),
-        Some(PeerRegistration::Gateway(token)) => token.wake(),
+        Some(PeerRegistration::Gateway(token, _)) => token.wake(),
         Some(PeerRegistration::Iax(token, _)) => {
             if let Some(ingress) = unsafe { context.cast::<StandaloneHostContext>().as_ref() }
                 .and_then(StandaloneHostContext::selected_ingress)

@@ -2,7 +2,7 @@
 //! Asterisk selects this transport. Use only from a non-audio Tokio owner.
 //! Each effect consumes its handle. A failed or cancelled exchange drops
 //! the stream and cannot implicitly retry or fall back to a local listener.
-use super::managed::Authority;
+use super::{managed::Authority, playout};
 use crate::registration::RegistrarState;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rptadv_peer_support::sealed_records::SecretBytes;
@@ -289,6 +289,7 @@ pub struct Peer {
     pub codec: String,
     /// PCM clock in frames per second for this attachment.
     pub rate: u32,
+    jitter_ms: [u32; 3],
     /// Descriptor owner. Cancel and join on authority withdrawal or control loss.
     transport: rptadv_gateway_pcm::Worker,
     /// Bounded callback rings for this endpoint only.
@@ -332,7 +333,7 @@ impl Active {
                 return Ok::<_, io::Error>(None);
             }
             session
-                .attach(endpoint, dial.expires, result, receipt, authorize)
+                .attach(endpoint, dial.expires, dial.jitter_ms, result, receipt, authorize)
                 .await
                 .map(Some)
         })
@@ -363,6 +364,7 @@ impl Session {
         &mut self,
         endpoint: Uuid,
         expires: u64,
+        jitter_ms: [u32; 3],
         result: Value,
         mut receipt: Value,
         mut authorize: impl FnMut() -> Result<(), ErrorKind>,
@@ -432,6 +434,7 @@ impl Session {
         Ok(Peer {
             endpoint,
             generation: sequence,
+            jitter_ms,
             codec: codec.to_owned(),
             rate,
             transport,
@@ -532,7 +535,7 @@ impl Active {
                 return Err(ErrorKind::InvalidData.into());
             }
             let peer = session
-                .attach(endpoint, expires, result, receipt, recheck)
+                .attach(endpoint, expires, jitter_ms, result, receipt, recheck)
                 .await?;
             Ok(proof.map(|proof| (peer, proof)))
         };
@@ -620,9 +623,44 @@ pub struct Route {
     /// Only present after exact event negotiation on this endpoint.
     pub signals: Option<Signals>,
     pub(crate) scheduled: Option<Scheduled>,
+    pub(crate) jitter_ms: [u32; 3],
+    /// Negotiated scheduled calls accept changes through the station transaction.
+    pub playout: Option<playout::PlayoutControl>,
 }
 
 impl Active {
+    // The same grant and immutable tuple must be confirmed by the native owner.
+    // A lost reply drops the supervisor and the pending local receipt.
+    async fn edit(
+        mut self,
+        endpoint: Uuid,
+        generation: u64,
+        id: u64,
+        command: playout::Command,
+    ) -> io::Result<Self> {
+        let change =
+            json!({"endpoint":endpoint,"sequence":generation,"id":id,"jitter_ms":command.tuple()});
+        let grant = &self.session.grant;
+        let channel = &mut self.session.channel;
+        let receipt = timeout(EXCHANGE, async {
+            channel
+                .send(&json!({"grant":grant,"op":{"playout":change}}))
+                .await?;
+            channel.receive().await
+        })
+        .await??;
+        let mut expected = json!({"grant":grant,"state":"applied","playout":change});
+        let applied = receipt == expected;
+        if !applied {
+            expected["state"] = json!("refused");
+            if receipt != expected {
+                return Err(ErrorKind::InvalidData.into());
+            }
+        }
+        command.complete(applied);
+        Ok(self)
+    }
+
     /// Drive one confirmed call on a non-audio executor. The station must
     /// keep routing and TX authorization current and end the route future
     /// on revocation. Cancelling this task drops control and both queues.
@@ -635,6 +673,14 @@ impl Active {
         if self.session.attached.take() != Some((peer.endpoint, peer.generation)) {
             return Err(ErrorKind::PermissionDenied.into());
         }
+        let endpoint = peer.endpoint;
+        let generation = peer.generation;
+        let (changes, playout) = peer
+            .scheduled
+            .as_ref()
+            .map(|_| playout::Receiver::pair())
+            .unzip();
+        let mut id = 0u64;
         let connection = async move {
             // Check for immediate descriptor loss or an already expired grant
             // before handing the callback side to the station.
@@ -642,11 +688,13 @@ impl Active {
                 publish(Route {
                     endpoint: peer.endpoint,
                     generation: peer.generation,
+                    jitter_ms: peer.jitter_ms,
                     codec: peer.codec,
                     rate: peer.rate,
                     audio: peer.audio,
                     signals: peer.signals,
                     scheduled: peer.scheduled,
+                    playout,
                 })
                 .await
             };
@@ -658,15 +706,23 @@ impl Active {
         };
         tokio::pin!(connection);
         loop {
-            tokio::select! {
+            let change = tokio::select! {
                 biased;
                 ()=&mut connection=>return self.observe().await,
-                _=tokio::time::sleep(Duration::from_secs(5))=>{},
-            }
+                edit=async{changes.as_ref().unwrap().next().await},if changes.is_some()=>Some(edit),
+                _=tokio::time::sleep(Duration::from_secs(5))=>None,
+            };
             // The PCM pump must keep moving even while awaiting a paused
             // worker. Retire it immediately if the station revokes the route.
             // Always finish the outstanding read before reusing that stream.
-            let pending = self.observe();
+            let pending = async {
+                if let Some(edit) = change {
+                    id = id.checked_add(1).ok_or(ErrorKind::InvalidInput)?;
+                    self.edit(endpoint, generation, id, edit).await
+                } else {
+                    self.observe().await
+                }
+            };
             tokio::pin!(pending);
             tokio::select! {
                 biased;

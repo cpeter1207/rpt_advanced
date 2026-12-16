@@ -132,3 +132,6 @@ impl GatewayAdmission {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

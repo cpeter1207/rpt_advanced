@@ -26,6 +26,14 @@ impl GatewayAdmission {
 }
 
 pub(super) fn wrap(local: Authority, caller: &Caller, route: Route) -> Option<Box<PeerHandle>> {
+    admitted(local, caller, route, None)
+}
+pub(super) fn admitted(
+    local: Authority,
+    caller: &Caller,
+    route: Route,
+    managed: Option<super::managed_asl::peers::Member>,
+) -> Option<Box<PeerHandle>> {
     let scheduled = route.scheduled?;
     let signals = route.signals?;
     let frames = (route.rate / 50) as usize;
@@ -38,6 +46,7 @@ pub(super) fn wrap(local: Authority, caller: &Caller, route: Route) -> Option<Bo
         codec: route.codec,
         rate: route.rate,
         clock: Arc::default(),
+        managed,
         audio: route.audio,
         signals,
         scheduled,
@@ -63,6 +72,7 @@ pub(super) struct Handle {
     pub codec: String,
     pub rate: u32,
     pub clock: Arc<Clock>,
+    pub managed: Option<super::managed_asl::peers::Member>,
     audio: Audio,
     signals: Signals,
     scheduled: Scheduled,

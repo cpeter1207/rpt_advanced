@@ -103,10 +103,21 @@ impl Member {
         authority: Authority,
         delays: Delays,
         control: PlayoutControl,
+        codec: Option<(&str, &str)>,
     ) -> Option<Self> {
         let mut state = shared.lock();
         if !selected_playout(&state, authority, delays) {
             return None;
+        }
+        if let Some((remote, codec)) = codec {
+            let policy = &state.published.get(&authority.station)?.codecs;
+            if !policy
+                .get(remote)
+                .or_else(|| policy.get(""))
+                .is_some_and(|order| order.iter().any(|name| name == codec))
+            {
+                return None;
+            }
         }
         let id = serial(&mut state.peers.next)?;
         state.peers.entries.insert(
@@ -190,7 +201,7 @@ fn wrap(
         .ok()?
         .prepare_playout(&mut peer, delays)
         .ok()?;
-    let member = Member::publish(shared, a, delays, control)?;
+    let member = Member::publish(shared, a, delays, control, None)?;
     let mut handle = IaxHandle::new(peer, &a.wire.to_string(), remote);
     handle.managed = Some(member);
     Some(Box::new(PeerHandle::Iax(Asl::Native(handle))))
@@ -268,6 +279,43 @@ pub(super) unsafe extern "C" fn originate(
         *out = Box::into_raw(wrapper).cast();
         0
     })
+}
+
+impl GatewayAdmission {
+    /// Construct a standalone gateway admission owner for the selected
+    /// Product callbacks. Attach only a current station, codec and delay tuple.
+    ///
+    /// # Safety
+    ///
+    /// Drain this owner before retiring the host or its selected Product
+    /// callbacks. The caller must honor the contract of [Self::new].
+    pub unsafe fn managed(host: &HostServicesOwner) -> Option<Self> {
+        let owner = Arc::downgrade(&host.context.asl.as_ref()?.shared);
+        let table = owner.upgrade()?.lock().callbacks?;
+        // SAFETY: this callback creates only wrappers for this host's table.
+        unsafe {
+            Self::new(&table, move |local, caller, route| {
+                gateway_peer(&owner.upgrade()?, local, caller, route)
+            })
+        }
+    }
+}
+
+fn gateway_peer(
+    shared: &Arc<Shared>,
+    local: Authority,
+    caller: &crate::iax::gateway::Caller,
+    mut route: crate::iax::gateway::Route,
+) -> Option<Box<PeerHandle>> {
+    let [minimum, initial, maximum] = route.jitter_ms;
+    let member = Member::publish(
+        shared,
+        local,
+        Delays::new(minimum, initial, maximum)?,
+        route.playout.take()?,
+        Some((&caller.remote, &route.codec)),
+    )?;
+    gateway::admitted(local, caller, route, Some(member))
 }
 
 mod admission;
@@ -1000,10 +1048,10 @@ mod tests {
         let current = shared.lock().published[&receiver.station].delays;
         assert_eq!(current, Delays::new(20, 60, 100).unwrap());
         assert_ne!(current, old);
-        assert!(Member::publish(shared, receiver, old, old_control).is_none());
+        assert!(Member::publish(shared, receiver, old, old_control, None).is_none());
         assert!(shared.lock().peers.entries.is_empty());
         let (_owner, control) = crate::iax::playout::Owner::new(set_delays);
-        let member = Member::publish(shared, receiver, current, control).unwrap();
+        let member = Member::publish(shared, receiver, current, control, None).unwrap();
         let attached = member.attaching().unwrap();
         attached.completed(true);
         drop(member);
