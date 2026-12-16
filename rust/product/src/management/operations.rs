@@ -12,7 +12,7 @@ use rptadv_peer_support::{
     https::ServiceId,
     working_files::{EditGuard, immutable::InstallError},
 };
-pub(super) use station_recovery::RecoveryRequest;
+pub(super) use station_recovery::StationRequest;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // The leading @ is outside the authenticated TLS ServiceId alphabet.
@@ -579,18 +579,24 @@ impl<R: Runtime> Backend<R> {
 
     /// The queue accepts no paths, actors, actions or validators from the signal caller.
     pub(super) fn service_reload(&self) -> Result<(), Fault> {
+        let receipt = self.reload_receipt(fresh()?)?;
+        match receipt["state"].as_str() {
+            Some("completed") => Ok(()),
+            Some("rejected") => Err(Fault::Conflict),
+            _ => Err(Fault::DurabilityUnknown),
+        }
+    }
+
+    /// Both lifecycle and local reload freeze the same validated working selection.
+    fn reload_receipt(&self, request: Id) -> Result<Value, Fault> {
         let (snapshot, tag) = self.service_selection()?;
         let fingerprint = snapshot.working.as_ref().ok_or(Fault::Storage)?;
         let configuration = json!({
             "submitted":true, "action":{"action":"reload_configuration"},
             "desired_etag":tag, "working_fingerprint":fingerprint
         });
-        let receipt = self.service_operation(HOST_RELOAD, fresh()?, configuration)?;
-        match receipt["receipt"]["state"].as_str() {
-            Some("completed") => Ok(()),
-            Some("rejected") => Err(Fault::Conflict),
-            _ => Err(Fault::DurabilityUnknown),
-        }
+        let receipt = self.service_operation(HOST_RELOAD, request, configuration)?;
+        Ok(json!({"state":receipt["receipt"]["state"]}))
     }
 
     /// Submit through the same operation ledger, writer lease and guarded activation.

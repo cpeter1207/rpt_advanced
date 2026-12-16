@@ -2,6 +2,7 @@
 mod http;
 mod operation;
 mod snapshot;
+mod station;
 mod tuning;
 use http::{Client, Reply};
 use serde_json::Value;
@@ -136,6 +137,12 @@ fn execute(client: &Client, args: &[&str]) -> Result<Value> {
 
 fn run() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if args == ["station-reload"] {
+        return station::reload(
+            std::path::Path::new("/run/rpt-advanced/station-reload.sock"),
+            env::var("MAINPID").ok().as_deref(),
+        );
+    }
     if args == ["--help"] || args == ["help"] {
         println!("{HELP}");
         return Ok(());

@@ -251,12 +251,9 @@ Ship the operator client as the separately installable `rpt-advanced-cli`
 Debian package. It has no Product or radio-library dependency. Members of
 `rpt-advanced-admin` may use the separately provisioned CLI credential. The
 standalone service depends on the matching CLI package and uses it for a
-synchronous, authenticated `ExecReload`. Its client CA, certificate and
-key arrive as `rpt-advanced.cli.*` systemd credentials, independently of
-the backend server identity and configuration encryption key. A unit
-environment setting selects the management origin; changing the listener
-requires the corresponding reload-client setting. Missing client
-credentials fail the reload without opening an anonymous path.
+synchronous, authenticated `ExecReload`. [ADR 0049](0049-station-reload.md)
+replaces only that service invocation's HTTPS dependency with a private
+station channel. The operator-facing CLI continues to use mTLS.
 
 Temporary maintenance uses a bounded boot-scoped lease resource bound to
 the authenticated TLS connection, actor, port, active revision and runtime

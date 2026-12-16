@@ -17,6 +17,7 @@ libc = "0.2"
 libloading = "0.8"
 rpt-advanced-core = { path = "../core" }
 rptadv-json = { path = "../json" }
+rptadv-station-ipc = { path = "../station-ipc" }
 rptadv-peer-support = { path = "../peer-support" }
 rtrb = "0.3.2"
 zeroize = "1"

@@ -186,14 +186,16 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
                     .unwrap()
             };
             assert_eq!(site_name(), "first");
-            put(
+            // A visible active revision can still have its startup writer.
+            first_edit(
                 client,
+                "PUT",
                 SITE_PATH,
-                json!({
+                json!({"configuration":{
                     "name":"Second real owner",
                     "inherit_from":null,
                     "multiport":two_live || matches!(case, "native-local" | "native-remove"),
-                }),
+                }}),
             );
             assert_eq!(site_name(), "Second real owner");
             assert_eq!(fixture::RADIO_OPENS.load(Ordering::Acquire), opens);
@@ -1441,10 +1443,11 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
             let view = client.get(&effective(href)).body;
             assert_eq!(view["effective"]["label"], "Cabinet temperature");
             assert_eq!(view["meta"]["sources"]["/source/channel"]["href"], href);
-            put(
+            first_edit(
                 client,
+                "PUT",
                 SITE_PATH,
-                json!({"name":"Cold sensor unavailable","inherit_from":null}),
+                json!({"configuration":{"name":"Cold sensor unavailable","inherit_from":null}}),
             );
             assert_ne!(
                 health["status"]["active_revision"],

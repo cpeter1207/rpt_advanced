@@ -1,6 +1,7 @@
 //! Separate, optional station channels for the standalone controller's root job worker.
 use super::{Engine, spawn_management_worker};
-use crate::{management::StationWriter, station_ipc::Channel};
+use crate::management::StationWriter;
+use rptadv_station_ipc::{Channel, service_uid};
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
@@ -14,6 +15,7 @@ use tokio::{net::UnixSocket, runtime::Builder, sync::watch, time::timeout};
 enum Endpoint {
     Probe,
     Recovery(StationWriter),
+    Reload(StationWriter),
 }
 
 /// Only a successful bind owns a path. Refuse existing entries, including other listeners.
@@ -30,16 +32,25 @@ impl Engine {
     /// on another host must never bind this appliance endpoint.
     pub(in crate::lifecycle) fn start_station_channels(self: &Arc<Self>, writer: StationWriter) {
         let runtime = std::env::var_os("RUNTIME_DIRECTORY");
-        for (endpoint, flag) in [
-            (Endpoint::Probe, "RPT_ADVANCED_STATION_PROBE"),
-            (Endpoint::Recovery(writer), "RPT_ADVANCED_STATION_RECOVERY"),
+        for (endpoint, flag, uid) in [
+            (Endpoint::Probe, "RPT_ADVANCED_STATION_PROBE", 0),
+            (
+                Endpoint::Recovery(writer.clone()),
+                "RPT_ADVANCED_STATION_RECOVERY",
+                0,
+            ),
+            (
+                Endpoint::Reload(writer),
+                "RPT_ADVANCED_STATION_RELOAD",
+                service_uid(),
+            ),
         ] {
             self.start_channel_at(
                 endpoint,
                 std::env::var_os(flag).as_deref(),
                 runtime.as_deref(),
                 Path::new("/run/rpt-advanced"),
-                0,
+                uid,
             );
         }
     }
@@ -65,6 +76,11 @@ impl Engine {
                 "station-recovery.sock",
                 "rpt-station-recovery",
                 "station recovery unavailable",
+            ),
+            Endpoint::Reload(_) => (
+                "station-reload.sock",
+                "rpt-station-reload",
+                "station reload unavailable",
             ),
         };
         let path = directory.join(socket);
@@ -126,6 +142,7 @@ impl Engine {
         let response = match endpoint {
             Endpoint::Probe => self.read_probe(request)?,
             Endpoint::Recovery(writer) => writer.recover(request).await?,
+            Endpoint::Reload(writer) => writer.reload(request).await?,
         };
         peer.send(&response).await
     }

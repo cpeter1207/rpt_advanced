@@ -1,7 +1,31 @@
-//! Fixed-purpose station recovery. The durable writer owns every accepted operation.
+//! Separate reload and restore admission. The durable writer owns every accepted operation.
 use super::*;
 use serde::{Deserialize, Deserializer};
 use tokio::sync::oneshot;
+
+/// Constructed after the endpoint checks its own peer credentials and input schema.
+pub(in crate::management) enum StationRequest {
+    Recovery(RecoveryRequest),
+    Reload(ReloadRequest),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(in crate::management) enum ReloadRequest {
+    Boot {},
+    Reload {
+        #[serde(deserialize_with = "identity")]
+        boot: Id,
+        #[serde(deserialize_with = "identity")]
+        request: Id,
+    },
+    Receipt {
+        #[serde(deserialize_with = "identity")]
+        boot: Id,
+        #[serde(deserialize_with = "identity")]
+        request: Id,
+    },
+}
 
 /// Only the locally authenticated recovery channel can construct these messages.
 #[derive(Deserialize)]
@@ -43,11 +67,22 @@ pub(super) fn http_actor(name: &str, boot: Id) -> Result<&str, Fault> {
 }
 
 impl StationWriter {
-    /// Never hold a connection permit on the store owner or cancel a dispatched apply.
+    /// Accept only the fixed-purpose restore protocol from the root worker.
     pub(crate) async fn recover(&self, body: Value) -> std::io::Result<Value> {
-        let command = serde_json::from_value(body)?;
+        self.request(StationRequest::Recovery(serde_json::from_value(body)?))
+            .await
+    }
+
+    /// The unit may import registered working files and read its own receipts.
+    pub(crate) async fn reload(&self, body: Value) -> std::io::Result<Value> {
+        self.request(StationRequest::Reload(serde_json::from_value(body)?))
+            .await
+    }
+
+    /// Never hold a connection permit on the store owner or cancel a dispatched operation.
+    async fn request(&self, command: StationRequest) -> std::io::Result<Value> {
         let (reply, response) = oneshot::channel();
-        let result = match self.submit(WriteRequest::StationRecovery(command, reply)) {
+        let result = match self.submit(WriteRequest::Station(command, reply)) {
             Ok(()) => response.await.unwrap_or(Err(Fault::Unavailable)),
             Err(Fault::Conflict) => return Ok(json!({"error":"busy"})),
             Err(fault) => Err(fault),
@@ -66,23 +101,61 @@ impl StationWriter {
 
 impl Ledger {
     pub(super) fn station_receipt(&self, boot: Id, request: Id) -> Result<Value, Fault> {
+        self.channel_receipt(boot, request, &actor(boot), "apply_configuration")
+    }
+
+    fn channel_receipt(
+        &self,
+        boot: Id,
+        request: Id,
+        actor: &str,
+        action: &str,
+    ) -> Result<Value, Fault> {
         let row = self
             .rows
             .get(&(boot, request))
-            .filter(|row| {
-                row.actor == actor(boot) && row.body["action"]["action"] == "apply_configuration"
-            })
+            .filter(|row| row.actor == actor && row.body["action"]["action"] == action)
             .ok_or(Fault::Missing)?;
         Ok(json!({"state":row.phase.name()}))
     }
 }
 
 impl<R: Runtime> Backend<R> {
-    /// Look up historical receipts independently of the currently selected revision.
-    pub(in crate::management) fn station_recovery(
+    /// Check repeats before recapturing working files. A successful reload itself
+    /// changes the revision and working fingerprint associated with its receipt.
+    pub(in crate::management) fn station_request(
         &self,
-        command: RecoveryRequest,
+        command: StationRequest,
     ) -> Result<Value, Fault> {
+        match command {
+            StationRequest::Recovery(command) => self.station_recovery(command),
+            StationRequest::Reload(ReloadRequest::Boot {}) => {
+                Ok(json!({"boot":self.boot.to_string()}))
+            }
+            StationRequest::Reload(ReloadRequest::Receipt { boot, request }) => self
+                .operation_snapshot()?
+                .channel_receipt(boot, request, HOST_RELOAD, "reload_configuration"),
+            StationRequest::Reload(ReloadRequest::Reload { boot, request }) => {
+                if self.boot != boot {
+                    return Err(Fault::Gone);
+                }
+                let ledger = self.operation_snapshot()?;
+                if ledger.rows.contains_key(&(boot, request)) {
+                    return ledger.channel_receipt(
+                        boot,
+                        request,
+                        HOST_RELOAD,
+                        "reload_configuration",
+                    );
+                }
+                let _foreground = self.runtime.user_activity();
+                self.reload_receipt(request)
+            }
+        }
+    }
+
+    /// Look up historical receipts independently of the currently selected revision.
+    fn station_recovery(&self, command: RecoveryRequest) -> Result<Value, Fault> {
         match command {
             RecoveryRequest::Desired {} => {
                 let (snapshot, tag) = self.service_selection()?;

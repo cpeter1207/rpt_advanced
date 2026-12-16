@@ -1445,8 +1445,8 @@ fn lock_error(error: CaptureError) -> Fault {
 enum WriteRequest {
     Http(Box<AdmittedRequest>),
     HostReload(SyncSender<Result<(), Fault>>),
-    StationRecovery(
-        operations::RecoveryRequest,
+    Station(
+        operations::StationRequest,
         tokio::sync::oneshot::Sender<Result<Value, Fault>>,
     ),
     RecordedAnnouncement(recorded_announcements::Edit, SyncSender<Result<Id, Fault>>),
@@ -1454,6 +1454,7 @@ enum WriteRequest {
 
 /// Weak sender held by the native service frontend. The store worker drains on
 /// coordinator drop even if a frontend still owns its last receipt.
+#[derive(Clone)]
 pub(crate) struct StationWriter {
     writer: std::sync::Weak<SyncSender<WriteRequest>>,
     busy: Arc<std::sync::atomic::AtomicBool>,
@@ -1772,10 +1773,10 @@ impl<R: Runtime> Coordinator<R> {
                             let _foreground = writer.runtime.user_activity();
                             let _ = reply.send(writer.service_reload());
                         }
-                        Ok(WriteRequest::StationRecovery(request, reply)) => {
+                        Ok(WriteRequest::Station(request, reply)) => {
                             // The durable writer completes an admitted operation even if its
                             // connection has gone away. Release admission before waking the reader.
-                            let outcome = writer.station_recovery(request);
+                            let outcome = writer.station_request(request);
                             pending.store(false, std::sync::atomic::Ordering::Release);
                             let _ = reply.send(outcome);
                             continue;

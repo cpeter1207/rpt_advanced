@@ -1352,8 +1352,10 @@ name = "rpt-advanced-cli"
 version = "0.1.0-alpha25"
 dependencies = [
  "rptadv-json",
+ "rptadv-station-ipc",
  "rustls",
  "serde_json",
+ "tokio",
  "ureq",
  "url",
  "uuid",
@@ -1549,6 +1551,7 @@ dependencies = [
  "rptadv-peer-support",
  "rptadv-private-phone-host",
  "rptadv-speech-adapter",
+ "rptadv-station-ipc",
  "rtrb",
  "serde",
  "serde_json",
@@ -1583,6 +1586,18 @@ dependencies = [
  "rpt-advanced-core",
  "rptadv-json",
  "serde_json",
+]
+
+[[package]]
+name = "rptadv-station-ipc"
+version = "0.1.0-alpha25"
+dependencies = [
+ "rptadv-json",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

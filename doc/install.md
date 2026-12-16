@@ -276,10 +276,12 @@ sudo systemctl reload rpt-advanced
 sudo journalctl -u rpt-advanced -n 50 --no-pager
 ```
 
-The service queues the request with the current desired validator and working
-fingerprint. Check the operation receipt and the active revision through the
-authenticated management API. Restart the unit to refresh its
-systemd credentials or its listener provisioning.
+The service checks the working files and waits for the running station to
+confirm the reload over a private socket. This works while HTTPS is down.
+The journal records the station boot ID and request ID. If confirmation
+times out, use those IDs to check the original receipt and the active
+revision through the authenticated API before submitting another reload.
+Restart the unit to refresh systemd credentials or listener provisioning.
 
 To upgrade standalone:
 
