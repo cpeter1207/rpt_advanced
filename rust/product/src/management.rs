@@ -1472,7 +1472,24 @@ impl StatusProjection {
         let worker = thread::Builder::new()
             .name("rpt-status-read".into())
             .spawn(move || {
-                while let Ok(req) = recv.recv() {
+                // Follow the transport's one-second policy cadence even with a
+                // continuously busy queue. Linux account changes may originate
+                // outside the controller's grant revision.
+                let interval = Duration::from_secs(1);
+                let mut review = Instant::now() + interval;
+                loop {
+                    if Instant::now() >= review {
+                        if let Some(access) = &backend.access {
+                            status.recheck_browsers(|| access.status_readers());
+                        }
+                        review = Instant::now() + interval;
+                    }
+                    let req =
+                        match recv.recv_timeout(review.saturating_duration_since(Instant::now())) {
+                            Ok(req) => req,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        };
                     #[cfg(test)]
                     backend.runtime.before_status_projection(&backend.stopping);
                     if backend.stopping.load(std::sync::atomic::Ordering::Acquire) {

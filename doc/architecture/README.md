@@ -123,8 +123,11 @@ resource sampling and network I/O run outside radio callbacks.
 REST retains bounded reader-bound pages from a single cut. WebSocket frames
 prioritize state changes over replaceable meter updates and require a fresh
 snapshot if state delivery is lost. Each subscriber owns bounded delivery
-storage. Established subscriptions have no fixed subscriber count. The
-separate CLI follows HAL links to fetch a snapshot. Provider-owned stages without an observation interface remain
+storage. Product can grow the subscriber list. The external listener also
+applies the viewer limit in [ADR 0050](decisions/0050-standalone-api-listener.md).
+Product rechecks delegated browser access throughout a subscription. Loss
+of the account, its console grant or the account broker closes that stream.
+The separate CLI follows HAL links to fetch a snapshot. Provider-owned stages without an observation interface remain
 explicitly unavailable. See the
 [implementation checklist](../../docs/superpowers/plans/2026-11-26-controller-status-stream-implementation.md)
 for provider and qualification work.

@@ -1662,6 +1662,24 @@ fn suspended_operator_cannot_submit_reload(
     assert_eq!(draft.code, 200);
     assert_eq!(draft.body["receipt"]["state"], "draft");
 
+    // Observe an established delegated stream before the external suspension.
+    let mut stream = Command::new("python3")
+        .args(["-c", include_str!("../../status_websocket.py")])
+        .arg(client.pki)
+        .arg(client.port.to_string())
+        .args(["/api/v1/status/stream/?site=true", "", &username])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0; 6];
+    stream
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b"ready\n");
+
     // The front end and writer each read the account by name. Suspend the
     // account after the writer captures its result and before the ID lookup.
     events
@@ -1677,6 +1695,7 @@ fn suspended_operator_cannot_submit_reload(
     assert_eq!(refused.code, 403, "{}", refused.body);
     assert_eq!(refused.body["error"], "forbidden");
     assert!(events.missing_operator.load(Ordering::Acquire));
+    assert!(stream.wait().unwrap().success(), "revoked status stream");
 
     let retained = send("GET", &path, None, None);
     assert_eq!(retained.body, draft.body);

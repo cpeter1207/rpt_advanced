@@ -16,7 +16,7 @@ use rptadv_peer_support::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
@@ -623,6 +623,22 @@ impl Access {
         Ok(authority)
     }
 
+    fn listed_accounts<T: serde::de::DeserializeOwned>(&self) -> Result<Vec<T>, Fault> {
+        serde_json::from_value(self.accounts(&json!({"op":"list"}))?)
+            .map_err(|_| Fault::Unavailable)
+    }
+
+    /// The broker validates current Linux bindings for every listed account.
+    /// GET status requires the same global console grant as browser admission.
+    pub(super) fn status_readers(&self) -> Result<BTreeSet<Id>, Fault> {
+        Ok(self
+            .listed_accounts::<AccountAuthority>()?
+            .into_iter()
+            .filter(|account| account.permits(Permission::WebConsole, None))
+            .map(|account| account.id)
+            .collect())
+    }
+
     /// Revision of controller-managed grants, used to revoke existing sessions.
     pub(crate) fn authority_revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
@@ -823,8 +839,7 @@ impl Access {
         let version = |user: &User| format!("{}:{}", user.revision, saved.unwrap_or_default());
         let public = |user: &User| user.public(api, snapshot);
         if request.method == Method::GET && username.is_none() {
-            let rows: Vec<User> = serde_json::from_value(self.accounts(&json!({"op":"list"}))?)
-                .map_err(|_| Fault::Unavailable)?;
+            let rows = self.listed_accounts::<User>()?;
             let items = rows
                 .iter()
                 .map(|user| with_member_validator(api, public(user)?, &version(user)))
@@ -1631,6 +1646,19 @@ int fsync(int fd) {
         });
         let operation = json!({"op":"get","username":"operator"});
         let initial_revision = access.authority_revision();
+        let active = fresh().unwrap();
+        let account = |id: Id, username: &str, enabled: bool, permission: &str| {
+            json!({
+                "account_id":id.to_string(), "username":username,
+                "enabled":enabled, "managed":true,
+                "effective_grants":[{"permission":permission}]
+            })
+        };
+        let roster = json!({"result":[
+            account(active, "reader", true, "web_console"),
+            account(fresh().unwrap(), "suspended", false, "web_console"),
+            account(fresh().unwrap(), "revoked", true, "radio_listen")
+        ]});
 
         let mut bounded = br#"{"result":{"name":"operator"}}"#.to_vec();
         bounded.resize(LIMIT as usize, b' ');
@@ -1657,11 +1685,22 @@ int fsync(int fd) {
                     assert_eq!(rptadv_json::decode_value(&request).unwrap(), *operation);
                     client.write_all(reply).unwrap();
                 }
+                let (mut client, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                client.read_to_end(&mut request).unwrap();
+                assert_eq!(
+                    rptadv_json::decode_value(&request).unwrap(),
+                    json!({"op":"list"})
+                );
+                client
+                    .write_all(&serde_json::to_vec(&roster).unwrap())
+                    .unwrap();
             });
             for (_, expected) in replies {
                 assert_eq!(&access.accounts(operation), expected);
                 assert_eq!(access.authority_revision(), initial_revision);
             }
+            assert_eq!(access.status_readers().unwrap(), [active].into());
         });
         fs::remove_dir_all(folder).unwrap();
     }

@@ -39,6 +39,7 @@ const LINK_DIAGNOSTIC_INTERVAL_MS: u64 = 1_000;
 struct Subscriber {
     selection: Selection,
     sink: StatusPublisher,
+    account: Option<Id>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -96,6 +97,7 @@ impl Published {
         &mut self,
         selection: Selection,
         sink: StatusPublisher,
+        account: Option<Id>,
     ) -> Result<Arc<Capture>, Fault> {
         let capture = self.capture(&selection)?;
         self.subscribers
@@ -104,7 +106,11 @@ impl Published {
             .try_reserve(1)
             .map_err(|_| Fault::Unavailable)?;
         sink.seed_meters(selected_meters(&capture, &selection));
-        self.subscribers.push(Subscriber { selection, sink });
+        self.subscribers.push(Subscriber {
+            selection,
+            sink,
+            account,
+        });
         Ok(capture)
     }
 
@@ -422,6 +428,26 @@ impl StatusApi {
         }
     }
 
+    /// Only the projection worker admits new streams. Fetch one bounded roster
+    /// outside the publication lock so a slow broker cannot hold up station events.
+    pub(super) fn recheck_browsers(&self, load: impl FnOnce() -> Result<BTreeSet<Id>, Fault>) {
+        {
+            let mut hub = self.published.lock().expect("status observations");
+            hub.subscribers.retain(|sub| sub.sink.is_open());
+            if !hub.subscribers.iter().any(|sub| sub.account.is_some()) {
+                return;
+            }
+        }
+        // A missing account or unavailable roster ends delegated streams. Dropping
+        // their publishers wakes both local and relayed readers, even when idle.
+        let permitted = load().unwrap_or_default();
+        self.published
+            .lock()
+            .expect("status observations")
+            .subscribers
+            .retain(|sub| sub.account.is_none_or(|id| permitted.contains(&id)));
+    }
+
     pub(super) fn tick(&self, source: impl FnOnce() -> Option<(Observed, Arc<Snapshot>)>) {
         let now = Instant::now();
         let mut last_tick = self.last_tick.lock().expect("status cadence");
@@ -532,11 +558,15 @@ impl StatusApi {
             return Ok(Output::Http(reply));
         }
         let (sink, mut stream) = StatusStream::new(boot.to_string(), Vec::new(), query.meter_hz);
+        // Bind to the account resolved at admission, never to a reusable login name.
+        let account = request
+            .browser_principal()
+            .and_then(|_| super::access::actor_account(request.actor.as_str()));
         let capture = self
             .published
             .lock()
             .expect("status observations")
-            .subscribe(query.selection.clone(), sink)?;
+            .subscribe(query.selection.clone(), sink, account)?;
         let pages = Pages::new(capture, query.selection, fresh()?)?;
         let documents = (0..pages.len())
             .map(|index| pages.document(api, boot, index, true))
@@ -665,7 +695,7 @@ mod tests {
         let readers = (0..32)
             .map(|_| {
                 let (sink, stream) = StatusStream::new(PORT.to_owned(), Vec::new(), None);
-                assert_eq!(hub.subscribe(scope(port), sink).unwrap().cursor, 0);
+                assert_eq!(hub.subscribe(scope(port), sink, None).unwrap().cursor, 0);
                 stream
             })
             .collect::<Vec<_>>();
@@ -673,6 +703,40 @@ mod tests {
         drop(readers);
         hub.publish(capture(port), &BTreeMap::new());
         assert!(hub.subscribers.is_empty());
+    }
+
+    #[test]
+    fn browser_checks_share_one_unlocked_roster_and_leave_native_streams_alone() {
+        let api = StatusApi::new();
+        let port = PORT.parse().unwrap();
+        let active = fresh().unwrap();
+        let removed = fresh().unwrap();
+        let mut hub = api.published.lock().unwrap();
+        hub.publish(capture(port), &BTreeMap::new());
+        let streams = [None, Some(active), Some(removed), Some(active)].map(|account| {
+            let (sink, stream) = StatusStream::new(PORT.to_owned(), Vec::new(), None);
+            hub.subscribe(scope(port), sink, account).unwrap();
+            stream
+        });
+        drop(hub);
+        let accounts = || {
+            api.published
+                .lock()
+                .unwrap()
+                .subscribers
+                .iter()
+                .map(|subscriber| subscriber.account)
+                .collect::<Vec<_>>()
+        };
+        api.recheck_browsers(|| {
+            assert!(api.published.try_lock().is_ok());
+            Ok([active].into())
+        });
+        assert_eq!(accounts(), [None, Some(active), Some(active)]);
+        api.recheck_browsers(|| Err(Fault::Unavailable));
+        assert_eq!(accounts(), [None]);
+        api.recheck_browsers(|| panic!("native streams need no account lookups"));
+        drop(streams);
     }
 
     #[test]
@@ -821,7 +885,7 @@ mod tests {
         let mut hub = Published::default();
         hub.publish(capture(port), &owners);
         let (sink, _stream) = StatusStream::new(PORT.to_owned(), Vec::new(), None);
-        let cut = hub.subscribe(scope(port), sink).unwrap();
+        let cut = hub.subscribe(scope(port), sink, None).unwrap();
         hub.apply(
             vec![
                 Edge {
@@ -1088,7 +1152,7 @@ mod tests {
         let mut selection = scope(port);
         selection.topics.insert(query::Topic::Meters);
         let (sink, _stream) = StatusStream::new(PORT.to_owned(), Vec::new(), Some(10));
-        let subscribed = hub.subscribe(selection.clone(), sink).unwrap();
+        let subscribed = hub.subscribe(selection.clone(), sink, None).unwrap();
         assert_eq!(subscribed.records.len(), 3);
         let mut pending = capture.clone();
         pending

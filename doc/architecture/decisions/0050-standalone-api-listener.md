@@ -40,6 +40,14 @@ the station reply has a fifteen-second deadline. A status upgrade moves
 the connection out of the 16 control slots into a separate pool of 64
 viewers. Reconnecting always starts a fresh snapshot.
 
+For both listeners, bind an account-authorized status stream to the stable
+account UUID. While any such streams are open, the station's status worker
+checks one bounded account roster once a second, outside the publication
+lock. Drop publishers for absent or disabled accounts and accounts that
+lose the global `web_console` grant. An unavailable roster ends all
+account-authorized streams. Service-only subscriptions continue under the
+existing certificate policy.
+
 ## Ownership
 
 The station passes the selected route inventory and an authorized read
