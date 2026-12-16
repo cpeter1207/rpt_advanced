@@ -202,6 +202,47 @@ pub enum ReadBody {
     Operations(OperationIndex),
     /// Render the public receipt for exactly one requested identity.
     Operation(OperationView),
+    /// Present the selected status without attaching a configuration validator.
+    Status(StatusRead),
+}
+
+/// The station checks the authenticated reader and owns the cursor lifetime.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum StatusRead {
+    /// One immutable page of authorized observations.
+    Page(Box<StatusPage>),
+    /// Canonical selector for restarting an expired snapshot.
+    Expired(String),
+    /// Canonical selector for a stream GET without a WebSocket upgrade.
+    Upgrade(String),
+}
+
+/// One cut of the station clock and selected records. No connection or account data.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusPage {
+    /// Normalized query without paging parameters.
+    pub selector: String,
+    /// Opaque identifier of the original capture.
+    pub id: uuid::Uuid,
+    /// Station invocation that captured the records.
+    pub boot: uuid::Uuid,
+    /// Confirmed configuration at capture time.
+    pub active_revision: Option<String>,
+    /// UTC observation stamp when available.
+    pub utc: Option<String>,
+    /// Station-local time in milliseconds.
+    pub monotonic_ms: u64,
+    /// Last included state change.
+    pub cursor: u64,
+    /// Public scope, topic and port choices.
+    pub selection: serde_json::Value,
+    /// Zero-based position in the capture.
+    pub index: usize,
+    /// True on the final page.
+    pub complete: bool,
+    /// Selected public records within the page limit.
+    pub status: serde_json::Value,
 }
 
 /// A station-approved list of request identities, in ledger order.

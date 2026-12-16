@@ -25,6 +25,7 @@ mod abi {
 }
 
 mod stage;
+pub mod status;
 #[cfg(feature = "authoring")]
 pub use stage::Mode;
 pub use stage::describe;
@@ -76,7 +77,8 @@ pub fn present(target: PathAndQuery, read: PublicRead) -> Result<Response<Vec<u8
     let (route, params) =
         lookup(&inventory.selection.mount, &inventory.routes, target.path()).ok_or(invalid)?;
     let discovery;
-    let body = match (route.target, &read.body) {
+    let projection = (route.target, read.body);
+    let body = match projection {
         (Target::Navigation, ReadBody::Root(browser)) if route.path == "/" => {
             discovery = root(
                 &inventory.selection.mount,
@@ -89,11 +91,11 @@ pub fn present(target: PathAndQuery, read: PublicRead) -> Result<Response<Vec<u8
         (_, ReadBody::Root(_)) => return Err(invalid),
         (Target::OpenApi, ReadBody::OpenApi) => inventory.document()?,
         (Target::OpenApi, _) | (_, ReadBody::OpenApi) => return Err(invalid),
-        (Target::Operations, ReadBody::Operations(index)) => {
+        (Target::Operations, ReadBody::Operations(ref index)) => {
             discovery = operations(&inventory.selection.mount, index);
             &discovery
         }
-        (Target::Operation, ReadBody::Operation(detail))
+        (Target::Operation, ReadBody::Operation(ref detail))
             if params.boot == Some(detail.boot.into())
                 && params.request == Some(detail.request.into()) =>
         {
@@ -101,7 +103,10 @@ pub fn present(target: PathAndQuery, read: PublicRead) -> Result<Response<Vec<u8
             &discovery
         }
         (_, ReadBody::Operations(_) | ReadBody::Operation(_)) => return Err(invalid),
-        (_, ReadBody::Resource(value)) => value,
+        (_, ReadBody::Status(read)) => {
+            return status::response(&inventory.selection.mount, route, read);
+        }
+        (_, ReadBody::Resource(ref value)) => value,
     };
     Ok(render(
         target.as_str(),

@@ -194,6 +194,66 @@ fn relation_discovery_rejects_unknown_relations_and_preserves_registered_aliases
 }
 
 #[test]
+fn live_status_renders_only_on_its_own_route_without_a_configuration_validator() {
+    use rptadv_peer_support::https::{StatusPage, StatusRead};
+    let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+    let boot = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+    let selector = "site=true";
+    let page = StatusPage {
+        selector: selector.into(),
+        id,
+        boot,
+        active_revision: None,
+        utc: None,
+        monotonic_ms: 101,
+        cursor: 5,
+        selection: json!({"site":true}),
+        index: 1,
+        complete: false,
+        status: json!({"site":{"ready":true}}),
+    };
+    let snapshot = "/api/v1/status/snapshot/?site=true";
+    let stream = "/api/v1/status/stream/?site=true";
+    let expected = format!("{snapshot}&cursor={id}&page=1");
+    let render =
+        |path: &str, status| present(path.parse().unwrap(), read(ReadBody::Status(status)));
+    let reply = render(&expected, StatusRead::Page(Box::new(page.clone()))).unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert!(!reply.headers().contains_key("etag"));
+    let body: Value = serde_json::from_slice(reply.body()).unwrap();
+    assert_eq!(body["_links"]["self"]["href"], expected);
+    assert_eq!(body["_links"]["canonical"]["href"], snapshot);
+    assert_eq!(
+        body["_links"]["next"]["href"],
+        format!("{snapshot}&cursor={id}&page=2")
+    );
+    assert_eq!(body["_links"]["rpt:status-stream"]["href"], stream);
+    assert_eq!(body["boot_id"], boot.to_string());
+    assert_eq!(body["state_cursor"], "5");
+    assert_eq!(body["status"], page.status);
+    let pushed = status::document("/api/v1", page, true);
+    assert_eq!(pushed["_links"]["self"]["href"], snapshot);
+    assert!(pushed["_links"].get("next").is_none());
+    let expired = StatusRead::Expired(selector.into());
+    let upgrade = StatusRead::Upgrade(selector.into());
+    assert_eq!(
+        render(&expected, expired.clone()).unwrap().status(),
+        StatusCode::GONE
+    );
+    let handshake = render(stream, upgrade.clone()).unwrap();
+    assert_eq!(handshake.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(handshake.headers()["upgrade"], "websocket");
+    assert_eq!(
+        render(stream, expired).unwrap_err(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(
+        render(snapshot, upgrade).unwrap_err(),
+        StatusCode::BAD_GATEWAY
+    );
+}
+
+#[test]
 fn operation_reads_render_the_original_links_receipt_and_etag_on_the_api_side() {
     use rptadv_peer_support::https::{OperationIndex, OperationOutcome, OperationView};
     let boot = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();

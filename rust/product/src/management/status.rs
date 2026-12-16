@@ -6,20 +6,19 @@ mod peer;
 mod query;
 mod webrtc;
 
-use super::{Api, Fault, Id, Observed, Snapshot, fresh, response};
+use super::stage::status as presentation;
+pub(super) use super::stage::status::{SNAPSHOT, STREAM, scoped as scoped_view};
+use super::{Api, Fault, Id, Observed, Snapshot, fresh};
 #[cfg(test)]
 use model::Owner;
 use model::{Capture, RecordKey, Stamp};
-use pages::{Pages, scoped};
-pub(super) fn scoped_view(path: &str, query: &str) -> String {
-    scoped(path, query)
-}
+use pages::Pages;
 pub(super) use query::profile;
 use query::{Query, Selection};
 use rpt_advanced_core::management::routes::{Route, Target};
 use rptadv_peer_support::https::{
-    AdmittedRequest, BrowserPrincipal, Response, ServiceId, StatusCode, StatusMeter,
-    StatusPublisher, StatusResyncReason, StatusStream, same_status_observation,
+    AdmittedRequest, BrowserPrincipal, ReadBody, Response, ServiceId, StatusMeter, StatusPublisher,
+    StatusRead, StatusResyncReason, StatusStream, same_status_observation,
 };
 use serde_json::{Value, json};
 use std::{
@@ -27,9 +26,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-pub(super) const SNAPSHOT: &str = "/status/snapshot/";
-pub(super) const STREAM: &str = "/status/stream/";
 
 const PAGE_TTL: Duration = Duration::from_secs(20);
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -543,19 +539,12 @@ impl StatusApi {
                     .expect("status observations")
                     .capture(&query.selection)?;
             }
-            let target = scoped(STREAM, &query.selection.selector);
-            let mut links = api.links(&target, &route.profile);
-            links["rpt:status-snapshot"] = api.href(&scoped(SNAPSHOT, &query.selection.selector));
-            let mut reply = response(
-                StatusCode::UPGRADE_REQUIRED,
-                json!({"error":"upgrade_required","_links":links}),
-                Some(route),
-                "application/hal+json",
+            return public_read(
+                request,
+                route,
+                api,
+                StatusRead::Upgrade(query.selection.selector),
             );
-            reply
-                .headers_mut()
-                .insert("upgrade", "websocket".parse().expect("upgrade token"));
-            return Ok(Output::Http(reply));
         }
         let (sink, mut stream) = StatusStream::new(boot.to_string(), Vec::new(), query.meter_hz);
         // Bind to the account resolved at admission, never to a reusable login name.
@@ -569,7 +558,11 @@ impl StatusApi {
             .subscribe(query.selection.clone(), sink, account)?;
         let pages = Pages::new(capture, query.selection, fresh()?)?;
         let documents = (0..pages.len())
-            .map(|index| pages.document(api, boot, index, true))
+            .map(|index| {
+                pages
+                    .page(boot, index)
+                    .map(|page| presentation::document(&api.mount, page, true))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         stream.set_snapshot_pages(documents);
         Ok(Output::Stream(stream))
@@ -588,23 +581,15 @@ impl StatusApi {
             browser: request.browser_principal().cloned(),
         };
         let now = Instant::now();
-        let (status, document) = if let Some((id, index)) = query.page {
+        let read = if let Some((id, index)) = query.page {
             let pages = self
                 .published
                 .lock()
                 .expect("status observations")
                 .continuation(id, &reader, &query.selection, now)?;
             match pages {
-                Some(pages) => (StatusCode::OK, pages.document(api, boot, index, false)?),
-                None => {
-                    let fresh = scoped(SNAPSHOT, &query.selection.selector);
-                    let mut links = api.links(&fresh, &route.profile);
-                    links["rpt:status-snapshot"] = api.href(&fresh);
-                    (
-                        StatusCode::GONE,
-                        json!({"error":"expired_snapshot","_links":links}),
-                    )
-                }
+                Some(pages) => StatusRead::Page(Box::new(pages.page(boot, index)?)),
+                None => StatusRead::Expired(query.selection.selector),
             }
         } else {
             let capture = self
@@ -614,18 +599,31 @@ impl StatusApi {
                 .capture(&query.selection)?;
             let id = fresh()?;
             let pages = Pages::new(capture, query.selection, id)?;
-            let document = pages.document(api, boot, 0, false)?;
+            let page = pages.page(boot, 0)?;
             if pages.len() > 1 {
                 self.published
                     .lock()
                     .expect("status observations")
                     .retain_capture(id, reader, pages, Instant::now());
             }
-            (StatusCode::OK, document)
+            StatusRead::Page(Box::new(page))
         };
-        let response = response(status, document, Some(route), "application/hal+json");
-        Ok(Output::Http(response))
+        public_read(request, route, api, read)
     }
+}
+
+fn public_read(
+    request: &AdmittedRequest,
+    route: &Route,
+    api: &Api,
+    read: StatusRead,
+) -> Result<Output, Fault> {
+    let reply = if request.wants_projection() {
+        api.project("", ReadBody::Status(read))?
+    } else {
+        presentation::response(&api.mount, route, read).map_err(|_| Fault::Unavailable)?
+    };
+    Ok(Output::Http(reply))
 }
 
 pub(super) enum Output {
@@ -1431,7 +1429,7 @@ mod tests {
         let api = Api::new("/api/v1").unwrap();
         let mut ports = 0;
         for index in 0..pages.len() {
-            let page = pages.document(&api, first, index, false).unwrap();
+            let page = presentation::document(&api.mount, pages.page(first, index).unwrap(), false);
             assert_eq!(page["snapshot_id"], PORT);
             assert_eq!(page["selection"]["all_ports"], true);
             assert_eq!(page["selection"]["ports"], json!([]));
@@ -1505,7 +1503,7 @@ mod tests {
             .unwrap();
         let mut rows = 0;
         for index in 0..saved.len() {
-            let page = saved.document(&api, port, index, false).unwrap();
+            let page = presentation::document(&api.mount, saved.page(port, index).unwrap(), false);
             assert!(serde_json::to_vec(&page).unwrap().len() <= 4 * 1024 * 1024);
             assert_eq!(page["snapshot_id"], PORT);
             assert_eq!(page["state_cursor"], "0");
@@ -1576,7 +1574,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let api = Api::new("/api/v1").unwrap();
-        let page = newest.document(&api, port, 0, false).unwrap();
+        let page = presentation::document(&api.mount, newest.page(port, 0).unwrap(), false);
         assert_eq!(
             page["_links"]["next"]["href"],
             format!(
@@ -1584,7 +1582,7 @@ mod tests {
                 id(retained)
             )
         );
-        let stream = newest.document(&api, port, 1, true).unwrap();
+        let stream = presentation::document(&api.mount, newest.page(port, 1).unwrap(), true);
         assert_eq!(
             stream["_links"]["self"]["href"],
             "/api/v1/status/snapshot/?site=true"

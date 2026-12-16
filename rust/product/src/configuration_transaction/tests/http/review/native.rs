@@ -3078,6 +3078,8 @@ pub(super) fn inspection_after_reconciliation(scenario: &Scenario<'_>) {
 pub(super) fn external_api(scenario: &Scenario<'_>) {
     use rptadv_peer_support::https::TransportProfile;
     use rptadv_station_ipc::service_uid;
+    use std::sync::atomic::AtomicUsize;
+    static STATUS_READS: AtomicUsize = AtomicUsize::new(0);
     let (mut document, address) = provisioning(scenario);
     let bytes = serde_json::to_vec(&document).unwrap();
     let tls = TransportProfile::decode(&bytes).unwrap();
@@ -3120,7 +3122,12 @@ pub(super) fn external_api(scenario: &Scenario<'_>) {
                 trust,
                 policy
                     .with_station(socket.clone(), service_uid())
-                    .with_presenter(rptadv_controller_api_client::present),
+                    .with_presenter(|target, read| {
+                        if target.path().starts_with("/api/v1/status/") {
+                            STATUS_READS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        rptadv_controller_api_client::present(target, read)
+                    }),
             )
             .unwrap();
             let health = client.get("/api/v1/health/");
@@ -3133,6 +3140,28 @@ pub(super) fn external_api(scenario: &Scenario<'_>) {
             let spec = client.get("/api/v1/openapi.json");
             assert_eq!(spec.code, 200);
             assert!(spec.body["paths"]["/health/"]["get"].is_object());
+            let snapshot = "/api/v1/status/snapshot/?site=true";
+            let stream = "/api/v1/status/stream/?site=true";
+            let page = client.get(snapshot);
+            assert_eq!(page.code, 200);
+            assert_eq!(page.body["_links"]["rpt:status-stream"]["href"], stream);
+            assert!(!page.headers.contains_key("etag"));
+            let expired = client.get(&format!(
+                "{snapshot}&cursor=361c602c-7664-4600-990d-6bd6cae4b32c&page=1"
+            ));
+            assert_eq!(expired.code, 410);
+            assert_eq!(
+                expired.body["_links"]["rpt:status-snapshot"]["href"],
+                snapshot
+            );
+            let upgrade = client.get(stream);
+            assert_eq!(upgrade.code, 426);
+            assert_eq!(upgrade.headers["upgrade"], "websocket");
+            assert_eq!(
+                upgrade.body["_links"]["rpt:status-snapshot"]["href"],
+                snapshot
+            );
+            assert_eq!(STATUS_READS.swap(0, Ordering::Relaxed), 3);
             // The station renders the PUT acknowledgment. Both independent TLS
             // listeners must produce the same representation from the public view.
             let submitted = draft.get_or_insert_with(|| {

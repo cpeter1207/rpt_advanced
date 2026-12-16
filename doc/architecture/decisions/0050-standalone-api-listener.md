@@ -66,6 +66,13 @@ the receipt. It also renders the collection links and the template for
 requests on the current boot. Both listener modes share the formatter so
 conditional edits use the same validator after a listener restart.
 
+The station selects an immutable status page and checks the cursor against
+its original reader. The listener builds the snapshot links, the restart
+link for an expired cursor and the upgrade response for an ordinary stream
+GET. Live responses carry no configuration validator. WebSocket snapshots
+share the page formatter and use the canonical link on every page. The
+station keeps the captured records, event cursor and page expiry timer.
+
 Product retains registry and property visibility, observed state,
 browser and radio grants, WebRTC media, status capture, the configuration
 writer and the durable operation ledger. Specialized responses and

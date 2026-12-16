@@ -10,7 +10,7 @@ mod status;
 mod trust;
 pub use self::http::relay::{
     OperationIndex, OperationOutcome, OperationView, Presenter, PublicRead, ReadBody, RootAccess,
-    StationIngress, StationListener,
+    StationIngress, StationListener, StatusPage, StatusRead,
 };
 pub use self::http::{OriginPolicy, canonical_validator};
 pub use status::{
