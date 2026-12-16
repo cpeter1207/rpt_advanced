@@ -58,8 +58,20 @@ impl Socket {
         control
     }
     async fn request(&self, station: Uuid, register: bool) -> (Channel<LIMIT>, Value) {
+        self.profile(station, register, false).await
+    }
+    async fn profile(
+        &self,
+        station: Uuid,
+        register: bool,
+        dial_only: bool,
+    ) -> (Channel<LIMIT>, Value) {
         let worker = Uuid::new_v4();
-        let mut control = self.hello(json!({"worker":worker})).await;
+        let mut header = json!({"worker":worker});
+        if dial_only {
+            header["role"] = json!("dial");
+        }
+        let mut control = self.hello(header).await;
         let body = control.receive().await.unwrap();
         let request = Uuid::parse_str(body["grant"]["request_id"].as_str().unwrap()).unwrap();
         assert!(!request.is_nil());
@@ -72,7 +84,7 @@ impl Socket {
         }
         assert_eq!(
             body,
-            json!({"op":"prepare","grant":grant,"account":account})
+            json!({"op":if dial_only{"prepare_dial"}else{"prepare"},"grant":grant,"account":account})
         );
         (control, grant)
     }
@@ -270,7 +282,7 @@ fn oversized_or_unbound_selections_cannot_yield_a_frame() {
     let order = ["ulaw".into()];
     let secret = SecretBytes::new(vec![42; 4097]);
     let encode = |a, codecs: &[String], r: Option<Registration<'_>>, buf: &mut [u8]| {
-        frame(a, codecs, r, &json!({}), buf)
+        frame(a, codecs, r, &json!({}), false, buf)
     };
     let account = selected(4569);
     for broken in [
@@ -706,13 +718,20 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
     };
     async fn one(fault: &'static str) {
         let editing = fault.starts_with("edit");
-        let (server, owner) = fixture();
+        let managed = fault == "lease-lost";
+        let (server, mut owner) = fixture();
+        owner.dial_only = managed;
         let station = owner.station;
-        let expires = now_ns() + 20_000_000_000;
+        let expires = now_ns()
+            + if managed {
+                1_500_000_000
+            } else {
+                20_000_000_000
+            };
         let active = Arc::new(AtomicBool::new(false));
         let witness = active.clone();
         let task = tokio::spawn(async move {
-            let (mut control, grant) = server.request(station, false).await;
+            let (mut control, grant) = server.profile(station, false, managed).await;
             control
                 .send(&json!({"grant":grant,"state":"prepared"}))
                 .await
@@ -729,10 +748,14 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             if fault == "renewed" {
                 assert_eq!(req["op"]["dial"]["events"], "asl-v1");
                 answer["events"] = json!("asl-v1");
-            } else if editing {
+            } else if editing || managed {
                 assert_eq!(req["op"]["dial"]["events"], "asl-v2");
                 answer["events"] = json!("asl-v2");
                 answer["origin_ns"] = json!(now_ns());
+            }
+            if managed {
+                assert_eq!(req["op"]["dial"]["lease"], "supervised");
+                answer["lease"] = json!("supervised");
             }
             control.send(&answer).await.unwrap();
             let attachment = Grant {
@@ -743,7 +766,7 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
                 rate: 8000,
                 uplink: 0,
                 downlink: 0,
-                expires,
+                expires: if managed { u64::MAX } else { expires },
             };
             let socket = control.as_ref();
             let (transport, mut audio) = socket
@@ -798,7 +821,7 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
                 }
             }
             command(&mut control, "observe", &grant).await;
-            if fault == "stalled" {
+            if fault == "stalled" || managed {
                 assert!(control.receive().await.is_err());
             } else {
                 if fault == "renewed" {
@@ -846,7 +869,7 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             .unwrap();
         let live = if fault == "renewed" {
             live.with_events()
-        } else if editing {
+        } else if editing || managed {
             live.with_scheduled()
         } else {
             live
@@ -875,9 +898,12 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
             Duration::from_secs(15),
             live.supervise(leg, |mut route| async move {
                 assert_eq!(route.generation, 1);
-                assert_eq!(route.signals.is_some(), fault == "renewed" || editing);
-                assert_eq!(route.scheduled.is_some(), editing);
-                assert_eq!(route.playout.is_some(), editing);
+                assert_eq!(
+                    route.signals.is_some(),
+                    fault == "renewed" || editing || managed
+                );
+                assert_eq!(route.scheduled.is_some(), editing || managed);
+                assert_eq!(route.playout.is_some(), editing || managed);
                 assert_eq!((route.rate, route.codec.as_str()), (8000, "ulaw"));
                 assert!(!route.endpoint.is_nil());
                 let audio = shared.insert(route.audio);
@@ -886,7 +912,7 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
                         assert_eq!(block.samples(), [0.35; 160]);
                         *counter += 1;
                         active.store(true, Ordering::Release);
-                        if let Some(control) = &mut route.playout {
+                        if editing && let Some(control) = &mut route.playout {
                             for (index, [min, target, max]) in
                                 [[30, 50, 150], [20, 40, 100]].into_iter().enumerate()
                             {
@@ -939,6 +965,7 @@ async fn only_the_exact_live_attachment_is_kept_until_its_route_or_owner_ends() 
         one("renewed"),
         one("during"),
         one("stalled"),
+        one("lease-lost"),
         one("edit"),
         one("edit-refused"),
         one("edit-foreign"),
@@ -1016,4 +1043,57 @@ async fn digits_have_one_exact_live_receipt_and_remote_state_never_becomes_a_com
     let _ = tx.await;
     let _ = rx.await;
     assert!(signals.receive(now_ns()).is_none());
+}
+
+#[tokio::test]
+async fn outbound_selection_requires_the_separate_verified_role_and_no_credential() {
+    let dial = Gateway::systemd_dial();
+    assert_eq!(dial.path, PathBuf::from("/run/rpt-advanced-asl-dial.sock"));
+    assert_eq!((dial.uid, dial.pid), (0, 1));
+    assert!(dial.dial_only);
+    assert_eq!(
+        select(dial, true).await.err().unwrap().kind(),
+        ErrorKind::InvalidInput
+    );
+    for (outbound, role) in [(true, false), (false, true), (true, true)] {
+        let (server, mut owner) = fixture();
+        owner.dial_only = outbound;
+        let station = owner.station;
+        let task = tokio::spawn(async move {
+            let worker = Uuid::new_v4();
+            let mut hello = json!({"worker":worker});
+            if role {
+                hello["role"] = json!("dial");
+            }
+            let mut control = server.hello(hello).await;
+            if role != outbound {
+                assert!(control.receive().await.is_err());
+                return;
+            }
+            let request = control.receive().await.unwrap();
+            assert_eq!(request["op"], "prepare_dial");
+            let grant = &request["grant"];
+            assert_eq!(grant["station"], json!(station));
+            assert_eq!(
+                request["account"],
+                json!({"node":716701,"port":4569,"codecs":["ulaw","opus"]})
+            );
+            control
+                .send(&json!({"state":"prepared","grant":grant}))
+                .await
+                .unwrap();
+            command(&mut control, "withdraw", grant).await;
+            control
+                .send(&json!({"state":"withdrawn","grant":grant}))
+                .await
+                .unwrap();
+        });
+        let result = select(owner, false).await;
+        if outbound == role {
+            assert!(result.unwrap().withdraw().await.unwrap().dial_only);
+        } else {
+            assert!(result.is_err());
+        }
+        task.await.unwrap();
+    }
 }

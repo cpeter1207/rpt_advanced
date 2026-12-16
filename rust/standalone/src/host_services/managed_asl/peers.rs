@@ -232,6 +232,7 @@ pub(super) unsafe extern "C" fn originate(
             return -1;
         };
         *out = ptr::null_mut();
+        let raw = host.cast::<StandaloneHostContext>();
         let (Some(host), Some(id), Some(remote), Some(endpoint), Some(current)) = (
             frontend(host),
             unsafe { id.as_ref() }.and_then(authority),
@@ -250,14 +251,45 @@ pub(super) unsafe extern "C" fn originate(
         {
             return -1;
         }
-        let Some(codecs) = selected(&host.shared.lock(), id).map(|row| {
-            row.codecs
-                .get(remote)
-                .or_else(|| row.codecs.get(""))
-                .cloned()
+        let Some((codecs, delays)) = selected(&host.shared.lock(), id).map(|row| {
+            (
+                row.codecs
+                    .get(remote)
+                    .or_else(|| row.codecs.get(""))
+                    .cloned(),
+                row.delays,
+            )
         }) else {
             return -1;
         };
+        // This immutable owner, like the frontend, is installed before any
+        // Product callback. A selected outbound path cannot fall back to IAX.
+        if let Some(owner) = unsafe { (&*ptr::addr_of!((*raw).asl_dial)).as_ref() } {
+            let Some(codecs) = codecs else {
+                return -1;
+            };
+            let request = crate::iax::gateway::Dial {
+                destination: remote,
+                address: endpoint,
+                jitter_ms: delays.tuple(),
+                expires: rptadv_gateway_pcm::now_ns() + 7_000_000_000,
+            };
+            let Some(route) = owner.originate(id, codecs, request, || {
+                (unsafe { current(context) != 0 })
+                    && selected_playout(&host.shared.lock(), id, delays)
+            }) else {
+                return -1;
+            };
+            let caller = crate::iax::gateway::Caller {
+                remote: remote.to_owned(),
+                source: endpoint.ip(),
+            };
+            let Some(wrapper) = gateway_peer(&host.shared, id, &caller, route) else {
+                return -1;
+            };
+            *out = Box::into_raw(wrapper).cast();
+            return 0;
+        }
         let peer = host.shared.network.open().ok().and_then(|ingress| {
             let client = ingress.client.clone();
             let local = id.wire.to_string();

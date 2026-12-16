@@ -103,13 +103,21 @@ struct Pending {
     receipt: Option<bool>,
 }
 
+// Expand the provider's wrapping millisecond clock against the current
+// monotonic position. A first source stamp may predate the call itself.
+pub(super) fn birth(origin: u64, now: u64, timestamp: u32) -> u64 {
+    let elapsed = now.saturating_sub(origin) / 1_000_000;
+    let delta = timestamp.wrapping_sub(elapsed as u32) as i32;
+    (origin + elapsed * 1_000_000).saturating_add_signed(i64::from(delta) * 1_000_000)
+}
+
 impl Handle {
     pub fn live(&self) -> bool {
         self.audio.active(now_ns())
     }
 
     pub fn elapsed(&self) -> u32 {
-        (now_ns().saturating_sub(self.scheduled.origin) / 1_000_000).min(u64::from(u32::MAX)) as u32
+        (now_ns().saturating_sub(self.scheduled.origin) / 1_000_000) as u32
     }
 
     // Adapt the private phone event demultiplexer. Never consume an input
@@ -274,12 +282,7 @@ impl Handle {
                 _ => return Err(()),
             }
         }
-        // Calls are limited to ten minutes. A first timestamp can wrap
-        // when its source was born shortly before the native call began.
-        let birth = self
-            .scheduled
-            .origin
-            .saturating_add_signed(i64::from(timestamp as i32) * 1_000_000);
+        let birth = birth(self.scheduled.origin, now, timestamp);
         let expires = birth.saturating_add(AGE).min(self.scheduled.expires);
         let position = self.last.map_or(0, |(previous, start, next)| {
             let delta = timestamp.wrapping_sub(previous) as i32;

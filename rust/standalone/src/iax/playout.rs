@@ -19,6 +19,9 @@ impl Delays {
     pub fn new(minimum: u32, initial: u32, maximum: u32) -> Option<Self> {
         (minimum <= initial && initial <= maximum).then_some(Self(minimum, initial, maximum))
     }
+    pub(crate) fn tuple(self) -> [u32; 3] {
+        [self.0, self.1, self.2]
+    }
     pub(crate) unsafe fn apply(self, set: Set, peer: *mut c_void) -> bool {
         unsafe { set(peer, self.0, self.1, self.2) == 0 }
     }
@@ -58,8 +61,7 @@ pub(crate) struct Command {
 
 impl Command {
     pub(crate) fn tuple(&self) -> [u32; 3] {
-        let Delays(minimum, initial, maximum) = self.delays;
-        [minimum, initial, maximum]
+        self.delays.tuple()
     }
     pub(crate) fn complete(self, ok: bool) {
         self.result.store(if ok { 1 } else { 2 }, Ordering::Release);

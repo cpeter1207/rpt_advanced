@@ -486,3 +486,18 @@ async fn a_paused_owner_discards_expired_notifications_and_never_replays_ambiguo
     tx.abort();
     back.abort();
 }
+
+#[test]
+fn supervised_source_clock_crosses_the_native_timestamp_wrap() {
+    let origin = 8_000_000_000;
+    let wrapping = origin + (1u64 << 32) * 1_000_000;
+    assert_eq!(gateway::birth(origin, origin, u32::MAX), origin - 1_000_000);
+    assert_eq!(
+        gateway::birth(origin, wrapping + 2_000_000, u32::MAX),
+        wrapping - 1_000_000
+    );
+    assert_eq!(
+        gateway::birth(origin, wrapping - 1_000_000, 1),
+        wrapping + 1_000_000
+    );
+}

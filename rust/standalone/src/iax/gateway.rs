@@ -17,6 +17,9 @@ use tokio::{net::UnixStream, time::timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod outbound;
+pub(crate) use outbound::Outbound;
+
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +47,7 @@ pub struct Gateway {
     uid: u32,
     pid: i32,
     station: Uuid,
+    dial_only: bool,
 }
 
 /// Reversible selection. Neither the socket nor registrar is active yet.
@@ -77,9 +81,28 @@ impl Gateway {
             uid: 0,
             pid: 1,
             station: Uuid::new_v4(),
+            dial_only: false,
         }
     }
 
+    /// A separate systemd socket grants one outbound call, no registrar or listener.
+    pub fn systemd_dial() -> Self {
+        Self {
+            path: "/run/rpt-advanced-asl-dial.sock".into(),
+            dial_only: true,
+            ..Self::systemd()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_dial(path: PathBuf) -> Self {
+        Self {
+            path,
+            uid: rptadv_station_ipc::service_uid(),
+            pid: std::process::id().try_into().unwrap(),
+            ..Self::systemd_dial()
+        }
+    }
     /// Authenticate one new process before exposing any account settings.
     /// A timeout, stale receipt or loss after sending the frame requires
     /// reconciliation by the station, never an automatic second attempt.
@@ -89,6 +112,9 @@ impl Gateway {
         codecs: &[String],
         registration: Option<Registration<'_>>,
     ) -> io::Result<Prepared> {
+        if self.dial_only && registration.is_some() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         timeout(EXCHANGE, async {
             let stream = UnixStream::connect(&self.path).await?;
             let mut channel = Channel::connect(stream, self.uid, Some(self.pid)).await?;
@@ -96,7 +122,9 @@ impl Gateway {
             let worker = hello["worker"].as_str()
                 .and_then(|value| Uuid::parse_str(value).ok())
                 .ok_or(ErrorKind::InvalidData)?;
-            if worker.is_nil() || hello != json!({"worker":worker}) {
+            let mut expected=json!({"worker":worker});
+            if self.dial_only {expected["role"]=json!("dial");}
+            if worker.is_nil() || hello != expected {
                 return Err(ErrorKind::InvalidData.into());
             }
             let grant = json!({
@@ -106,7 +134,7 @@ impl Gateway {
             });
             {
                 let mut bytes = Zeroizing::new([0; LIMIT as usize]);
-                let size = frame(account, codecs, registration, &grant, &mut bytes[..])?;
+                let size = frame(account, codecs, registration, &grant, self.dial_only,&mut bytes[..])?;
                 channel.send_bytes(&bytes[..size]).await?;
             }
             let mut session = Session {
@@ -134,15 +162,17 @@ fn frame(
     codecs: &[String],
     registration: Option<Registration<'_>>,
     grant: &Value,
+    dial_only: bool,
     frame: &mut [u8],
 ) -> io::Result<usize> {
     if account.station == [0; 16] || account.account == [0; 16] || codecs.is_empty() {
         return Err(ErrorKind::InvalidInput.into());
     }
+    let op = if dial_only { "prepare_dial" } else { "prepare" };
     let mut writer = io::Cursor::new(&mut *frame);
     write!(
         writer,
-        r#"{{"op":"prepare","grant":{grant},"account":{{"node":{},"port":{},"codecs":"#,
+        r#"{{"op":"{op}","grant":{grant},"account":{{"node":{},"port":{},"codecs":"#,
         account.wire, account.port
     )?;
     serde_json::to_writer(&mut writer, codecs)?;
@@ -274,7 +304,8 @@ pub struct Dial<'a> {
     pub address: std::net::SocketAddr,
     /// Ordered minimum, initial and maximum playout delays in milliseconds.
     pub jitter_ms: [u32; 3],
-    /// Absolute Linux monotonic lifetime of this one attachment in nanoseconds.
+    /// Monotonic nanosecond deadline for this leg. On the dedicated dial-only
+    /// socket it limits setup and the negotiated control lease then owns retirement.
     pub expires: u64,
 }
 
@@ -318,10 +349,13 @@ impl Active {
         };
         let session = &mut self.session;
         let (endpoint, sequence) = session.next()?;
-        let request = json!({
+        let mut request = json!({
             "endpoint":endpoint,"sequence":sequence,"destination":dial.destination,
             "address":dial.address,"expires":dial.expires,"jitter_ms":dial.jitter_ms
         });
+        if session.owner.dial_only {
+            request["lease"] = json!("supervised");
+        }
         // Four seconds of native setup plus bounded descriptor delivery and receipts.
         let peer = timeout(Duration::from_secs(7), async {
             authorize()?;
@@ -394,6 +428,12 @@ impl Session {
             Some(origin)
         } else {
             None
+        };
+        let expires = if self.owner.dial_only {
+            receipt["lease"] = json!("supervised");
+            u64::MAX
+        } else {
+            expires
         };
         if result != receipt {
             return Err(ErrorKind::InvalidData.into());

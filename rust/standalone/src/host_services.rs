@@ -32,6 +32,7 @@ pub struct StandaloneHostContext {
     managed_network: Arc<std::sync::OnceLock<ManagedNetwork>>,
     phone: Option<rptadv_private_phone_host::selection::PhoneHost>,
     asl: Option<managed_asl::Frontend>,
+    asl_dial: Option<crate::iax::gateway::Outbound>,
     managed_echo: Option<managed_echo::Frontend>,
 }
 
@@ -119,6 +120,9 @@ impl HostServicesOwner {
     }
     pub(crate) fn install_asl(&mut self) -> Result<(), crate::runtime::RuntimeError> {
         let access = self.network_access();
+        self.context.asl_dial = crate::iax::gateway::Outbound::select(std::env::var_os(
+            "RPT_ADVANCED_ASL_DIAL_GATEWAY",
+        ))?;
         self.context.asl = Some(
             managed_asl::Frontend::start(access)
                 .map_err(|_| crate::runtime::RuntimeError::Start)?,
@@ -141,6 +145,14 @@ impl HostServicesOwner {
     }
 
     pub(crate) fn join_asl(&mut self) -> bool {
+        if self
+            .context
+            .asl_dial
+            .as_ref()
+            .is_some_and(|owner| !owner.stop())
+        {
+            return false;
+        }
         self.context
             .asl
             .as_mut()
@@ -280,6 +292,7 @@ impl HostServicesOwner {
             managed_network: Arc::default(),
             phone: None,
             asl: None,
+            asl_dial: None,
             managed_echo: None,
         });
         let descriptor = Box::new(abi::rptadv_host_services_v11 {
