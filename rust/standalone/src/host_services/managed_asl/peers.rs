@@ -92,6 +92,9 @@ impl PeerRegistry {
 
 /// The unique peer wrapper owns final deregistration. Attach/stop may take a short borrow.
 pub(in super::super) struct Member {
+    // The original group cannot admit again until Product retires
+    // every old wrapper, independently of any outbound call.
+    _listener: Option<Arc<()>>,
     shared: Arc<Shared>,
     id: NonZeroU64,
 }
@@ -131,6 +134,7 @@ impl Member {
             },
         );
         Some(Self {
+            _listener: None,
             shared: Arc::clone(shared),
             id,
         })
@@ -284,7 +288,7 @@ pub(super) unsafe extern "C" fn originate(
                 remote: remote.to_owned(),
                 source: endpoint.ip(),
             };
-            let Some(wrapper) = gateway_peer(&host.shared, id, &caller, route) else {
+            let Some(wrapper) = gateway_peer(&host.shared, id, &caller, route, None) else {
                 return -1;
             };
             *out = Box::into_raw(wrapper).cast();
@@ -327,7 +331,7 @@ impl GatewayAdmission {
         // SAFETY: this callback creates only wrappers for this host's table.
         unsafe {
             Self::new(&table, move |local, caller, route| {
-                gateway_peer(&owner.upgrade()?, local, caller, route)
+                gateway_peer(&owner.upgrade()?, local, caller, route, None)
             })
         }
     }
@@ -338,15 +342,17 @@ fn gateway_peer(
     local: Authority,
     caller: &crate::iax::gateway::Caller,
     mut route: crate::iax::gateway::Route,
+    listener: Option<Arc<()>>,
 ) -> Option<Box<PeerHandle>> {
     let [minimum, initial, maximum] = route.jitter_ms;
-    let member = Member::publish(
+    let mut member = Member::publish(
         shared,
         local,
         Delays::new(minimum, initial, maximum)?,
         route.playout.take()?,
         Some((&caller.remote, &route.codec)),
     )?;
+    member._listener = listener;
     gateway::admitted(local, caller, route, Some(member))
 }
 
@@ -449,7 +455,7 @@ impl<'a> Admission<'a> {
 // Keep the poll guard with the blocking callback until even a late
 // directory answer has surrendered its proof. Closing ingress can check
 // quiescence without waiting for any socket or resolver on the caller.
-pub(super) fn reserve_turn(shared: &Arc<Shared>) -> Option<GatewayAdmission> {
+pub(super) fn reserve_turn(shared: &Arc<Shared>, listener: &Arc<()>) -> Option<GatewayAdmission> {
     let table = {
         let mut state = shared.lock();
         if !state.ingress
@@ -465,12 +471,13 @@ pub(super) fn reserve_turn(shared: &Arc<Shared>) -> Option<GatewayAdmission> {
         table
     };
     let guard = PollGuard(shared.clone());
+    let listener = Arc::clone(listener);
     // SAFETY: the host waits for PollGuard to retire before unloading
     // callbacks. The output is the exact peer type for this station.
     unsafe {
         GatewayAdmission::new(&table, move |local, caller, route| {
             eligible(&guard.0, local).then_some(())?;
-            gateway_peer(&guard.0, local, caller, route)
+            gateway_peer(&guard.0, local, caller, route, Some(Arc::clone(&listener)))
         })
     }
 }
@@ -1234,10 +1241,12 @@ mod tests {
         let (_prepared_owner, prepared_control) = crate::iax::playout::Owner::new(setter);
         let id = NonZeroU64::MIN;
         let member = Member {
+            _listener: None,
             id,
             shared: shared.clone(),
         };
         let prepared = Member {
+            _listener: None,
             id: NonZeroU64::new(2).unwrap(),
             shared: shared.clone(),
         };

@@ -2,7 +2,7 @@
 //! synchronous phase interface. No admission callback or station lock waits
 //! for a control exchange, and media keeps moving between phase requests.
 use super::*;
-use crate::iax::gateway::{Gateway, ListenerAccount, Selection as Update};
+use crate::iax::gateway::{Gateway, Listener, ListenerAccount, Selection as Update};
 use std::{ffi::OsString, io, sync::mpsc::sync_channel};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
@@ -27,10 +27,14 @@ pub(super) struct Listeners {
 }
 
 fn candidate(job: &Selection) -> Result<Update, ()> {
+    selection(job.attempt, job.basis, &job.next)
+}
+
+fn selection(ticket: NonZeroU64, basis: Option<NonZeroU64>, rows: &Rows) -> Result<Update, ()> {
     Update::new(
-        job.attempt,
-        job.basis,
-        job.next.values().map(|row| ListenerAccount {
+        ticket,
+        basis,
+        rows.values().map(|row| ListenerAccount {
             authority: row.authority,
             jitter_ms: row.delays.tuple(),
             codecs: row.codecs.clone(),
@@ -148,16 +152,37 @@ impl Drop for Remote {
     }
 }
 
+// PID 1 disables this socket at more than six dispatches in a
+// minute. Retain the last five attempts across successful rejoins and
+// leave headroom for a separate station activation.
+#[derive(Default)]
+struct Activations([Option<tokio::time::Instant>; 5]);
+
+impl Activations {
+    fn earliest(&self, now: tokio::time::Instant) -> tokio::time::Instant {
+        self.0[0].map_or(now, |oldest| now.max(oldest + Duration::from_secs(61)))
+    }
+
+    fn record(&mut self, now: tokio::time::Instant) {
+        self.0.rotate_left(1);
+        self.0[4] = Some(now);
+    }
+}
+
 async fn serve(
     shared: Arc<Shared>,
     target: Gateway,
     mut requests: Receiver<Request>,
 ) -> io::Result<()> {
-    let mut listener = target.group().await?;
+    let mut budget = Activations::default();
+    budget.record(tokio::time::Instant::now());
+    let mut listener = target.session().group().await?;
+    let owners = Arc::new(());
     let mut renewal = tokio::time::interval(Duration::from_secs(5));
     renewal.tick().await;
     loop {
-        tokio::select! {
+        let worker = listener.worker();
+        let result = tokio::select! {
             biased;
             request=requests.recv()=>{
                 let Some(Request{change,reply})=request else {
@@ -170,21 +195,110 @@ async fn serve(
                     Change::Reverse(ticket)=>(listener.reverse(ticket).await?,true),
                     Change::Finish(ticket)=>(listener.finish(ticket).await?,true),
                 };
-                listener=next;
                 reply.try_send(accepted).map_err(|_|io::ErrorKind::Interrupted)?;
+                Ok(next)
             }
-            _=renewal.tick()=>listener=listener.observe().await?,
+            _=renewal.tick()=>listener.observe().await,
             _=tokio::time::sleep(POLL_DELAY)=>{
-                listener=if let Some(mut admission)=peers::reserve_turn(&shared) {
+                if let Some(mut admission)=peers::reserve_turn(&shared,&owners) {
                     let live=shared.clone();
                     admission.poll_selected(listener,[0;3],rptadv_gateway_pcm::now_ns()+4_000_000_000,
                         |local|peers::eligible(&shared,local),
                         move |_|live.lock().ingress
-                    ).await?
+                    ).await
                 } else {
-                    listener.flush().await?
-                };
+                    listener.flush().await
+                }
             }
+        };
+        // Transaction failures exit above. Only loss of a previously
+        // committed listener can reach recovery here.
+        listener = match result {
+            Ok(next) => next,
+            Err(error) => tokio::select! {
+                biased;
+                _=requests.recv()=>return Err(error),
+                next=recover(&shared,&target,&owners,worker,error.kind(), &mut budget)=>next?,
+            },
+        };
+    }
+}
+
+/// Reconstruct one committed selection on an empty, independent listener.
+/// Never resend a call, proof, receipt, registrar credential, or operation
+/// with uncertain effects. A refused bind must reverse before another try.
+async fn recover(
+    shared: &Shared,
+    target: &Gateway,
+    owners: &Arc<()>,
+    retired: uuid::Uuid,
+    reason: io::ErrorKind,
+    budget: &mut Activations,
+) -> io::Result<Listener> {
+    use io::ErrorKind::*;
+    match reason {
+        UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted | TimedOut => {}
+        _ => return Err(reason.into()),
+    }
+    let (ticket, callbacks) = {
+        let state = shared.lock();
+        (
+            state.committed.ok_or(Interrupted)?,
+            state.callbacks.ok_or(Interrupted)?,
+        )
+    };
+    let current = || {
+        let state = shared.lock();
+        if state.shutdown
+            || !state.ingress
+            || state.pending.is_some()
+            || state.committed != Some(ticket)
+            || !state.matches_callbacks(callbacks)
+        {
+            return Err(io::Error::from(Interrupted));
         }
+        Ok(state)
+    };
+    loop {
+        let next = budget.earliest(tokio::time::Instant::now() + Duration::from_secs(1));
+        tokio::time::sleep_until(next).await;
+        // A blocking lookup or a Product wrapper can survive control EOF.
+        // Neither an old proof nor a late detach may cross this boundary.
+        if current()?.polling || Arc::strong_count(owners) != 1 {
+            continue;
+        }
+        budget.record(tokio::time::Instant::now());
+        let empty = match target.session().group().await {
+            Ok(connection) => connection,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    NotFound
+                        | ConnectionRefused
+                        | TimedOut
+                        | UnexpectedEof
+                        | ConnectionReset
+                        | BrokenPipe
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if empty.worker() == retired {
+            return Err(PermissionDenied.into());
+        }
+        let rows = selection(ticket, None, &current()?.published).map_err(|_| InvalidInput)?;
+        let (staged, applied) = empty.apply(rows).await?;
+        if !applied {
+            staged.reverse(ticket).await?.withdraw().await?;
+            continue;
+        }
+        drop(current()?);
+        let published = staged.publish(ticket).await?;
+        drop(current()?);
+        let active = published.finish(ticket).await?;
+        drop(current()?);
+        return Ok(active);
     }
 }

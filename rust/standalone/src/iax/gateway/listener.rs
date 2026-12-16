@@ -42,6 +42,10 @@ impl Active {
 }
 
 impl Listener {
+    pub(crate) fn worker(&self) -> Uuid {
+        self.active.session.worker
+    }
+
     /// The registrar state last reported on activation or observation.
     pub fn registration(&self) -> Option<RegistrarState> {
         self.active.registration()
