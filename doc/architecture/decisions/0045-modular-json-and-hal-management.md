@@ -69,6 +69,27 @@ never enter this stage. Shared borrowed JSON validation protects raw private
 scalars and decoded member names until the credential handler resolves them.
 The host still owns original request buffers, final policy and durable commit.
 
+Product calls the v1 descriptor in `librptadvcontrollerapi.so.1` after
+authentication and authorization. The route owner selects the mode and
+supplies trusted writable, server-owned and write-only paths separately
+from the request. Operation drafts retain their placeholder policy. Only
+command authoring can select the existing malformed-admin-array exception.
+Core retains the typed policy and result containers. Product validates the
+borrowed public span, checks each edit against the ordered policy slots and
+copies its token into a zeroizing owner before releasing the provider's
+result. Omission, explicit removal and a supplied JSON value remain distinct.
+No station, storage or listener authority crosses this boundary. The public
+Product descriptor and HTTP contracts remain unchanged.
+
+Core and Product use the same
+[route and resource definitions](https://github.com/cpeter1207/librptadvcontrollerapi/tree/a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667/src/contract)
+as the installed API provider. Core uses only the typed inventory. Product
+selects the mount, commissioned services and status profile and passes these
+public inputs to the provider's `describe` entry point. The entry is appended
+to the v1 table. Require alpha2 or later and check the descriptor size before
+accessing it. Keep SONAME 1. Registry presence, authorization and controller
+effects stay local. Rolling back the controller requires no store migration.
+
 The first filesystem slice captures only an authoritative registered selection.
 The existing host-glue crate owns safe bounded reads, a preprovisioned stable
 edit lock and content fingerprints; a thin product adapter owns the UUID/kind
@@ -246,6 +267,15 @@ capture. Retain only bounded reader-bound REST pages. Audio callbacks publish
 only bounded observations and never wait for a reader. The CLI reads point-in-time
 snapshots through HAL discovery. See the
 [status-stream design](../../../docs/superpowers/specs/2026-11-25-controller-status-stream-design.md).
+
+Following [ADR 0011](0011-versioned-functional-components.md), Product links
+`librptadvstatus.so.1` for snapshot and stream query parsing, canonical
+selectors, negotiated meter rates and the HAL and OpenAPI discovery profiles.
+The v1 descriptor and both entry points must be usable before API creation
+succeeds. The consumer borrows each JSON document until decoding finishes
+and returns it to the provider. Only Product binds UUIDs to station records,
+authorizes access, owns continuation pages and observes live state. No
+provider operation runs on a media callback. The Product ABI remains unchanged.
 
 Ship the operator client as the separately installable `rpt-advanced-cli`
 Debian package. It has no Product or radio-library dependency. Members of

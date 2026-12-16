@@ -6,12 +6,13 @@ use protected::Operands;
 use rpt_advanced_core::{
     command_language::{CommandSource, Invocation, InvocationContext, prepare_runtime_action},
     config::resources::manifest::ContentHash,
-    management::patch::{self, PatchPolicy},
+    management::patch::PatchPolicy,
 };
 use rptadv_peer_support::{
     https::ServiceId,
     working_files::{EditGuard, immutable::InstallError},
 };
+use stage::Mode;
 pub(super) use station_recovery::StationRequest;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -275,7 +276,7 @@ impl Ledger {
             .map_err(|_| Fault::Storage)?;
         let result = guard
             .replace_operations_checked(self.digest.as_ref(), &bytes, MAX_BYTES, after_rename)
-            .map_err(Fault::from);
+            .map_err(install_fault);
         if result.is_ok() || result == Err(Fault::DurabilityUnknown) {
             self.digest = Some(artifact_sha256(&bytes));
         }
@@ -686,21 +687,14 @@ impl<R: Runtime> Backend<R> {
                 server_owned: &["/_links", "/meta", "/receipt"],
                 secret_slots: &protected::PATHS,
             };
+            let projection;
             let staged = if req.method == Method::PUT {
-                patch::stage_replacement(req.body, &policy, super::authoring::LIMITS)
+                Mode::Replace
             } else {
-                patch::stage_draft_patch(
-                    &json!({"configuration":current}),
-                    req.body,
-                    &policy,
-                    super::authoring::LIMITS,
-                )
+                projection = json!({"configuration":current});
+                Mode::Draft(&projection)
             }
-            .map_err(|e| match e.kind {
-                patch::PatchErrorKind::Syntax => Fault::Malformed,
-                patch::PatchErrorKind::TestFailed => Fault::Conflict,
-                _ => Fault::Invalid,
-            })?;
+            .stage(&policy, req.body, Fault::Invalid)?;
             let mut body = staged
                 .authoring
                 .get("configuration")

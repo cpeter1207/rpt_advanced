@@ -27,8 +27,10 @@ Checked account projections carry stable configured identity only; encrypted
 payload adoption and actual runtime preparation are subsequent boundaries.
 The separate peer-audio binding does not require an AllStarLink instance.
 
-The pure management patch stage uses RFC 6901 pointers and RFC 6902 operations
-on one disposable sparse authoring view. Exact decimal comparisons preserve
+Product supplies the [authoring library](https://github.com/cpeter1207/librptadvcontrollerapi)
+with trusted route policy, a public prior where required and a separate
+borrowed HTTP body. This library applies RFC 6901 pointers and RFC 6902 operations
+to one disposable sparse authoring view. Exact decimal comparisons preserve
 numeric test semantics. A shared borrowed JSON traversal rejects duplicates
 without owning credential scalar values; neutral write-only slots and opaque
 zeroizing explicit edits avoid exposing hidden-record presence. Route policy,
@@ -102,6 +104,10 @@ owns no command, store, subscription or radio authority. See
 
 The [status-stream design](../../docs/superpowers/specs/2026-11-25-controller-status-stream-design.md)
 extends the management surface in [ADR 0045](decisions/0045-modular-json-and-hal-management.md).
+The shared [status library](https://github.com/cpeter1207/librptadvstatus)
+parses snapshot and stream selectors, supplies canonical query strings and
+meter rates, and describes both profiles. Product checks its v1 descriptor and
+converts the result to typed resource IDs before matching records.
 Product projects public observations into a shared capture for HAL GET and
 WebSocket subscription. One publication boundary orders snapshot cuts, state
 edges and graph retirement. Bounded callback handoffs deliver source events and

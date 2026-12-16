@@ -1,5 +1,5 @@
 //! HTTP authoring profiles and credential paths, applied before domain resolution.
-use super::Fault;
+use super::{Fault, stage::Mode};
 use rpt_advanced_core::{
     config::resources::{
         PortKey,
@@ -7,22 +7,13 @@ use rpt_advanced_core::{
         profiles::{AllStarLinkProfileSettings, credentials::CredentialSlot as Slot},
     },
     management::{
-        patch::{self, PatchErrorKind, PatchLimits, PatchPolicy, PrivateChange, PrivateValue},
+        patch::{PatchPolicy, PrivateChange, PrivateValue},
         routes::Target,
     },
 };
 use rptadv_peer_support::https::Method;
 use serde_json::{Map, Value, json};
 
-pub(super) const LIMITS: PatchLimits = PatchLimits {
-    request_bytes: 1024 * 1024,
-    operations: 512,
-    pointer_bytes: 2048,
-    pointer_tokens: 64,
-    number_bytes: 128,
-    stage_bytes: 1024 * 1024,
-    stage_depth: 96,
-};
 const MAILBOX_PIN: &str = "/configuration/pin";
 const READ_ONLY: &[&str] = &[
     "/_links",
@@ -101,13 +92,9 @@ pub(super) fn stage(
         server_owned: READ_ONLY,
         secret_slots: &paths,
     };
-    let admin_policy: patch::IgnoreMalformed = |path, value| {
-        path.as_str() == "/configuration/admin"
-            && !crate::configuration_private::has_admin_hash(value)
-    };
-    let allow_array = (kind == Kind::Command && !matches!(target, Target::Credentials(_)))
-        .then_some(admin_policy);
-    let staged = if method == Method::PATCH {
+    let admin = kind == Kind::Command && !matches!(target, Target::Credentials(_));
+    let patch = method == Method::PATCH;
+    if patch {
         // A neutral parent exists in the internal view for every public owner.
         // Unspecified private state never determines path success.
         for path in &paths {
@@ -121,20 +108,14 @@ pub(super) fn stage(
                 obj.insert(key.to_owned(), json!({}));
             }
         }
-        if let Some(allowed) = allow_array {
-            patch::stage_profile_patch(&prior, input, &policy, LIMITS, allowed)
-        } else {
-            patch::stage_patch(&prior, input, &policy, LIMITS)
-        }
-    } else {
-        patch::stage_profile_replacement(input, &policy, LIMITS, allow_array)
     }
-    .map_err(|e| match e.kind {
-        PatchErrorKind::Syntax => Fault::Malformed,
-        PatchErrorKind::Limit => Fault::TooLarge,
-        PatchErrorKind::TestFailed => Fault::Conflict,
-        _ => Fault::Invalid,
-    })?;
+    let staged = match (patch, admin) {
+        (true, true) => Mode::AdminPatch(&prior),
+        (true, false) => Mode::Patch(&prior),
+        (false, true) => Mode::AdminReplace,
+        (false, false) => Mode::Replace,
+    }
+    .stage(&policy, input, Fault::TooLarge)?;
     let mut authoring = staged.authoring;
     let body = authoring
         .as_object_mut()
@@ -306,12 +287,13 @@ mod tests {
         ));
 
         let check = json!({"op": "test", "path": "/configuration/members/0", "value": member});
-        let mut operations = vec![check; LIMITS.operations + 1];
+        const V1_OPERATIONS: usize = 512;
+        let mut operations = vec![check; V1_OPERATIONS + 1];
         assert!(matches!(
             submit(&Method::PATCH, membership.clone(), json!(operations)),
             Err(Fault::TooLarge)
         ));
-        operations.truncate(LIMITS.operations);
+        operations.truncate(V1_OPERATIONS);
         let staged = submit(&Method::PATCH, membership, json!(operations)).unwrap();
         assert_eq!(staged.fields["members"], json!([member]));
     }

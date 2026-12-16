@@ -777,6 +777,26 @@ mod tests {
                 false,
             ),
             (ResourceKind::Command, json!({"admin":[]}), false, true),
+            // Import can discard a malformed admin array, but it must never
+            // stage reserved fields nested in one of its elements.
+            (
+                ResourceKind::Command,
+                json!({"admin":[{"nested":[{"label":"example"}]}]}),
+                false,
+                true,
+            ),
+            (
+                ResourceKind::Command,
+                json!({"admin":[{"lock_hash":null}]}),
+                false,
+                false,
+            ),
+            (
+                ResourceKind::Command,
+                json!({"admin":[null,{"nested":[{"unlock_hash":null}]}]}),
+                false,
+                false,
+            ),
             (
                 ResourceKind::Mailbox,
                 json!({"pin_configured":true}),

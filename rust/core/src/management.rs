@@ -1,4 +1,4 @@
-//! Management-plane staging for one resource authoring body.
+//! Management routes and typed authoring data for a single resource.
 
 pub mod patch;
 pub mod routes;

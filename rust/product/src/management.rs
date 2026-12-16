@@ -30,6 +30,7 @@ pub(crate) mod resources;
 mod rig_control_options;
 mod schema;
 pub(crate) mod speech_voices;
+pub(crate) mod stage;
 pub(crate) mod status;
 mod tuning;
 mod voicemail;
@@ -53,7 +54,7 @@ use rpt_advanced_core::{
         profiles::credentials::CredentialSlot,
         state::{Activation, ManifestRef},
     },
-    management::routes::{Parameters, Route, Target},
+    management::routes::{Parameters, Presence, Route, Target},
 };
 use rptadv_peer_support::{
     https::{AdmittedRequest, CoordinatorInbox, HeaderMap, Method, Response, StatusCode},
@@ -75,74 +76,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Value-free coordinator failure; caller-supplied JSON never enters errors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fault {
-    /// No current resource at this path.
-    Missing,
-    /// Malformed request or routing parameters.
-    Malformed,
-    /// Required strong resource precondition absent.
-    PreconditionRequired,
-    /// Validator does not match the selected representation.
-    PreconditionFailed,
-    /// Unsupported method for this profile.
-    Method,
-    /// Representation media type is unsuitable.
-    Media,
-    /// Client does not accept the response representation.
-    Accept,
-    /// An operation belongs to an earlier service boot.
-    Gone,
-    /// The authenticated caller lacks the source required for this effect.
-    Forbidden,
-    /// No current key authorizes this machine request.
-    Unauthorized,
-    /// Body exceeds staging limits.
-    TooLarge,
-    /// Invalid authoring projection.
-    Invalid,
-    /// Existing member, ownership, or pending transition conflicts.
-    Conflict,
-    /// A Linux username already exists.
-    AccountExists,
-    /// Deleting the account would leave the site without an account.
-    LastAccount,
-    /// The selected private key or runtime/domain owner is unavailable.
-    Unavailable,
-    /// Durable voicemail capacity has been reached.
-    MailboxFull,
-    /// The durable store could not be verified.
-    Storage,
-    /// The commit point's durability could not be verified.
-    DurabilityUnknown,
-}
-impl Fault {
-    fn wire(self) -> (StatusCode, &'static str) {
-        use Fault::*;
-        match self {
-            Gone => (StatusCode::GONE, "expired_boot"),
-            Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
-            Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            Missing => (StatusCode::NOT_FOUND, "not_found"),
-            Malformed => (StatusCode::BAD_REQUEST, "malformed"),
-            PreconditionRequired => (StatusCode::PRECONDITION_REQUIRED, "precondition_required"),
-            PreconditionFailed => (StatusCode::PRECONDITION_FAILED, "precondition_failed"),
-            Method => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
-            Media => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"),
-            Accept => (StatusCode::NOT_ACCEPTABLE, "not_acceptable"),
-            TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
-            Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_resource"),
-            Conflict => (StatusCode::CONFLICT, "conflict"),
-            AccountExists => (StatusCode::CONFLICT, "account_exists"),
-            LastAccount => (StatusCode::CONFLICT, "last_account"),
-            MailboxFull => (StatusCode::INSUFFICIENT_STORAGE, "mailbox_full"),
-            Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-            Storage => (StatusCode::SERVICE_UNAVAILABLE, "storage_fault"),
-            DurabilityUnknown => (StatusCode::SERVICE_UNAVAILABLE, "durability_unknown"),
-        }
-    }
-}
+pub use rptadv_controller_routes::Fault;
+
 impl From<TransactionError> for Fault {
     fn from(e: TransactionError) -> Self {
         match e {
@@ -155,14 +90,12 @@ impl From<TransactionError> for Fault {
     }
 }
 
-impl From<InstallError> for Fault {
-    fn from(error: InstallError) -> Self {
-        match error {
-            InstallError::Conflict => Self::Conflict,
-            InstallError::Limits => Self::TooLarge,
-            InstallError::DurabilityUnknown => Self::DurabilityUnknown,
-            _ => Self::Storage,
-        }
+fn install_fault(error: InstallError) -> Fault {
+    match error {
+        InstallError::Conflict => Fault::Conflict,
+        InstallError::Limits => Fault::TooLarge,
+        InstallError::DurabilityUnknown => Fault::DurabilityUnknown,
+        _ => Fault::Storage,
     }
 }
 
@@ -1698,16 +1631,14 @@ impl<R: Runtime> Coordinator<R> {
         }: ServiceOwners,
     ) -> Result<Self, Fault> {
         let accounts_available = access.is_some();
-        let api = Arc::new(
-            Api::with_service_owners(
-                mount,
-                owner.is_some(),
-                runtime.supports_radio_preview(),
-                accounts_available,
-                accounts_available && voicemail.is_some(),
-            )?
-            .with_commissioning(accounts_available && runtime.supports_commissioning()),
-        );
+        let api = Arc::new(Api::with_owners(
+            mount,
+            owner.is_some(),
+            runtime.supports_radio_preview(),
+            accounts_available,
+            accounts_available && voicemail.is_some(),
+            accounts_available && runtime.supports_commissioning(),
+        )?);
         let cached = Arc::new(RwLock::new(None));
         let boot = fresh()?;
         let webrtc = owner.map(|transport| {

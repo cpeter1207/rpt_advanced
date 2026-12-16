@@ -473,7 +473,7 @@ impl<R: Runtime> Backend<R> {
             let id = fresh()?;
             guard
                 .create_voice(lease, id.uuid(), &metadata, &config)
-                .map_err(Fault::from)?;
+                .map_err(install_fault)?;
             return Ok(reply(self.voice(&guard, id)?, StatusCode::CREATED));
         }
         let id = params.request.ok_or(Fault::Missing)?;
@@ -491,7 +491,9 @@ impl<R: Runtime> Backend<R> {
             {
                 return Err(Fault::Conflict);
             }
-            guard.remove_voice(lease, id.uuid()).map_err(Fault::from)?;
+            guard
+                .remove_voice(lease, id.uuid())
+                .map_err(install_fault)?;
             return Ok(Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .body(Vec::new())
@@ -506,7 +508,7 @@ impl<R: Runtime> Backend<R> {
         }
         let complete = guard
             .append_voice(lease, id.uuid(), offset, size, &bytes)
-            .map_err(Fault::from)?;
+            .map_err(install_fault)?;
         if !complete {
             return Ok(reply(self.voice(&guard, id)?, StatusCode::OK));
         }
@@ -524,7 +526,7 @@ impl<R: Runtime> Backend<R> {
         let lease = &writer.as_ref().ok_or(Fault::Conflict)?.lease;
         guard
             .commit_voice(lease, id.uuid(), size)
-            .map_err(Fault::from)?;
+            .map_err(install_fault)?;
         Ok(reply(self.voice(&guard, id)?, StatusCode::OK))
     }
 }
@@ -541,7 +543,7 @@ mod tests {
             (InstallError::DurabilityUnknown, Fault::DurabilityUnknown),
             (InstallError::Io, Fault::Storage),
         ] {
-            assert_eq!(Fault::from(error), fault, "{error:?}");
+            assert_eq!(install_fault(error), fault, "{error:?}");
         }
     }
 

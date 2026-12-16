@@ -4,9 +4,9 @@ pub(super) mod maintenance;
 mod review;
 use super::*;
 use crate::configuration_private::{CredentialEdit, SecretsState};
+use crate::management::stage::Mode;
 use rpt_advanced_core::{
-    config::resources::profiles::credentials::CredentialSlot,
-    management::patch::{PatchLimits, PatchPolicy, stage_patch},
+    config::resources::profiles::credentials::CredentialSlot, management::patch::PatchPolicy,
 };
 use serde_json::{Value, json};
 
@@ -20,25 +20,17 @@ fn write(value: Option<Value>, id: ResourceId, slot: CredentialSlot) -> Credenti
         Some(v) => json!({"op":"replace","path":"/write","value":v}),
         None => json!({"op":"remove","path":"/write"}),
     };
-    let patch = stage_patch(
-        &json!({}),
-        &serde_json::to_vec(&json!([operation])).unwrap(),
-        &PatchPolicy {
-            writable: &[""],
-            server_owned: &[],
-            secret_slots: &["/write"],
-        },
-        PatchLimits {
-            request_bytes: 2048,
-            operations: 1,
-            pointer_bytes: 64,
-            pointer_tokens: 4,
-            number_bytes: 32,
-            stage_bytes: 2048,
-            stage_depth: 8,
-        },
-    )
-    .unwrap();
+    let patch = Mode::Patch(&json!({}))
+        .stage(
+            &PatchPolicy {
+                writable: &[""],
+                server_owned: &[],
+                secret_slots: &["/write"],
+            },
+            &serde_json::to_vec(&json!([operation])).unwrap(),
+            crate::management::Fault::Invalid,
+        )
+        .unwrap();
     CredentialEdit {
         resource: id,
         slot,

@@ -150,9 +150,7 @@ fn input(req: &AdmittedRequest) -> Result<Value, Fault> {
     rptadv_json::decode_value(req.body.as_bytes()).map_err(|_| Fault::Malformed)
 }
 
-const ANNOUNCEMENT_RATE: u32 = 48_000;
-const ANNOUNCEMENT_MAX_FRAMES: usize = ANNOUNCEMENT_RATE as usize * 45;
-pub(super) const ANNOUNCEMENT_BASE64_MAX: usize = (2 * ANNOUNCEMENT_MAX_FRAMES).div_ceil(3) * 4;
+use rptadv_controller_routes::schema::{ANNOUNCEMENT_MAX_FRAMES, ANNOUNCEMENT_RATE};
 
 fn samples(encoded: &Value) -> Result<Vec<f32>, Fault> {
     let data = STANDARD

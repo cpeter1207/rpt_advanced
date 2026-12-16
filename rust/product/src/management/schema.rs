@@ -408,49 +408,7 @@ fn sdp_offer() -> Value {
         "description":"Session description in SDP. The decoded size may not exceed 64 KiB."})
 }
 
-pub(super) fn has_site_defaults(route: &Route) -> bool {
-    route.path.starts_with("/configuration/site/")
-        && matches!(route.target, Target::Section(kind) if super::factory_defaults::SITE_SECTIONS.contains(&kind))
-}
-
-pub(super) fn name(route: &Route, create: bool) -> String {
-    let prefix = if has_site_defaults(route) {
-        "site-"
-    } else {
-        ""
-    };
-    let suffix = if create { "-create" } else { "" };
-    format!("{prefix}{}{suffix}", route.profile)
-}
-
-pub(super) fn response_name(route: &Route) -> String {
-    let prefix = match route.view {
-        Some(View::Configuration) => "configuration-",
-        Some(View::Effective) => "effective-",
-        Some(View::Status)
-            if route.path.starts_with("/status/site/")
-                && matches!(
-                    route.target,
-                    Target::Section(
-                        Kind::Radio
-                            | Kind::RxSignaling
-                            | Kind::TxSignaling
-                            | Kind::RxAudio
-                            | Kind::TxAudio
-                            | Kind::Allstarlink
-                            | Kind::Echolink
-                            | Kind::PhonePatch
-                    )
-                ) =>
-        {
-            // Site defaults do not expose the observations of a live port.
-            "status-site-"
-        }
-        Some(View::Status) => "status-",
-        None => "",
-    };
-    format!("{prefix}{}-response", route.profile)
-}
+pub(super) use rptadv_controller_routes::schema::{has_site_defaults, name, response_name};
 
 /// The read envelope is independent of the write instruction schema. Credential slots
 /// are excluded before resolving any reusable schema definitions.

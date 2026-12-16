@@ -1,5 +1,6 @@
 //! Linux account administration and separately owned opaque REST credentials.
 mod mailbox;
+use super::stage::Mode;
 use super::{AdmittedRequest, Api, Fault, Id, ManagedStore, Route, Target, fresh, hex, response};
 use rpt_advanced_core::management::{
     patch::{self, PatchPolicy, PrivateChange},
@@ -535,17 +536,12 @@ fn edit(
         ],
         secret_slots,
     };
-    let limits = super::authoring::LIMITS;
     if request.method == Method::PATCH {
-        patch::stage_patch(prior, request.body.as_bytes(), &policy, limits)
+        Mode::Patch(prior)
     } else {
-        patch::stage_replacement(request.body.as_bytes(), &policy, limits)
+        Mode::Replace
     }
-    .map_err(|error| match error.kind {
-        patch::PatchErrorKind::Syntax => Fault::Malformed,
-        patch::PatchErrorKind::TestFailed => Fault::Conflict,
-        _ => Fault::Invalid,
-    })
+    .stage(&policy, request.body.as_bytes(), Fault::Invalid)
 }
 
 fn member_validator(api: &Api, value: &Value, revision: &str) -> Result<String, Fault> {

@@ -19,7 +19,6 @@ pub(super) struct Pages {
     cursor: u64,
     id: Id,
     selection: Selection,
-    selector: String,
     bytes: usize,
 }
 
@@ -70,7 +69,6 @@ impl Pages {
             insert(&mut current, key, value.as_ref().clone());
         }
         status.push(current);
-        let selector = selection.query();
         Ok(Self {
             status,
             stamp: capture.stamp.clone(),
@@ -78,7 +76,6 @@ impl Pages {
             cursor: capture.cursor,
             id,
             selection,
-            selector,
             bytes: total,
         })
     }
@@ -104,7 +101,7 @@ impl Pages {
     ) -> Result<Value, Fault> {
         let status = self.status.get(index).ok_or(Fault::Missing)?;
         let complete = index + 1 == self.len();
-        let snapshot = scoped(SNAPSHOT, &self.selector);
+        let snapshot = scoped(SNAPSHOT, &self.selection.selector);
         let target = if index == 0 || stream {
             snapshot.clone()
         } else {
@@ -112,7 +109,7 @@ impl Pages {
         };
         let mut links = api.links(&target, "status-snapshot");
         links["canonical"] = api.href(&snapshot);
-        links["rpt:status-stream"] = api.href(&scoped(STREAM, &self.selector));
+        links["rpt:status-stream"] = api.href(&scoped(STREAM, &self.selection.selector));
         links["rpt:status"] = api.href("/status/");
         if self.selection.site {
             links["rpt:ports"] = api.href("/status/ports/");
@@ -128,7 +125,7 @@ impl Pages {
             "observed_at":self.stamp.utc,
             "monotonic_ms":self.stamp.monotonic_ms.to_string(),
             "state_cursor":self.cursor.to_string(),
-            "selection":self.selection.document(),
+            "selection":self.selection,
             "page_index":index,
             "complete":complete,
             "status":status,
@@ -139,7 +136,10 @@ impl Pages {
         // Normalized queries always include the site or at least one port.
         scoped(
             SNAPSHOT,
-            &format!("{}&cursor={}&page={index}", self.selector, self.id),
+            &format!(
+                "{}&cursor={}&page={index}",
+                self.selection.selector, self.id
+            ),
         )
     }
 }

@@ -100,7 +100,7 @@ fn write(targets: &ManualLinks) -> Result<Vec<u8>, Fault> {
 }
 
 fn write_fault(error: InstallError) -> Fault {
-    match Fault::from(error) {
+    match super::install_fault(error) {
         Fault::TooLarge => Fault::Storage,
         fault => fault,
     }

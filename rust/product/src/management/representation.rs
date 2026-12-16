@@ -4,7 +4,7 @@ use rpt_advanced_core::{
     config::resources::candidate::{
         ResourceBinding as Binding, ResourceId as Id, ResourceKind as Kind, ResourceScope as Scope,
     },
-    management::routes::{self, Parameters, Route, Target, View},
+    management::routes::{self, Parameters, Presence, Route, Target, View},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -54,12 +54,23 @@ impl Api {
 }
 
 impl Api {
+    #[cfg(test)]
     pub(super) fn with_service_owners(
         mount: &str,
         webrtc: bool,
         preview: bool,
         access: bool,
         voice: bool,
+    ) -> Result<Self, Fault> {
+        Self::with_owners(mount, webrtc, preview, access, voice, false)
+    }
+    pub(super) fn with_owners(
+        mount: &str,
+        webrtc: bool,
+        preview: bool,
+        access: bool,
+        voice: bool,
+        commissioning: bool,
     ) -> Result<Self, Fault> {
         if !mount.starts_with('/')
             || mount.split('/').skip(1).any(|s| {
@@ -71,36 +82,26 @@ impl Api {
         {
             return Err(Fault::Invalid);
         }
-        let routes = routes::inventory_with_voice(webrtc, preview, access, voice);
-        let openapi = super::openapi::document(mount, &routes);
-        Ok(Self {
+        let description = rptadv_controller_routes::schema::Description {
             mount: mount.to_owned(),
+            webrtc,
+            preview,
+            access,
+            voice,
+            commissioning,
+            stream_profile: super::status::profile(true)?,
+        };
+        let routes = description.routes();
+        let openapi = super::stage::describe(&description)?;
+        Ok(Self {
+            mount: description.mount,
             routes,
             openapi,
         })
     }
 
-    pub(super) fn with_commissioning(mut self, available: bool) -> Self {
-        if available {
-            self.routes.extend(
-                routes::commissioning_routes()
-                    .into_iter()
-                    .map(|route| (route.path.clone(), route)),
-            );
-            self.openapi = super::openapi::document(&self.mount, &self.routes);
-        }
-        self
-    }
-
     pub fn lookup<'a, 'b>(&'a self, path: &'b str) -> Result<(&'a Route, Parameters<'b>), Fault> {
-        let relative = path.strip_prefix(&self.mount).ok_or(Fault::Missing)?;
-        if let Some(r) = self.routes.get(relative).filter(|r| !r.path.contains('{')) {
-            return Ok((r, Parameters::default()));
-        }
-        self.routes
-            .values()
-            .find_map(|r| Some((r, r.match_path(relative)?)))
-            .ok_or(Fault::Missing)
+        routes::lookup(&self.mount, &self.routes, path).ok_or(Fault::Missing)
     }
 
     pub(super) fn href(&self, path: &str) -> Value {
@@ -249,7 +250,7 @@ impl Api {
                     Target::StatusSnapshot | Target::StatusStream
                 ) {
                     body["status_selection"] =
-                        super::status::profile(subject.target == Target::StatusStream);
+                        super::status::profile(subject.target == Target::StatusStream)?;
                     links["describedby"] = self.href("/schemas/status-snapshot-response/");
                     self.link_status_views(&mut links, "");
                 }

@@ -28,7 +28,7 @@ url = "2.5"
 rptadv-jitter-client = { path = "../jitter-client" }
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
-utoipa = { version = "=5.5.0", default-features = false, features = ["macros"] }
+rptadv-controller-routes = { git = "https://github.com/cpeter1207/librptadvcontrollerapi", rev = "a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667", features = ["presentation"] }
 
 [dev-dependencies]
 rptadv-private-phone-host = {path = "../private-phone-host"}
