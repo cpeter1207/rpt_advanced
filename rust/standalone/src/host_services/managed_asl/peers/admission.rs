@@ -1,6 +1,6 @@
 //! One opt-in non-audio owner for the Product directory callback pair.
 use super::{Authority, Proof, abi, callbacks};
-use crate::iax::gateway::{Active, Caller, Route};
+use crate::iax::gateway::{Active, Caller, Listener, Route};
 use std::{
     io,
     sync::{Arc, Weak},
@@ -81,6 +81,43 @@ impl GatewayAdmission {
         response.await.ok()
     }
 
+    async fn present(offer: Transfer, route: Route, current: impl Fn() -> bool) {
+        if current() {
+            let owner = Arc::new(());
+            let _ = offer.send((route, Arc::downgrade(&owner)));
+            while current() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// Complete one shared listener turn. The same independent Product
+    /// reservation and proof are required for every new endpoint. Revocation
+    /// and receipt processing continue on previously admitted routes.
+    pub async fn poll(
+        &mut self,
+        listener: Listener,
+        jitter_ms: [u32; 3],
+        expires: u64,
+        current: impl Fn(Authority) -> bool + Send + Sync + 'static,
+    ) -> io::Result<Listener> {
+        let local = listener.authority();
+        let publish = Arc::new(current);
+        let current = &Arc::clone(&publish);
+        listener
+            .listen(
+                jitter_ms,
+                expires,
+                |caller| async move {
+                    current(local).then_some(())?;
+                    self.reserve(local, caller).await
+                },
+                |_| current(local),
+                move |offer, route| Self::present(offer, route, move || publish(local)),
+            )
+            .await
+    }
+
     /// Complete one bounded admission attempt. Supervise any admitted
     /// endpoint until retirement. The station supplies its current
     /// nonblocking generation and ingress check. No audio callback waits
@@ -109,15 +146,7 @@ impl GatewayAdmission {
             return Ok(active);
         };
         active
-            .supervise(peer, |route| async move {
-                if current(local) {
-                    let owner = Arc::new(());
-                    let _ = offer.send((route, Arc::downgrade(&owner)));
-                    while current(local) {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                }
-            })
+            .supervise(peer, |route| Self::present(offer, route, || current(local)))
             .await
     }
 

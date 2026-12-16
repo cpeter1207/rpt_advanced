@@ -96,45 +96,64 @@ async fn proof_peer(socket: Socket, station: Uuid, expires: u64, mode: &'static 
     let endpoint: Uuid =
         serde_json::from_value(pending["op"]["listen"]["endpoint"].clone()).unwrap();
     let mut answer = json!({"grant":grant,"endpoint":endpoint,"sequence":1,"state":"listening"});
+    let shared = matches!(mode, "shared" | "shared-stale");
+    if shared {
+        assert_eq!(pending["op"]["listen"]["lease"], "shared");
+        answer["lease"] = json!("shared");
+    }
     control.send(&answer).await.unwrap();
     let remote = if mode == "denied" { "716798" } else { "716799" };
     let mut request = json!({"grant":grant,"endpoint":endpoint,"sequence":1,"state":"authorize","remote":remote,"source":"127.0.0.1"});
+    if shared {
+        request["lease"] = json!("shared");
+    }
     control.send(&request).await.unwrap();
     if mode == "stalled" {
         assert!(control.receive().await.is_err());
         return;
     }
-    request["state"] = json!(if matches!(mode, "denied" | "busy" | "stale") {
-        "deny"
-    } else {
-        "allow"
-    });
+    request["state"] = json!(
+        if matches!(mode, "denied" | "busy" | "stale" | "shared-stale") {
+            "deny"
+        } else {
+            "allow"
+        }
+    );
     assert_eq!(control.receive().await.unwrap(), request);
-    if matches!(mode, "denied" | "busy" | "stale" | "refused") {
+    if matches!(
+        mode,
+        "denied" | "busy" | "stale" | "shared-stale" | "refused"
+    ) {
         answer["state"] = json!("refused");
         control.send(&answer).await.unwrap();
     } else {
         answer["state"] = json!("answered");
         answer["codec"] = json!("ulaw");
         answer["rate"] = json!(8000);
+        if shared {
+            answer["events"] = json!("asl-v2");
+            answer["origin_ns"] = json!(now_ns());
+        }
         control.send(&answer).await.unwrap();
         let attachment = Grant {
             station,
             worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
             endpoint,
             generation: 1,
-            expires,
+            expires: if shared { u64::MAX } else { expires },
             rate: 8000,
             uplink: 0,
             downlink: 0,
         };
         let socket = control.as_ref();
-        let (transport, _audio) = socket
+        let (mut transport, _audio) = socket
             .async_io(tokio::io::Interest::READABLE, || {
                 Worker::accept_offer(socket, attachment.clone())
             })
             .await
             .unwrap();
+        let _events = shared.then(|| transport.events().unwrap());
+        let _spans = shared.then(|| transport.scheduled_receiver().unwrap());
         answer["state"] = json!("attached");
         control.send(&answer).await.unwrap();
         let pump = tokio::spawn(transport.run());
@@ -166,6 +185,27 @@ async fn run(bridge: &mut GatewayAdmission, mode: &'static str) {
     REVOKED.store(false, SeqCst);
     REJECT.store(mode == "reject", SeqCst);
     DECLINE.store(mode == "decline", SeqCst);
+    if matches!(mode, "shared" | "shared-stale") {
+        let mut listener = bridge
+            .poll(
+                active.shared().unwrap(),
+                [20, 40, 100],
+                expires,
+                move |local| {
+                    assert_eq!(local, selected(4569));
+                    mode == "shared"
+                },
+            )
+            .await
+            .unwrap();
+        bridge.drain().await.unwrap();
+        if mode == "shared" {
+            listener = listener.observe().await.unwrap();
+        }
+        listener.withdraw().await.unwrap();
+        worker.await.unwrap();
+        return;
+    }
     let polls = std::cell::Cell::new(0usize);
     let result = bridge
         .listen(active, [20, 40, 100], expires, |local| {
@@ -221,4 +261,9 @@ async fn only_the_confirmed_live_route_consumes_the_station_proof() {
     assert_eq!(CALLS.load(SeqCst), 8);
     assert_eq!(CANCELLED.load(SeqCst), 6);
     assert_eq!(CONSUMED.load(SeqCst), 1);
+    run(&mut bridge, "shared-stale").await;
+    run(&mut bridge, "shared").await;
+    assert_eq!(CALLS.load(SeqCst), 9);
+    assert_eq!(CANCELLED.load(SeqCst), 6);
+    assert_eq!(CONSUMED.load(SeqCst), 2);
 }

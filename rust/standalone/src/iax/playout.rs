@@ -88,6 +88,10 @@ impl Receiver {
         });
         (Self(queue.clone()), PlayoutControl(queue))
     }
+    // A shared listener checks each independent queue once per turn.
+    pub(crate) fn poll(&self) -> Option<Command> {
+        self.0.commands.pop()
+    }
     pub(crate) async fn next(&self) -> Command {
         self.0.wake.notified().await;
         self.0

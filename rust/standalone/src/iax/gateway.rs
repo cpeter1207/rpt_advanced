@@ -17,6 +17,8 @@ use tokio::{net::UnixStream, time::timeout};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod listener;
+pub use listener::Listener;
 mod outbound;
 pub(crate) use outbound::Outbound;
 
@@ -67,6 +69,7 @@ struct Session {
     registering: bool,
     worker: Uuid,
     sequence: u64,
+    shared: bool,
     attached: Option<(Uuid, u64)>,
     events: Option<&'static str>,
     codecs: Vec<String>,
@@ -145,6 +148,7 @@ impl Gateway {
                 registering: registration.is_some(),
                 worker,
                 sequence:0,
+                shared:false,
                 attached:None,
                 events:None,
                 codecs:codecs.to_owned(),
@@ -432,6 +436,8 @@ impl Session {
         let expires = if self.owner.dial_only {
             receipt["lease"] = json!("supervised");
             u64::MAX
+        } else if self.shared {
+            u64::MAX
         } else {
             expires
         };
@@ -515,10 +521,13 @@ impl Active {
         };
         check()?;
         let receive = async {
-            session.request("listen",json!({
-                    "endpoint":endpoint,"sequence":sequence,"expires":expires,"jitter_ms":jitter_ms
-                })).await?;
-            let receipt = json!({"grant":session.grant,"endpoint":endpoint,"sequence":sequence,"state":"refused"});
+            let mut body = json!({"endpoint":endpoint,"sequence":sequence,"expires":expires,"jitter_ms":jitter_ms});
+            let mut receipt = json!({"grant":session.grant,"endpoint":endpoint,"sequence":sequence,"state":"refused"});
+            if session.shared {
+                body["lease"] = json!("shared");
+                receipt["lease"] = json!("shared");
+            }
+            session.request("listen", body).await?;
             let ready = session.channel.receive().await?;
             if ready == receipt {
                 return Ok::<_, io::Error>(None);
@@ -549,14 +558,19 @@ impl Active {
                 return Err(ErrorKind::InvalidData.into());
             }
             check()?;
-            let proof = timeout(
+            let proof = match timeout(
                 Duration::from_millis(750),
                 authorize(Caller {
                     remote: remote.into(),
                     source,
                 }),
             )
-            .await?;
+            .await
+            {
+                Ok(result) => result,
+                Err(_) if session.shared => None,
+                Err(error) => return Err(error.into()),
+            };
             let mut recheck = || {
                 check()?;
                 proof
@@ -701,6 +715,32 @@ impl Active {
         Ok(self)
     }
 
+    fn adopt(
+        &mut self,
+        peer: Peer,
+    ) -> io::Result<(rptadv_gateway_pcm::Worker, Route, Option<playout::Receiver>)> {
+        if self.session.attached.take() != Some((peer.endpoint, peer.generation)) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let (changes, playout) = peer
+            .scheduled
+            .as_ref()
+            .map(|_| playout::Receiver::pair())
+            .unzip();
+        let route = Route {
+            endpoint: peer.endpoint,
+            generation: peer.generation,
+            jitter_ms: peer.jitter_ms,
+            codec: peer.codec,
+            rate: peer.rate,
+            audio: peer.audio,
+            signals: peer.signals,
+            scheduled: peer.scheduled,
+            playout,
+        };
+        Ok((peer.transport, route, changes))
+    }
+
     /// Drive one confirmed call on a non-audio executor. The station must
     /// keep routing and TX authorization current and end the route future
     /// on revocation. Cancelling this task drops control and both queues.
@@ -710,40 +750,11 @@ impl Active {
         peer: Peer,
         publish: impl FnOnce(Route) -> F,
     ) -> io::Result<Self> {
-        if self.session.attached.take() != Some((peer.endpoint, peer.generation)) {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        let endpoint = peer.endpoint;
-        let generation = peer.generation;
-        let (changes, playout) = peer
-            .scheduled
-            .as_ref()
-            .map(|_| playout::Receiver::pair())
-            .unzip();
+        let (worker, route, changes) = self.adopt(peer)?;
+        let endpoint = route.endpoint;
+        let generation = route.generation;
         let mut id = 0u64;
-        let connection = async move {
-            // Check for immediate descriptor loss or an already expired grant
-            // before handing the callback side to the station.
-            let route = async move {
-                publish(Route {
-                    endpoint: peer.endpoint,
-                    generation: peer.generation,
-                    jitter_ms: peer.jitter_ms,
-                    codec: peer.codec,
-                    rate: peer.rate,
-                    audio: peer.audio,
-                    signals: peer.signals,
-                    scheduled: peer.scheduled,
-                    playout,
-                })
-                .await
-            };
-            tokio::select! {
-                biased;
-                _=peer.transport.run()=>{},
-                ()=route=>{},
-            }
-        };
+        let connection = pump(worker, route, publish);
         tokio::pin!(connection);
         loop {
             let change = tokio::select! {
@@ -770,5 +781,19 @@ impl Active {
                 admitted=&mut pending=>self=admitted?,
             }
         }
+    }
+}
+
+// Reject immediate descriptor loss or an already expired grant before
+// handing the callback side to the station.
+async fn pump<F: Future<Output = ()>>(
+    worker: rptadv_gateway_pcm::Worker,
+    route: Route,
+    publish: impl FnOnce(Route) -> F,
+) {
+    tokio::select! {
+        biased;
+        _=worker.run()=>{},
+        ()=async move {publish(route).await}=>{},
     }
 }
