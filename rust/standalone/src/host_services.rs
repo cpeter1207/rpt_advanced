@@ -92,6 +92,7 @@ pub struct HostServicesOwner {
 }
 
 mod managed_asl;
+pub use managed_asl::peers::GatewayAdmission;
 type EchoHostContext = StandaloneHostContext;
 #[path = "../../peer-support/frontend/managed_echo.rs"]
 mod managed_echo;

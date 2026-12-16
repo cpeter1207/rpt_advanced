@@ -270,12 +270,51 @@ pub(super) unsafe extern "C" fn originate(
     })
 }
 
+mod admission;
+pub use admission::GatewayAdmission;
+
 struct Proof {
     table: abi::rptadv_asl_admission_v1,
     native: *mut c_void,
     local: Authority,
     remote: String,
     source: IpAddr,
+}
+
+impl Proof {
+    fn capture(
+        table: abi::rptadv_asl_admission_v1,
+        local: Authority,
+        remote: &str,
+        source: &str,
+    ) -> Option<Self> {
+        let ip = source.parse::<IpAddr>().ok()?;
+        let mut native = ptr::null_mut();
+        let status = unsafe {
+            table.authorize.unwrap()(&identity(local), span(remote), span(source), &mut native)
+        };
+        let proof = (!native.is_null()).then(|| Self {
+            table,
+            native,
+            local,
+            remote: remote.into(),
+            source: ip,
+        });
+        proof.filter(|_| status == 0)
+    }
+
+    // SAFETY: the box must be the peer type accepted by the host that
+    // supplied this table. Completion always consumes the proof. Only a
+    // positive status leaves ownership of a non-null peer with its caller.
+    unsafe fn complete<T>(mut self, wrapper: Box<T>) {
+        let raw = Box::into_raw(wrapper);
+        let token = std::mem::replace(&mut self.native, ptr::null_mut());
+        if unsafe { self.table.complete.unwrap()(token, raw.cast()) } > 0 {
+            unsafe {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
 }
 
 impl Drop for Proof {
@@ -310,7 +349,7 @@ impl<'a> Admission<'a> {
         source: &str,
         prepare: impl FnOnce() -> Option<Box<PeerHandle>>,
     ) {
-        let Some(mut proof) = self.proof.take() else {
+        let Some(proof) = self.proof.take() else {
             return;
         };
         if proof.local != local
@@ -322,13 +361,8 @@ impl<'a> Admission<'a> {
         let Some(wrapper) = prepare() else {
             return;
         };
-        let raw = Box::into_raw(wrapper);
-        let token = std::mem::replace(&mut proof.native, ptr::null_mut());
-        if unsafe { self.table.complete.unwrap()(token, raw.cast()) } > 0 {
-            unsafe {
-                drop(Box::from_raw(raw));
-            }
-        }
+        // SAFETY: wrap constructs this frontend's native PeerHandle.
+        unsafe { proof.complete(wrapper) }
     }
 }
 
@@ -358,26 +392,10 @@ impl Incoming for Admission<'_> {
 
     fn authorize(&mut self, local: Authority, remote: &str, source: &str) -> bool {
         self.proof.take();
-        let Ok(ip) = source.parse::<IpAddr>() else {
-            return false;
-        };
         if selected(&self.shared.lock(), local).is_none() {
             return false;
         }
-        let mut native = ptr::null_mut();
-        let status = unsafe {
-            self.table.authorize.unwrap()(&identity(local), span(remote), span(source), &mut native)
-        };
-        let proof = (!native.is_null()).then(|| Proof {
-            table: self.table,
-            native,
-            local,
-            remote: remote.into(),
-            source: ip,
-        });
-        if status == 0 {
-            self.proof = proof;
-        }
+        self.proof = Proof::capture(self.table, local, remote, source);
         self.proof.is_some()
     }
 

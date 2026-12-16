@@ -57,6 +57,7 @@ pub struct Active {
 
 struct Session {
     owner: Gateway,
+    account: Authority,
     channel: Channel<LIMIT>,
     grant: Value,
     registering: bool,
@@ -110,6 +111,7 @@ impl Gateway {
             }
             let mut session = Session {
                 owner: self,
+                account,
                 channel,
                 grant,
                 registering: registration.is_some(),
@@ -227,6 +229,10 @@ impl Prepared {
 }
 
 impl Active {
+    pub(crate) fn authority(&self) -> Authority {
+        self.session.account
+    }
+
     /// Require the scalar event profile on every subsequent call under
     /// this selection. A peer that omits the profile cannot attach.
     pub fn with_events(mut self) -> Self {

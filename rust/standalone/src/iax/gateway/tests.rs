@@ -1,4 +1,6 @@
 use super::*;
+
+mod product;
 use rptadv_station_ipc::service_uid;
 use std::{
     num::{NonZeroU16, NonZeroU64},
