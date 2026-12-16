@@ -223,8 +223,13 @@ fn publication_authentication_and_rollback_have_strict_order() {
     assert_eq!(host.restore(job, id, dest), Err("missing_key"));
     assert!(events.borrow().is_empty());
     host.run = &run_fixture;
+    host.start = &|_| Err("indeterminate");
+    assert_eq!(host.restore(job, id, dest), Err("indeterminate"));
+    assert_eq!(*events.borrow(), ["stop"]);
+    assert!(root.0.join("restore.json").is_file());
+    host.start = &start;
     rollback.set(true);
-    let receipt = host.restore(job, id, dest).unwrap();
+    let receipt = host.finish().unwrap();
     assert_eq!(receipt["rolled_back"], true);
     assert_eq!(receipt["invocation_id"], "rollback");
     assert_eq!(*events.borrow(), ["stop", "start", "stop", "start"]);

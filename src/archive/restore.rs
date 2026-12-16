@@ -235,6 +235,11 @@ impl Host<'_> {
     fn activate(&self, mut intent: Intent) -> Result<Value> {
         let revision = intent.revision.ok_or(RECOVERY)?;
         let mut invocation = (self.start)(revision);
+        // A lost reply is not a failed activation. Keep the original reservation
+        // and request available for receipt reconciliation before any rollback.
+        if let Err("indeterminate") = invocation {
+            return Err("indeterminate");
+        }
         if invocation.is_err() {
             // Do not roll back over a different operation or attempt a second rollback.
             require(

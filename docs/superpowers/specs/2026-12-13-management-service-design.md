@@ -90,10 +90,20 @@ unready and untrusted replies. Retry a transient failure on the same
 transport within the existing readiness budget. Keep both systemd
 invocation checks around restart confirmation.
 
-This socket grants no configuration access. Conditional activation of a
-pending restore still requires the existing separately authorized request
-until a station recovery interface is qualified. Before a provider downgrade,
-verify the restricted HTTPS route and remove the marker.
+This socket grants no configuration access. Conditional activation uses
+the existing separately authorized HTTPS request unless the standalone
+installation independently selects the controller's ADR 0048 recovery
+socket. Both options require the normal offline restore reservation.
+
+For local recovery, require the read-only probe as well. Match the restored
+revision to the station's pending selection. Persist its quoted revision
+ETag, station boot UUID, revision and a fresh request UUID under the job
+lease before submission. After a lost response read the original receipt.
+Only an absent receipt on the same boot and with the same ETag permits an
+identical retry. Preserve uncertain jobs for recovery without rolling back
+over an unresolved operation. Require live confirmation of the same revision
+under one systemd invocation. Disable the recovery selector before the
+read-only selector when downgrading an idle installation.
 
 ## Backup destination
 
