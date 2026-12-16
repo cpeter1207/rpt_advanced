@@ -198,6 +198,50 @@ pub enum ReadBody {
     Root(Option<RootAccess>),
     /// Generate from the selected inventory in the frontend.
     OpenApi,
+    /// Render the authorized ledger keys using the station-selected mount.
+    Operations(OperationIndex),
+    /// Render the public receipt for exactly one requested identity.
+    Operation(OperationView),
+}
+
+/// A station-approved list of request identities, in ledger order.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationIndex {
+    /// The only station boot accepting new requests.
+    pub boot: uuid::Uuid,
+    /// Retained boot and request IDs, including historical results.
+    pub items: Vec<(uuid::Uuid, uuid::Uuid)>,
+}
+
+/// Public result for one target. The private operands never cross this channel.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationOutcome {
+    /// Station resource the request addressed.
+    pub target: uuid::Uuid,
+    /// Admitted or rejected target outcome.
+    pub outcome: String,
+    /// Optional result of a completed public query.
+    pub result: Option<serde_json::Value>,
+}
+
+/// An authorized receipt projection. The station keeps all write and retry state.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationView {
+    /// Boot at admission, including a previous station boot.
+    pub boot: uuid::Uuid,
+    /// Client-generated request identity.
+    pub request: uuid::Uuid,
+    /// Redacted request body.
+    pub configuration: serde_json::Value,
+    /// Current request version used by conditional edits.
+    pub version: uuid::Uuid,
+    /// Current phase name.
+    pub state: String,
+    /// Stable ordering from the durable ledger.
+    pub outcomes: Vec<OperationOutcome>,
 }
 
 /// Visibility established by station authorization for one browser request.

@@ -39,5 +39,5 @@ serde_json = "1"
 str0m = { version = "=0.24.1", default-features = false, features = ["openssl"], optional = true }
 turn-client-proto = { version = "=0.8.0", optional = true }
 turn-client-rustls = { version = "=0.2.0", optional = true }
-uuid = { version = "1", default-features = false }
+uuid = { version = "1", default-features = false, features = ["serde"] }
 zeroize = { version = "1.9.0", features = ["serde"] }

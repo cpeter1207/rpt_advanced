@@ -9,7 +9,7 @@ use rpt_advanced_core::{
     management::patch::PatchPolicy,
 };
 use rptadv_peer_support::{
-    https::ServiceId,
+    https::{OperationIndex, OperationOutcome, OperationView, ServiceId},
     working_files::{EditGuard, immutable::InstallError},
 };
 use stage::Mode;
@@ -283,39 +283,40 @@ impl Ledger {
         result
     }
 
-    pub fn document(&self, api: &Api, boot: Id, request: Id) -> Result<Value, Fault> {
+    pub fn view(&self, boot: Id, request: Id) -> Result<OperationView, Fault> {
         let record = self.rows.get(&(boot, request)).ok_or(Fault::Missing)?;
-        let path = format!("/operations/{boot}/{request}/");
-        let mut links = api.links(&path, "operation");
-        links["up"] = json!({"href":format!("{}/operations/",api.mount)});
         let outcomes = record
             .outcomes
             .iter()
-            .map(|(id, v)| {
-                let mut row = json!({"target":id.to_string(),"outcome":v});
-                if let Some(query) = record.results.get(id) {
-                    row["result"] = json!(query);
-                }
-                row
+            .map(|(id, outcome)| OperationOutcome {
+                target: id.uuid(),
+                outcome: (*outcome).to_owned(),
+                result: record.results.get(id).map(|query| json!(query)),
             })
-            .collect::<Vec<_>>();
-        Ok(
-            json!({"_links":links,"configuration":record.body,"meta":{"request_version":record.version.to_string()},"receipt":{"state":record.phase.name(),"outcomes":outcomes}}),
-        )
+            .collect();
+        Ok(OperationView {
+            boot: boot.uuid(),
+            request: request.uuid(),
+            version: record.version.uuid(),
+            configuration: record.body.clone(),
+            state: record.phase.name().to_owned(),
+            outcomes,
+        })
     }
 
-    pub fn index(&self, api: &Api, boot: Id) -> Value {
-        let mut links = api.links("/operations/", "operations");
-        links["up"] = json!({"href":format!("{}/",api.mount)});
-        links["item"] = json!(
-            self.rows
+    pub fn document(&self, api: &Api, boot: Id, request: Id) -> Result<Value, Fault> {
+        Ok(stage::operation(&api.mount, &self.view(boot, request)?))
+    }
+
+    pub fn index(&self, boot: Id) -> OperationIndex {
+        OperationIndex {
+            boot: boot.uuid(),
+            items: self
+                .rows
                 .keys()
-                .map(|(b, r)| json!({"href":format!("{}/operations/{b}/{r}/",api.mount)}))
-                .collect::<Vec<_>>()
-        );
-        links["rpt:request"] =
-            json!({"href":format!("{}/operations/{boot}/{{request}}/",api.mount),"templated":true});
-        json!({"_links":links,"boot_id":boot.to_string()})
+                .map(|(b, r)| (b.uuid(), r.uuid()))
+                .collect(),
+        }
     }
 }
 

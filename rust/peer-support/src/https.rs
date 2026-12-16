@@ -9,7 +9,8 @@ mod review_tests;
 mod status;
 mod trust;
 pub use self::http::relay::{
-    Presenter, PublicRead, ReadBody, RootAccess, StationIngress, StationListener,
+    OperationIndex, OperationOutcome, OperationView, Presenter, PublicRead, ReadBody, RootAccess,
+    StationIngress, StationListener,
 };
 pub use self::http::{OriginPolicy, canonical_validator};
 pub use status::{

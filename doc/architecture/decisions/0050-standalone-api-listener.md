@@ -51,6 +51,13 @@ changes. Never retain permissions, observations or resource bodies in
 that cache. Bound concurrent renders to four and keep those tasks off
 the station's execution path.
 
+For operation reads the station selects ledger entries in their original
+order and supplies only the public request fields and outcomes. The API
+checks the boot and request IDs against the admitted URL before rendering
+the receipt. It also renders the collection links and the template for
+requests on the current boot. Both listener modes share the formatter so
+conditional edits use the same validator after a listener restart.
+
 Product retains registry and property visibility, observed state,
 browser and radio grants, WebRTC media, status capture, the configuration
 writer and the durable operation ledger. Specialized responses and

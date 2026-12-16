@@ -6,7 +6,10 @@ use rptadv_controller_routes::{
     schema::{Description, media},
 };
 use rptadv_peer_support::{
-    https::{PathAndQuery, PublicRead, ReadBody, Response, RootAccess, StatusCode},
+    https::{
+        OperationIndex, OperationView, PathAndQuery, PublicRead, ReadBody, Response, RootAccess,
+        StatusCode,
+    },
     working_files::immutable::artifact_sha256,
 };
 use serde_json::{Value, json};
@@ -70,7 +73,7 @@ pub fn present(target: PathAndQuery, read: PublicRead) -> Result<Response<Vec<u8
     let invalid = StatusCode::BAD_GATEWAY;
     static ACTIVE: Mutex<Option<Arc<Inventory>>> = Mutex::new(None);
     let inventory = Inventory::select(&ACTIVE, read.inventory)?;
-    let (route, _) =
+    let (route, params) =
         lookup(&inventory.selection.mount, &inventory.routes, target.path()).ok_or(invalid)?;
     let discovery;
     let body = match (route.target, &read.body) {
@@ -86,6 +89,18 @@ pub fn present(target: PathAndQuery, read: PublicRead) -> Result<Response<Vec<u8
         (_, ReadBody::Root(_)) => return Err(invalid),
         (Target::OpenApi, ReadBody::OpenApi) => inventory.document()?,
         (Target::OpenApi, _) | (_, ReadBody::OpenApi) => return Err(invalid),
+        (Target::Operations, ReadBody::Operations(index)) => {
+            discovery = operations(&inventory.selection.mount, index);
+            &discovery
+        }
+        (Target::Operation, ReadBody::Operation(detail))
+            if params.boot == Some(detail.boot.into())
+                && params.request == Some(detail.request.into()) =>
+        {
+            discovery = operation(&inventory.selection.mount, detail);
+            &discovery
+        }
+        (_, ReadBody::Operations(_) | ReadBody::Operation(_)) => return Err(invalid),
         (_, ReadBody::Resource(value)) => value,
     };
     Ok(render(
@@ -177,6 +192,41 @@ pub fn href(mount: &str, path: &str) -> Value {
 pub fn links(mount: &str, path: &str, profile: &str) -> Value {
     json!({"self":href(mount,path),"profile":href(mount,&format!("/profiles/{profile}/")),
             "curies":[{"name":"rpt","href":format!("{}/rels/{{rel}}/",mount),"templated":true}]})
+}
+
+/// Retain the station's order when generating navigation across boots.
+pub fn operations(mount: &str, index: &OperationIndex) -> Value {
+    let mut links = links(mount, "/operations/", "operations");
+    links["up"] = href(mount, "/");
+    links["item"] = Value::Array(
+        index
+            .items
+            .iter()
+            .map(|(b, r)| href(mount, &format!("/operations/{b}/{r}/")))
+            .collect(),
+    );
+    links["rpt:request"] =
+        json!({"href":format!("{mount}/operations/{}/{{request}}/",index.boot),"templated":true});
+    json!({"_links":links,"boot_id":index.boot})
+}
+
+/// Use the same representation for an inline reply and a projected GET.
+pub fn operation(mount: &str, record: &OperationView) -> Value {
+    let path = format!("/operations/{}/{}/", record.boot, record.request);
+    let mut links = links(mount, &path, "operation");
+    links["up"] = href(mount, "/operations/");
+    let outcomes = record
+        .outcomes
+        .iter()
+        .map(|item| {
+            let mut row = json!({"target":item.target,"outcome":item.outcome});
+            if let Some(query) = &item.result {
+                row["result"] = query.clone();
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    json!({"_links":links,"configuration":record.configuration,"meta":{"request_version":record.version},"receipt":{"state":record.state,"outcomes":outcomes}})
 }
 
 /// Derive the root for each admitted caller, without retaining permissions in inventory.

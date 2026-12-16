@@ -192,3 +192,85 @@ fn relation_discovery_rejects_unknown_relations_and_preserves_registered_aliases
         assert!(matches!(relation(&routes, name), Err(Fault::Missing)));
     }
 }
+
+#[test]
+fn operation_reads_render_the_original_links_receipt_and_etag_on_the_api_side() {
+    use rptadv_peer_support::https::{OperationIndex, OperationOutcome, OperationView};
+    let boot = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+    let request = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+    let target = "cccccccc-cccc-4ccc-8ccc-cccccccccccc".parse().unwrap();
+    let path = format!("/api/v1/operations/{boot}/{request}/");
+    let index = ReadBody::Operations(OperationIndex {
+        boot,
+        items: vec![(boot, request)],
+    });
+    let detail = ReadBody::Operation(OperationView {
+        boot,
+        request,
+        version: target,
+        configuration: json!({"submitted":true}),
+        state: "completed".into(),
+        outcomes: vec![
+            OperationOutcome {
+                target,
+                outcome: "ok".into(),
+                result: Some(json!({"current":true})),
+            },
+            OperationOutcome {
+                target: request,
+                outcome: "skipped".into(),
+                result: None,
+            },
+        ],
+    });
+    for (name, body, document) in [
+        (
+            "/api/v1/operations/",
+            index.clone(),
+            json!({"boot_id":boot,"_links":{
+               "self":{"href":"/api/v1/operations/"},"profile":{"href":"/api/v1/profiles/operations/"},
+               "curies":[{"name":"rpt","href":"/api/v1/rels/{rel}/","templated":true}],
+               "up":{"href":"/api/v1/"},"item":[{"href":path}],
+               "rpt:request":{"href":format!("/api/v1/operations/{boot}/{{request}}/"),"templated":true}
+            }}),
+        ),
+        (
+            path.as_str(),
+            detail.clone(),
+            json!({
+               "_links":{"self":{"href":path},"up":{"href":"/api/v1/operations/"},
+               "profile":{"href":"/api/v1/profiles/operation/"},"curies":[{"name":"rpt","href":"/api/v1/rels/{rel}/","templated":true}]},
+               "configuration":{"submitted":true},"meta":{"request_version":target},
+               "receipt":{"state":"completed","outcomes":[{"target":target,"outcome":"ok","result":{"current":true}},{"target":request,"outcome":"skipped"}]}
+            }),
+        ),
+    ] {
+        let mut input = read(body);
+        input.revision.clear();
+        let wire = serde_json::to_vec(&input).unwrap();
+        let reply = present(
+            name.parse().unwrap(),
+            serde_json::from_slice(&wire).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply.body(), &serde_json::to_vec(&document).unwrap());
+        assert_eq!(
+            reply.headers()["etag"].to_str().unwrap(),
+            validator(name, "", &document)
+        );
+    }
+    for (name, body) in [
+        (path.clone(), index),
+        ("/api/v1/operations/".into(), detail.clone()),
+        (
+            format!("/api/v1/operations/{target}/{request}/"),
+            detail.clone(),
+        ),
+        (format!("/api/v1/operations/{boot}/{target}/"), detail),
+    ] {
+        assert_eq!(
+            present(name.parse().unwrap(), read(body)).unwrap_err(),
+            StatusCode::BAD_GATEWAY
+        );
+    }
+}

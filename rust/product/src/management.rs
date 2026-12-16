@@ -2171,13 +2171,26 @@ impl<R: Runtime> Coordinator<R> {
             } else if operation {
                 let ledger = self.backend.operation_snapshot()?;
                 if route.target == Target::Operations {
-                    ledger.index(&self.api, self.boot)
+                    let index = ledger.index(self.boot);
+                    if req.wants_projection() {
+                        return self
+                            .api
+                            .project(revision, ReadBody::Operations(index))
+                            .map(Some);
+                    }
+                    stage::operations(&self.api.mount, &index)
                 } else {
-                    ledger.document(
-                        &self.api,
+                    let view = ledger.view(
                         params.boot.ok_or(Fault::Missing)?,
                         params.request.ok_or(Fault::Missing)?,
-                    )?
+                    )?;
+                    if req.wants_projection() {
+                        return self
+                            .api
+                            .project(revision, ReadBody::Operation(view))
+                            .map(Some);
+                    }
+                    stage::operation(&self.api.mount, &view)
                 }
             } else {
                 self.api.read(

@@ -3111,6 +3111,7 @@ pub(super) fn external_api(scenario: &Scenario<'_>) {
             proxy: None,
         };
         let mut prior = None;
+        let mut draft: Option<Reply> = None;
         for _ in 0..2 {
             let (identity, trust, policy) = tls.transport().unwrap();
             let (_frontend, _unused) = Listener::start(
@@ -3132,6 +3133,35 @@ pub(super) fn external_api(scenario: &Scenario<'_>) {
             let spec = client.get("/api/v1/openapi.json");
             assert_eq!(spec.code, 200);
             assert!(spec.body["paths"]["/health/"]["get"].is_object());
+            // The station renders the PUT acknowledgment. Both independent TLS
+            // listeners must produce the same representation from the public view.
+            let submitted = draft.get_or_insert_with(|| {
+                let reply = operation(&client, json!({"submitted":false}));
+                assert_eq!(reply.code, 200, "{}", reply.body);
+                assert_eq!(reply.body["receipt"]["state"], "draft");
+                reply
+            });
+            let index = client.get("/api/v1/operations/");
+            assert_eq!(index.code, 200);
+            let link = &submitted.body["_links"]["self"];
+            assert_eq!(
+                index.body["_links"]["item"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| *item == link)
+                    .count(),
+                1
+            );
+            let href = link["href"].as_str().unwrap();
+            let rendered = client.get(href);
+            assert_eq!(rendered.code, 200);
+            assert_eq!(rendered.body, submitted.body);
+            // The PUT returns the document. GET publishes the conditional edit validator.
+            assert_eq!(
+                rendered.headers["etag"],
+                rptadv_controller_api_client::validator(href, "", &submitted.body)
+            );
         }
     });
     assert!(!socket.exists());
