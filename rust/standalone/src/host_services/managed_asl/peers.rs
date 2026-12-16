@@ -92,6 +92,9 @@ impl PeerRegistry {
 
 /// The unique peer wrapper owns final deregistration. Attach/stop may take a short borrow.
 pub(in super::super) struct Member {
+    // The original group cannot admit again until Product retires
+    // every old wrapper, independently of any outbound call.
+    _listener: Option<Arc<()>>,
     shared: Arc<Shared>,
     id: NonZeroU64,
 }
@@ -103,10 +106,21 @@ impl Member {
         authority: Authority,
         delays: Delays,
         control: PlayoutControl,
+        codec: Option<(&str, &str)>,
     ) -> Option<Self> {
         let mut state = shared.lock();
         if !selected_playout(&state, authority, delays) {
             return None;
+        }
+        if let Some((remote, codec)) = codec {
+            let policy = &state.published.get(&authority.station)?.codecs;
+            if !policy
+                .get(remote)
+                .or_else(|| policy.get(""))
+                .is_some_and(|order| order.iter().any(|name| name == codec))
+            {
+                return None;
+            }
         }
         let id = serial(&mut state.peers.next)?;
         state.peers.entries.insert(
@@ -120,6 +134,7 @@ impl Member {
             },
         );
         Some(Self {
+            _listener: None,
             shared: Arc::clone(shared),
             id,
         })
@@ -190,10 +205,10 @@ fn wrap(
         .ok()?
         .prepare_playout(&mut peer, delays)
         .ok()?;
-    let member = Member::publish(shared, a, delays, control)?;
+    let member = Member::publish(shared, a, delays, control, None)?;
     let mut handle = IaxHandle::new(peer, &a.wire.to_string(), remote);
     handle.managed = Some(member);
-    Some(Box::new(PeerHandle::Iax(handle)))
+    Some(Box::new(PeerHandle::Iax(Asl::Native(handle))))
 }
 
 unsafe fn text<'a>(span: abi::rptadv_peer_bytes_v1) -> Option<&'a str> {
@@ -221,6 +236,7 @@ pub(super) unsafe extern "C" fn originate(
             return -1;
         };
         *out = ptr::null_mut();
+        let raw = host.cast::<StandaloneHostContext>();
         let (Some(host), Some(id), Some(remote), Some(endpoint), Some(current)) = (
             frontend(host),
             unsafe { id.as_ref() }.and_then(authority),
@@ -239,14 +255,45 @@ pub(super) unsafe extern "C" fn originate(
         {
             return -1;
         }
-        let Some(codecs) = selected(&host.shared.lock(), id).map(|row| {
-            row.codecs
-                .get(remote)
-                .or_else(|| row.codecs.get(""))
-                .cloned()
+        let Some((codecs, delays)) = selected(&host.shared.lock(), id).map(|row| {
+            (
+                row.codecs
+                    .get(remote)
+                    .or_else(|| row.codecs.get(""))
+                    .cloned(),
+                row.delays,
+            )
         }) else {
             return -1;
         };
+        // This immutable owner, like the frontend, is installed before any
+        // Product callback. A selected outbound path cannot fall back to IAX.
+        if let Some(owner) = unsafe { (&*ptr::addr_of!((*raw).asl_dial)).as_ref() } {
+            let Some(codecs) = codecs else {
+                return -1;
+            };
+            let request = crate::iax::gateway::Dial {
+                destination: remote,
+                address: endpoint,
+                jitter_ms: delays.tuple(),
+                expires: rptadv_gateway_pcm::now_ns() + 7_000_000_000,
+            };
+            let Some(route) = owner.originate(id, codecs, request, || {
+                (unsafe { current(context) != 0 })
+                    && selected_playout(&host.shared.lock(), id, delays)
+            }) else {
+                return -1;
+            };
+            let caller = crate::iax::gateway::Caller {
+                remote: remote.to_owned(),
+                source: endpoint.ip(),
+            };
+            let Some(wrapper) = gateway_peer(&host.shared, id, &caller, route, None) else {
+                return -1;
+            };
+            *out = Box::into_raw(wrapper).cast();
+            return 0;
+        }
         let peer = host.shared.network.open().ok().and_then(|ingress| {
             let client = ingress.client.clone();
             let local = id.wire.to_string();
@@ -270,12 +317,90 @@ pub(super) unsafe extern "C" fn originate(
     })
 }
 
+impl GatewayAdmission {
+    /// Construct a standalone gateway admission owner for the selected
+    /// Product callbacks. Attach only a current station, codec and delay tuple.
+    ///
+    /// # Safety
+    ///
+    /// Drain this owner before retiring the host or its selected Product
+    /// callbacks. The caller must honor the contract of [Self::new].
+    pub unsafe fn managed(host: &HostServicesOwner) -> Option<Self> {
+        let owner = Arc::downgrade(&host.context.asl.as_ref()?.shared);
+        let table = owner.upgrade()?.lock().callbacks?;
+        // SAFETY: this callback creates only wrappers for this host's table.
+        unsafe {
+            Self::new(&table, move |local, caller, route| {
+                gateway_peer(&owner.upgrade()?, local, caller, route, None)
+            })
+        }
+    }
+}
+
+fn gateway_peer(
+    shared: &Arc<Shared>,
+    local: Authority,
+    caller: &crate::iax::gateway::Caller,
+    mut route: crate::iax::gateway::Route,
+    listener: Option<Arc<()>>,
+) -> Option<Box<PeerHandle>> {
+    let [minimum, initial, maximum] = route.jitter_ms;
+    let mut member = Member::publish(
+        shared,
+        local,
+        Delays::new(minimum, initial, maximum)?,
+        route.playout.take()?,
+        Some((&caller.remote, &route.codec)),
+    )?;
+    member._listener = listener;
+    gateway::admitted(local, caller, route, Some(member))
+}
+
+mod admission;
+pub use admission::GatewayAdmission;
+
 struct Proof {
     table: abi::rptadv_asl_admission_v1,
     native: *mut c_void,
     local: Authority,
     remote: String,
     source: IpAddr,
+}
+
+impl Proof {
+    fn capture(
+        table: abi::rptadv_asl_admission_v1,
+        local: Authority,
+        remote: &str,
+        source: &str,
+    ) -> Option<Self> {
+        let ip = source.parse::<IpAddr>().ok()?;
+        let mut native = ptr::null_mut();
+        let status = unsafe {
+            table.authorize.unwrap()(&identity(local), span(remote), span(source), &mut native)
+        };
+        let proof = (!native.is_null()).then(|| Self {
+            table,
+            native,
+            local,
+            remote: remote.into(),
+            source: ip,
+        });
+        proof.filter(|_| status == 0)
+    }
+
+    // SAFETY: the box must be the peer type accepted by the host that
+    // supplied this table. Completion always consumes the proof. Only a
+    // positive status leaves ownership of a non-null peer with its caller.
+    unsafe fn complete<T>(mut self, wrapper: Box<T>) {
+        let raw = Box::into_raw(wrapper);
+        let token = std::mem::replace(&mut self.native, ptr::null_mut());
+        if unsafe { self.table.complete.unwrap()(token, raw.cast()) } > 0 {
+            unsafe {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
 }
 
 impl Drop for Proof {
@@ -310,7 +435,7 @@ impl<'a> Admission<'a> {
         source: &str,
         prepare: impl FnOnce() -> Option<Box<PeerHandle>>,
     ) {
-        let Some(mut proof) = self.proof.take() else {
+        let Some(proof) = self.proof.take() else {
             return;
         };
         if proof.local != local
@@ -322,18 +447,54 @@ impl<'a> Admission<'a> {
         let Some(wrapper) = prepare() else {
             return;
         };
-        let raw = Box::into_raw(wrapper);
-        let token = std::mem::replace(&mut proof.native, ptr::null_mut());
-        if unsafe { self.table.complete.unwrap()(token, raw.cast()) } > 0 {
-            unsafe {
-                drop(Box::from_raw(raw));
-            }
-        }
+        // SAFETY: wrap constructs this frontend's native PeerHandle.
+        unsafe { proof.complete(wrapper) }
     }
 }
 
-struct PollGuard<'a>(&'a Shared);
-impl Drop for PollGuard<'_> {
+// Keep the poll guard with the blocking callback until even a late
+// directory answer has surrendered its proof. Closing ingress can check
+// quiescence without waiting for any socket or resolver on the caller.
+pub(super) fn reserve_turn(shared: &Arc<Shared>, listener: &Arc<()>) -> Option<GatewayAdmission> {
+    let table = {
+        let mut state = shared.lock();
+        if !state.ingress
+            || state.shutdown
+            || state.polling
+            || state.pending.is_some()
+            || state.published.is_empty()
+        {
+            return None;
+        }
+        let table = state.callbacks?;
+        state.polling = true;
+        table
+    };
+    let guard = PollGuard(shared.clone());
+    let listener = Arc::clone(listener);
+    // SAFETY: the host waits for PollGuard to retire before unloading
+    // callbacks. The output is the exact peer type for this station.
+    unsafe {
+        GatewayAdmission::new(&table, move |local, caller, route| {
+            eligible(&guard.0, local).then_some(())?;
+            gateway_peer(&guard.0, local, caller, route, Some(Arc::clone(&listener)))
+        })
+    }
+}
+
+pub(super) fn eligible(shared: &Arc<Shared>, local: Authority) -> bool {
+    let state = shared.lock();
+    state.ingress
+        && !state.shutdown
+        && state.pending.is_none()
+        && state
+            .published
+            .get(&local.station)
+            .is_some_and(|row| row.authority == local)
+}
+
+struct PollGuard(Arc<Shared>);
+impl Drop for PollGuard {
     fn drop(&mut self) {
         self.0.lock().polling = false;
     }
@@ -351,33 +512,17 @@ impl Incoming for Admission<'_> {
             }
             state.polling = true;
         }
-        let _guard = PollGuard(self.shared);
+        let _guard = PollGuard(Arc::clone(self.shared));
         let mut scoped = Self::new(self.shared, self.table);
         poll(&mut scoped)
     }
 
     fn authorize(&mut self, local: Authority, remote: &str, source: &str) -> bool {
         self.proof.take();
-        let Ok(ip) = source.parse::<IpAddr>() else {
-            return false;
-        };
         if selected(&self.shared.lock(), local).is_none() {
             return false;
         }
-        let mut native = ptr::null_mut();
-        let status = unsafe {
-            self.table.authorize.unwrap()(&identity(local), span(remote), span(source), &mut native)
-        };
-        let proof = (!native.is_null()).then(|| Proof {
-            table: self.table,
-            native,
-            local,
-            remote: remote.into(),
-            source: ip,
-        });
-        if status == 0 {
-            self.proof = proof;
-        }
+        self.proof = Proof::capture(self.table, local, remote, source);
         self.proof.is_some()
     }
 
@@ -686,7 +831,7 @@ mod tests {
         });
         let incoming = take_accepted().unwrap();
         for peer in [&outgoing, &incoming] {
-            let PeerHandle::Iax(handle) = peer.as_ref() else {
+            let PeerHandle::Iax(Asl::Native(handle)) = peer.as_ref() else {
                 panic!("expected the negotiated IAX peer");
             };
             assert_eq!(handle.peer.codec().as_deref(), Some("ulaw"));
@@ -706,7 +851,7 @@ mod tests {
             assert_eq!(&selector, b"ulawXXXX");
         }
 
-        let PeerHandle::Iax(handle) = outgoing.as_ref() else {
+        let PeerHandle::Iax(Asl::Native(handle)) = outgoing.as_ref() else {
             panic!("expected the outgoing IAX peer");
         };
         let attaching = handle.managed.as_ref().unwrap().attaching().unwrap();
@@ -742,7 +887,7 @@ mod tests {
         completed(4);
         let incoming = take_accepted().unwrap();
         for peer in [&outgoing, &incoming] {
-            let PeerHandle::Iax(handle) = peer.as_ref() else {
+            let PeerHandle::Iax(Asl::Native(handle)) = peer.as_ref() else {
                 panic!("expected the negotiated IAX peer");
             };
             assert_eq!(handle.peer.codec().as_deref(), Some("ulaw"));
@@ -804,7 +949,7 @@ mod tests {
         completed(5);
         let exercise_attachment = |peer: &mut PeerHandle, preused: bool| {
             let (id, raw) = {
-                let PeerHandle::Iax(handle) = &*peer else {
+                let PeerHandle::Iax(Asl::Native(handle)) = &*peer else {
                     panic!("expected negotiated IAX peer");
                 };
                 (
@@ -982,10 +1127,10 @@ mod tests {
         let current = shared.lock().published[&receiver.station].delays;
         assert_eq!(current, Delays::new(20, 60, 100).unwrap());
         assert_ne!(current, old);
-        assert!(Member::publish(shared, receiver, old, old_control).is_none());
+        assert!(Member::publish(shared, receiver, old, old_control, None).is_none());
         assert!(shared.lock().peers.entries.is_empty());
         let (_owner, control) = crate::iax::playout::Owner::new(set_delays);
-        let member = Member::publish(shared, receiver, current, control).unwrap();
+        let member = Member::publish(shared, receiver, current, control, None).unwrap();
         let attached = member.attaching().unwrap();
         attached.completed(true);
         drop(member);
@@ -1096,10 +1241,12 @@ mod tests {
         let (_prepared_owner, prepared_control) = crate::iax::playout::Owner::new(setter);
         let id = NonZeroU64::MIN;
         let member = Member {
+            _listener: None,
             id,
             shared: shared.clone(),
         };
         let prepared = Member {
+            _listener: None,
             id: NonZeroU64::new(2).unwrap(),
             shared: shared.clone(),
         };

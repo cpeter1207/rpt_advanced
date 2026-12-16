@@ -108,7 +108,7 @@ impl LinkAudioProducer {
     }
 
     /// Publish PCM under the station epoch captured at mix time.
-    pub(crate) fn write_at_isolation_epoch(
+    pub fn write_at_isolation_epoch(
         &mut self,
         span: AudioSpan,
         audio: &[f32],

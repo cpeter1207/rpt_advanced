@@ -1,3 +1,11 @@
+rpt-advanced (0.1.0~alpha36-1) unstable; urgency=medium
+
+  * Keep AllStarLink inside the controller by default and support an
+    explicitly selected, separately supervised gateway.
+  * Keep call admission and durable station state in the controller.
+
+ -- Codex <codex@users.noreply.github.com>  Wed, 16 Dec 2026 21:11:17 +0000
+
 rpt-advanced (0.1.0~alpha35-1) unstable; urgency=medium
 
   * Support a separately supervised API listener through bounded station

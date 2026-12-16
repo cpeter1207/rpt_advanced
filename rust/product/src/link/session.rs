@@ -154,10 +154,10 @@ pub struct MediaSnapshot {
 pub type PeerObservation = crate::abi::rptadv_peer_observation_v1;
 
 mod observation;
-#[cfg(target_os = "linux")]
-pub(crate) mod status;
 use observation::PeerObservationCache;
 pub(crate) use observation::describe as describe_peer_observation;
+#[cfg(target_os = "linux")]
+pub(crate) use rptadv_endpoint_audio::receive_status as status;
 /// Single control producer/event consumer; never borrowed by audio callbacks.
 pub struct PeerControl {
     callsign: String,

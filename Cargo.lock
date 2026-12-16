@@ -1322,6 +1322,7 @@ dependencies = [
  "jsonptr",
  "libloading",
  "rptadv-controller-routes",
+ "rptadv-endpoint-audio",
  "rptadv-json",
  "rtrb",
  "serde",
@@ -1336,17 +1337,23 @@ dependencies = [
 name = "rpt-advanced-standalone"
 version = "0.1.0-alpha25"
 dependencies = [
+ "base64",
  "bindgen",
  "crossbeam-queue",
  "libc",
  "libloading",
  "rptadv-control-standalone-adapter",
+ "rptadv-gateway-pcm",
  "rptadv-json",
  "rptadv-peer-support",
  "rptadv-private-phone-host",
+ "rptadv-station-ipc",
  "serde_json",
+ "tokio",
  "ureq",
+ "uuid",
  "webpki-roots 0.26.11",
+ "zeroize",
 ]
 
 [[package]]
@@ -1413,11 +1420,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rptadv-endpoint-audio"
+version = "0.1.0-alpha25"
+dependencies = [
+ "crossbeam-queue",
+ "rtrb",
+]
+
+[[package]]
 name = "rptadv-file-adapter"
 version = "0.1.0-alpha25"
 dependencies = [
  "libc",
  "rpt-advanced-core",
+]
+
+[[package]]
+name = "rptadv-gateway-pcm"
+version = "0.1.0-alpha25"
+dependencies = [
+ "rtrb",
+ "rustix",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1520,6 +1545,7 @@ dependencies = [
  "rptadv-control-standalone-adapter",
  "rptadv-controller-api-client",
  "rptadv-controller-routes",
+ "rptadv-endpoint-audio",
  "rptadv-file-adapter",
  "rptadv-jitter-client",
  "rptadv-json",
@@ -2258,6 +2284,7 @@ version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
+ "getrandom 0.4.3",
  "serde_core",
 ]
 

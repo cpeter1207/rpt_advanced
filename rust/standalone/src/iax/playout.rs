@@ -19,6 +19,9 @@ impl Delays {
     pub fn new(minimum: u32, initial: u32, maximum: u32) -> Option<Self> {
         (minimum <= initial && initial <= maximum).then_some(Self(minimum, initial, maximum))
     }
+    pub(crate) fn tuple(self) -> [u32; 3] {
+        [self.0, self.1, self.2]
+    }
     pub(crate) unsafe fn apply(self, set: Set, peer: *mut c_void) -> bool {
         unsafe { set(peer, self.0, self.1, self.2) == 0 }
     }
@@ -51,69 +54,101 @@ fn receipt_status(live: impl FnOnce() -> bool, result: impl FnOnce() -> u8) -> O
     }
 }
 
-struct Command {
+pub(crate) struct Command {
     delays: Delays,
     result: Arc<AtomicU8>,
 }
 
-/// Management-side handoff for one negotiated peer, with no direct access to native state.
-pub struct PlayoutControl {
-    commands: Arc<ArrayQueue<Command>>,
+impl Command {
+    pub(crate) fn tuple(&self) -> [u32; 3] {
+        self.delays.tuple()
+    }
+    pub(crate) fn complete(self, ok: bool) {
+        self.result.store(if ok { 1 } else { 2 }, Ordering::Release);
+    }
+}
+
+struct Queue {
+    commands: ArrayQueue<Command>,
     live: Arc<AtomicBool>,
+    wake: tokio::sync::Notify,
+}
+
+/// Management-side handoff for one negotiated peer, with no direct access to native state.
+pub struct PlayoutControl(Arc<Queue>);
+
+/// The single native poller or its non-audio gateway supervisor.
+pub(crate) struct Receiver(Arc<Queue>);
+impl Receiver {
+    pub(crate) fn pair() -> (Self, PlayoutControl) {
+        let queue = Arc::new(Queue {
+            commands: ArrayQueue::new(1),
+            live: Arc::new(AtomicBool::new(true)),
+            wake: tokio::sync::Notify::new(),
+        });
+        (Self(queue.clone()), PlayoutControl(queue))
+    }
+    // A shared listener checks each independent queue once per turn.
+    pub(crate) fn poll(&self) -> Option<Command> {
+        self.0.commands.pop()
+    }
+    pub(crate) async fn next(&self) -> Command {
+        self.0.wake.notified().await;
+        self.0
+            .commands
+            .pop()
+            .expect("one notification per queued playout change")
+    }
+}
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.0.live.store(false, Ordering::Release);
+    }
 }
 
 impl PlayoutControl {
     /// Queue a change (or the saved tuple for reverse). Wake the existing attached
     /// executor token, then retain and poll this receipt before aggregate confirmation.
     pub fn request(&mut self, delays: Delays) -> Option<Receipt> {
-        if !self.live.load(Ordering::Acquire) {
+        if !self.0.live.load(Ordering::Acquire) {
             return None;
         }
         let result = Arc::new(AtomicU8::new(0));
-        self.commands
+        self.0
+            .commands
             .push(Command {
                 delays,
                 result: Arc::clone(&result),
             })
             .ok()?;
+        self.0.wake.notify_one();
         Some(Receipt {
             result,
-            live: Arc::clone(&self.live),
+            live: Arc::clone(&self.0.live),
         })
     }
 }
 
 pub(crate) struct Owner {
-    control: PlayoutControl,
+    control: Receiver,
     set: Set,
 }
 impl Owner {
     pub(crate) fn new(set: Set) -> (Self, PlayoutControl) {
-        let commands = Arc::new(ArrayQueue::new(1));
-        let live = Arc::new(AtomicBool::new(true));
+        let (owner, control) = Receiver::pair();
         (
             Self {
                 set,
-                control: PlayoutControl {
-                    commands: Arc::clone(&commands),
-                    live: Arc::clone(&live),
-                },
+                control: owner,
             },
-            PlayoutControl { commands, live },
+            control,
         )
     }
     pub(crate) unsafe fn step(&self, peer: *mut c_void) {
-        if let Some(command) = self.control.commands.pop() {
+        if let Some(command) = self.control.0.commands.pop() {
             let ok = unsafe { command.delays.apply(self.set, peer) };
-            command
-                .result
-                .store(if ok { 1 } else { 2 }, Ordering::Release);
+            command.complete(ok);
         }
-    }
-}
-impl Drop for Owner {
-    fn drop(&mut self) {
-        self.control.live.store(false, Ordering::Release);
     }
 }
 

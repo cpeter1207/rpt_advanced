@@ -2,10 +2,10 @@
 use super::*;
 use crate::{
     iax::{
-        managed::{Authority, Incoming, Listeners},
+        managed::{Authority, Incoming},
         playout::Delays,
     },
-    registration::{ManagedRegistrar, RegistrarIdentity, RegistrarState},
+    registration::{RegistrarIdentity, RegistrarState},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,7 +16,15 @@ use std::{
 };
 
 pub(super) mod peers;
+mod registrar;
+pub(super) mod transport;
 use peers::{Admission, PeerRegistry};
+use registrar::ManagedRegistrar;
+use transport::Listeners;
+pub(super) fn registration_policy() -> Result<(), crate::runtime::RuntimeError> {
+    registrar::configured().map(|_| ())
+}
+
 fn frontend<'a>(raw: *mut c_void) -> Option<&'a Frontend> {
     if raw.is_null() {
         return None;
@@ -45,8 +53,11 @@ unsafe extern "C" fn peer_codec(
     capacity: usize,
 ) -> usize {
     boundary(0, || {
-        let Some(codec) = (unsafe { iax_peer_ref(handle) }).and_then(|peer| peer.peer.codec())
-        else {
+        let codec = match unsafe { handle.cast::<PeerHandle>().as_ref() } {
+            Some(HostPeer::Iax(Asl::Gateway(peer))) => Some(peer.codec.clone()),
+            _ => unsafe { iax_peer_ref(handle) }.and_then(|peer| peer.peer.codec()),
+        };
+        let Some(codec) = codec else {
             return 0;
         };
         if selector.is_null() || codec.len() > capacity {
@@ -615,6 +626,9 @@ fn idle_admissions(_: &PeerRegistry) -> bool {
 #[cfg(test)]
 use tests::before_observing_worker;
 fn prepare_transport(listeners: &mut Listeners, job: &Selection) -> Result<(), ()> {
+    if listeners.remote() {
+        return listeners.stage(job);
+    }
     let authorities = job
         .next
         .values()
@@ -627,13 +641,22 @@ fn prepare_transport(listeners: &mut Listeners, job: &Selection) -> Result<(), (
         .map(|row| (row.authority.wire, row.codecs.clone()))
         .collect();
     listeners
+        .native
         .prepare_with_codecs(job.basis, job.attempt, &authorities, codecs)
         .map_err(|_| ())
 }
 
-fn apply_transport(listeners: &mut Listeners, shared: &Shared, job: &Selection) -> Result<(), ()> {
+fn apply_transport(
+    listeners: &mut Listeners,
+    shared: &Arc<Shared>,
+    job: &Selection,
+) -> Result<(), ()> {
     let ingress = shared.network.open().map_err(|_| ())?;
+    if let Some(target) = &shared.network.asl_listener {
+        return listeners.apply(shared, job, target);
+    }
     listeners
+        .native
         .apply(job.attempt, &ingress.client, |server| {
             server.enable_async(&ingress.executor)
         })
@@ -644,9 +667,14 @@ fn poll_transport(
     shared: &Arc<Shared>,
     callbacks: abi::rptadv_asl_admission_v1,
 ) {
+    if listeners.remote() {
+        return;
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32);
-    let _ = listeners.poll(now, &mut Admission::new(shared, callbacks));
+    let _ = listeners
+        .native
+        .poll(now, &mut Admission::new(shared, callbacks));
 }
 include!("../../../peer-support/frontend/managed_asl.rs");

@@ -6,7 +6,7 @@ use std::{
 };
 
 /// Stable per-device clock, retained across configuration changes and physical reopen.
-pub(crate) struct SourceClock {
+pub struct SourceClock {
     epoch: Instant,
     next: AtomicU64,
     stream: AtomicU64,
@@ -19,10 +19,10 @@ pub(crate) struct SourceClock {
 }
 
 /// Copied once by the native callback; no later mapping change can renew this time.
-pub(crate) struct Stamp {
-    pub(crate) sample: u64,
-    pub(crate) stream: u64,
-    pub(crate) born_ns: Option<u64>,
+pub struct Stamp {
+    pub sample: u64,
+    pub stream: u64,
+    pub born_ns: Option<u64>,
 }
 
 fn sample_ns(sample: u64) -> i128 {
@@ -30,10 +30,10 @@ fn sample_ns(sample: u64) -> i128 {
 }
 
 impl SourceClock {
-    pub(crate) fn stream(&self) -> u64 {
+    pub fn stream(&self) -> u64 {
         self.stream.load(Ordering::Acquire)
     }
-    pub(crate) fn new(epoch: Instant) -> Self {
+    pub fn new(epoch: Instant) -> Self {
         Self {
             epoch,
             next: AtomicU64::new(0),
@@ -47,11 +47,11 @@ impl SourceClock {
         }
     }
     /// Control calls this only with old callbacks quiescent, before activating a new stream.
-    pub(crate) fn restart(&self) {
+    pub fn restart(&self) {
         self.stream.fetch_add(1, Ordering::Release);
     }
     /// Sole TX callback: sample arithmetic and atomics only, including after dropped output.
-    pub(crate) fn advance(&self, count: usize) -> Stamp {
+    pub fn advance(&self, count: usize) -> Stamp {
         let stream = self.stream();
         let sample = self.next.fetch_add(count as u64, Ordering::Relaxed);
         let born_ns = (stream != 0 && self.mapped_stream.load(Ordering::Acquire) == stream)
@@ -66,14 +66,14 @@ impl SourceClock {
         }
     }
     /// Sole media owner observes real callback progress, never preparation or idle wall time.
-    pub(crate) fn observe(&self) {
+    pub fn observe(&self) {
         self.observe_at(self.now_ns());
     }
     /// Current monotonic time from the same epoch as the stamped native spans.
-    pub(crate) fn now_ns(&self) -> u64 {
+    pub fn now_ns(&self) -> u64 {
         self.at_ns(Instant::now())
     }
-    pub(crate) fn at_ns(&self, at: Instant) -> u64 {
+    pub fn at_ns(&self, at: Instant) -> u64 {
         at.saturating_duration_since(self.epoch)
             .as_nanos()
             .min(u128::from(u64::MAX)) as u64

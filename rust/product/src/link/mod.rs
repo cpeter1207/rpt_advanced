@@ -9,6 +9,6 @@ pub(crate) mod private_radio;
 pub(crate) mod regeneration;
 pub mod ring;
 pub mod session;
-pub(crate) mod source_clock;
+pub(crate) use rptadv_endpoint_audio::source_clock;
 pub(crate) mod status_audio;
 pub mod text;

@@ -1,6 +1,8 @@
 //! Retained provider catalog and generated ABI boundary to standalone IAX2.
 
 pub(crate) mod executor;
+/// Explicit station control of a single standalone AllStarLink listener.
+pub mod gateway;
 /// Grouped numeric listener ownership for explicitly selected modular accounts.
 pub mod managed;
 /// Live, acknowledged jitter edits over an ordinary managed peer.
