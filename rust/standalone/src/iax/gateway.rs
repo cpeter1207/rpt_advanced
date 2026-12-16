@@ -290,12 +290,7 @@ impl Active {
                 .ok_or(ErrorKind::PermissionDenied)
         };
         let session = &mut self.session;
-        session.sequence = session
-            .sequence
-            .checked_add(1)
-            .ok_or(ErrorKind::InvalidInput)?;
-        let endpoint = Uuid::new_v4();
-        let sequence = session.sequence;
+        let (endpoint, sequence) = session.next()?;
         let grant = &session.grant;
         let request = json!({"grant":grant,"op":{"dial":{
             "endpoint":endpoint,"sequence":sequence,"destination":dial.destination,
@@ -306,53 +301,180 @@ impl Active {
             authorize()?;
             session.channel.send(&request).await?;
             let result = session.channel.receive().await?;
-            let mut receipt =
-                json!({"grant":grant,"endpoint":endpoint,"sequence":sequence,"state":"refused"});
+            let receipt =
+                json!({"grant":session.grant,"endpoint":endpoint,"sequence":sequence,"state":"refused"});
             if result == receipt {
                 return Ok::<_, io::Error>(None);
             }
-            let codec = result["codec"]
-                .as_str()
-                .filter(|codec| session.codecs.iter().any(|allowed| allowed == *codec))
-                .ok_or(ErrorKind::InvalidData)?;
-            let rate = result["rate"]
-                .as_u64()
-                .filter(|hz| (8000..=48000).contains(hz))
-                .ok_or(ErrorKind::InvalidData)? as u32;
-            receipt["state"] = json!("answered");
-            receipt["codec"] = json!(codec);
-            receipt["rate"] = json!(rate);
-            if result != receipt {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            authorize()?;
-            let attachment = rptadv_gateway_pcm::Grant {
-                station: session.owner.station,
-                worker: session.worker,
-                endpoint,
-                generation: sequence,
-                rate,
-                expires: dial.expires,
-                uplink: 0,
-                downlink: 0,
-            };
-            let offer = attachment.offer(session.channel.as_ref())?;
-            receipt["state"] = json!("attached");
-            if session.channel.receive().await? != receipt {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            let (transport, audio) = offer.confirm()?;
-            authorize()?;
-            Ok(Some(Peer {
-                endpoint,
-                generation: sequence,
-                codec: codec.to_owned(),
-                rate,
-                transport,
-                audio,
-            }))
+            session
+                .attach(endpoint, dial.expires, result, receipt, authorize)
+                .await
+                .map(Some)
         })
         .await??;
         Ok((self, peer))
+    }
+}
+
+impl Session {
+    fn next(&mut self) -> io::Result<(Uuid, u64)> {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(ErrorKind::InvalidInput)?;
+        Ok((Uuid::new_v4(), self.sequence))
+    }
+
+    async fn attach(
+        &mut self,
+        endpoint: Uuid,
+        expires: u64,
+        result: Value,
+        mut receipt: Value,
+        mut authorize: impl FnMut() -> Result<(), ErrorKind>,
+    ) -> io::Result<Peer> {
+        let sequence = self.sequence;
+        let codec = result["codec"]
+            .as_str()
+            .filter(|codec| self.codecs.iter().any(|allowed| allowed == *codec))
+            .ok_or(ErrorKind::InvalidData)?;
+        let rate = result["rate"]
+            .as_u64()
+            .filter(|hz| (8000..=48000).contains(hz))
+            .ok_or(ErrorKind::InvalidData)? as u32;
+        receipt["state"] = json!("answered");
+        receipt["codec"] = json!(codec);
+        receipt["rate"] = json!(rate);
+        if result != receipt {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        authorize()?;
+        let attachment = rptadv_gateway_pcm::Grant {
+            station: self.owner.station,
+            worker: self.worker,
+            endpoint,
+            generation: sequence,
+            rate,
+            expires,
+            uplink: 0,
+            downlink: 0,
+        };
+        let offer = attachment.offer(self.channel.as_ref())?;
+        receipt["state"] = json!("attached");
+        if self.channel.receive().await? != receipt {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let (transport, audio) = offer.confirm()?;
+        authorize()?;
+        Ok(Peer {
+            endpoint,
+            generation: sequence,
+            codec: codec.to_owned(),
+            rate,
+            transport,
+            audio,
+        })
+    }
+}
+
+/// Numeric source identity from one incoming IAX NEW datagram.
+/// Verify against the station directory before returning a proof.
+pub struct Caller {
+    /// Numeric remote label as presented by the protocol peer.
+    pub remote: String,
+    /// Actual transport source address observed by the worker.
+    pub source: std::net::IpAddr,
+}
+
+impl Active {
+    /// Admit at most one caller during a bounded listener turn. Keep the
+    /// station's admission proof private and return it alongside the exact
+    /// attachment for final adoption. Dropping an unused proof must cancel
+    /// the reservation. Run authorization off the station audio callback.
+    pub async fn listen<P, F: Future<Output = Option<P>>>(
+        mut self,
+        jitter_ms: [u32; 3],
+        expires: u64,
+        authorize: impl FnOnce(Caller) -> F,
+        mut current: impl FnMut(&P) -> bool,
+    ) -> io::Result<(Self, Option<(Peer, P)>)> {
+        let session = &mut self.session;
+        let (endpoint, sequence) = session.next()?;
+        let check = || {
+            (rptadv_gateway_pcm::now_ns() < expires)
+                .then_some(())
+                .ok_or(ErrorKind::PermissionDenied)
+        };
+        check()?;
+        let receive = async {
+            session
+                .channel
+                .send(&json!({"grant":session.grant,"op":{"listen":{
+                    "endpoint":endpoint,"sequence":sequence,"expires":expires,"jitter_ms":jitter_ms
+                }}}))
+                .await?;
+            let receipt = json!({"grant":session.grant,"endpoint":endpoint,"sequence":sequence,"state":"refused"});
+            let ready = session.channel.receive().await?;
+            if ready == receipt {
+                return Ok::<_, io::Error>(None);
+            }
+            let mut query = receipt.clone();
+            query["state"] = json!("listening");
+            if ready != query {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let identity = session.channel.receive().await?;
+            if identity == receipt {
+                return Ok(None);
+            }
+            let remote = identity["remote"]
+                .as_str()
+                .filter(|remote| {
+                    (1..=63).contains(&remote.len()) && remote.bytes().all(|d| d.is_ascii_digit())
+                })
+                .ok_or(ErrorKind::InvalidData)?;
+            let source = identity["source"]
+                .as_str()
+                .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+                .ok_or(ErrorKind::InvalidData)?;
+            query["state"] = json!("authorize");
+            query["remote"] = json!(remote);
+            query["source"] = json!(source);
+            if identity != query {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            check()?;
+            let proof = timeout(
+                Duration::from_millis(750),
+                authorize(Caller {
+                    remote: remote.into(),
+                    source,
+                }),
+            )
+            .await?;
+            let mut recheck = || {
+                check()?;
+                proof
+                    .as_ref()
+                    .filter(|token| current(token))
+                    .map(|_| ())
+                    .ok_or(ErrorKind::PermissionDenied)
+            };
+            query["state"] = json!(if recheck().is_ok() { "allow" } else { "deny" });
+            session.channel.send(&query).await?;
+            let result = session.channel.receive().await?;
+            if result == receipt {
+                return Ok(None);
+            }
+            if query["state"] != "allow" {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let peer = session
+                .attach(endpoint, expires, result, receipt, recheck)
+                .await?;
+            Ok(proof.map(|proof| (peer, proof)))
+        };
+        let attached = timeout(Duration::from_secs(4), receive).await??;
+        Ok((self, attached))
     }
 }

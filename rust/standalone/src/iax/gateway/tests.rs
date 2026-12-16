@@ -474,3 +474,190 @@ async fn station_rechecks_a_fresh_dial_before_offering_its_pcm_descriptor() {
         task.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn every_incoming_endpoint_requires_a_fresh_station_proof() {
+    use rptadv_gateway_pcm::{Grant, Worker, now_ns};
+    for mode in [
+        "expired",
+        "idle",
+        "busy",
+        "paused",
+        "bad-ready",
+        "bad-peer",
+        "oversized",
+        "source",
+        "stale",
+        "deny",
+        "false-answer",
+        "allowed-refused",
+        "authority-lost",
+        "success",
+    ] {
+        let (socket, owner) = fixture();
+        let station = owner.station;
+        let expires = if mode == "expired" {
+            0
+        } else {
+            now_ns() + 8_000_000_000
+        };
+        let task = tokio::spawn(async move {
+            let (mut control, grant) = socket.request(station, false).await;
+            control
+                .send(&json!({"grant":grant,"state":"prepared"}))
+                .await
+                .unwrap();
+            command(&mut control, "activate", &grant).await;
+            control
+                .send(&json!({"grant":grant,"state":"active","registration":"off"}))
+                .await
+                .unwrap();
+            if mode == "expired" {
+                assert!(control.receive().await.is_err());
+                return;
+            }
+            let pending = control.receive().await.unwrap();
+            let endpoint: Uuid =
+                serde_json::from_value(pending["op"]["listen"]["endpoint"].clone()).unwrap();
+            assert_eq!(
+                pending,
+                json!({"grant":grant,"op":{"listen":{
+                    "endpoint":endpoint,"sequence":1,"expires":expires,"jitter_ms":[20,40,100]
+                }}})
+            );
+            let mut response =
+                json!({"grant":grant,"endpoint":endpoint,"sequence":1,"state":"listening"});
+            if mode == "busy" {
+                response["state"] = json!("refused");
+                control.send(&response).await.unwrap();
+                return;
+            }
+            if mode == "bad-ready" {
+                response["sequence"] = json!(2);
+            }
+            control.send(&response).await.unwrap();
+            if mode == "bad-ready" {
+                assert!(control.receive().await.is_err());
+                return;
+            }
+            if mode != "idle" {
+                let mut ask = response.clone();
+                ask["state"] = json!("authorize");
+                ask["remote"] = json!("716799");
+                ask["source"] = json!("127.0.0.1");
+                match mode {
+                    "bad-peer" => ask["remote"] = json!("71679?"),
+                    "oversized" => ask["remote"] = json!("9".repeat(64)),
+                    "source" => ask["source"] = json!("unverified.invalid"),
+                    "stale" => ask["grant"]["generation"] = json!(53),
+                    _ => {}
+                }
+                control.send(&ask).await.unwrap();
+                if matches!(
+                    mode,
+                    "bad-peer" | "oversized" | "source" | "stale" | "paused"
+                ) {
+                    assert!(control.receive().await.is_err());
+                    return;
+                }
+                ask["state"] = json!(if matches!(mode, "deny" | "false-answer") {
+                    "deny"
+                } else {
+                    "allow"
+                });
+                assert_eq!(control.receive().await.unwrap(), ask);
+            }
+            if matches!(mode, "success" | "authority-lost" | "false-answer") {
+                response["state"] = json!("answered");
+                response["codec"] = json!("ulaw");
+                response["rate"] = json!(8000);
+            } else {
+                response["state"] = json!("refused");
+            }
+            control.send(&response).await.unwrap();
+            if matches!(mode, "false-answer" | "authority-lost") {
+                assert!(control.receive().await.is_err());
+                return;
+            }
+            if mode == "success" {
+                let attachment = Grant {
+                    station,
+                    worker: serde_json::from_value(grant["worker"].clone()).unwrap(),
+                    endpoint,
+                    generation: 1,
+                    expires,
+                    rate: 8000,
+                    uplink: 0,
+                    downlink: 0,
+                };
+                let _peer = control
+                    .as_ref()
+                    .async_io(tokio::io::Interest::READABLE, || {
+                        Worker::accept_offer(control.as_ref(), attachment.clone())
+                    })
+                    .await
+                    .unwrap();
+                response["state"] = json!("attached");
+                control.send(&response).await.unwrap();
+                command(&mut control, "withdraw", &grant).await;
+                control
+                    .send(&json!({"state":"withdrawn","grant":grant}))
+                    .await
+                    .unwrap();
+            }
+        });
+        let active = select(owner, false)
+            .await
+            .unwrap()
+            .activate()
+            .await
+            .unwrap();
+        let mut checked = 0;
+        let mut calls = 0;
+        let outcome = active
+            .listen(
+                [20, 40, 100],
+                expires,
+                |caller| {
+                    assert_eq!(caller.remote, "716799");
+                    assert_eq!(caller.source.to_string(), "127.0.0.1");
+                    calls += 1;
+                    async move {
+                        if mode == "paused" {
+                            std::future::pending::<()>().await;
+                        }
+                        (!matches!(mode, "deny" | "false-answer")).then_some(99u64)
+                    }
+                },
+                |proof| {
+                    assert_eq!(*proof, 99);
+                    checked += 1;
+                    !(mode == "authority-lost" && checked == 2)
+                },
+            )
+            .await;
+        match mode {
+            "success" => {
+                let (active, proof) = outcome.unwrap();
+                let (peer, token) = proof.unwrap();
+                assert_eq!((peer.rate, token, checked), (8000, 99, 3));
+                active.withdraw().await.unwrap();
+            }
+            "busy" | "idle" | "deny" | "allowed-refused" => assert!(outcome.unwrap().1.is_none()),
+            _ => assert!(outcome.is_err(), "{mode}"),
+        }
+        assert_eq!(
+            calls,
+            usize::from(matches!(
+                mode,
+                "paused"
+                    | "deny"
+                    | "allowed-refused"
+                    | "false-answer"
+                    | "authority-lost"
+                    | "success"
+            ))
+        );
+        task.await.unwrap();
+    }
+}
