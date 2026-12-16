@@ -30,7 +30,8 @@ pub(crate) mod resources;
 mod rig_control_options;
 mod schema;
 pub(crate) mod speech_voices;
-pub(crate) mod stage;
+pub(crate) use rptadv_controller_api_client as stage;
+use stage::{json_response, response, validated_response, validator};
 pub(crate) mod status;
 mod tuning;
 mod voicemail;
@@ -57,7 +58,10 @@ use rpt_advanced_core::{
     management::routes::{Parameters, Presence, Route, Target},
 };
 use rptadv_peer_support::{
-    https::{AdmittedRequest, CoordinatorInbox, HeaderMap, Method, Response, StatusCode},
+    https::{
+        AdmittedRequest, CoordinatorInbox, HeaderMap, Method, ReadBody, Response, RootAccess,
+        StatusCode,
+    },
     sealed_records::KeyId,
     working_files::{
         CaptureError, CaptureLimits, EditGuard, WorkingFiles, WriterLease,
@@ -1891,7 +1895,7 @@ impl<R: Runtime> Coordinator<R> {
         self.poll(inbox)
     }
 
-    fn report_listener_events(
+    pub(crate) fn report_listener_events(
         &self,
         events: impl IntoIterator<Item = rptadv_peer_support::https::TransportEvent>,
     ) {
@@ -1992,11 +1996,12 @@ impl<R: Runtime> Coordinator<R> {
             access.browser_authority(principal).and_then(|authority| {
                 access::route_authority(&authority, route.target, params, &req.method)?;
                 if rel == "/" && req.method == Method::GET {
-                    browser_permissions = Some((
-                        authority.capabilities(),
-                        authority.permits(access::Permission::AccountAdministration, None),
-                        authority.can_commission(),
-                    ));
+                    browser_permissions = Some(RootAccess {
+                        permissions: authority.capabilities(),
+                        accounts: authority
+                            .permits(access::Permission::AccountAdministration, None),
+                        commissioning: authority.can_commission(),
+                    });
                 }
                 access::browser_actor(&authority).map(Some)
             })
@@ -2147,7 +2152,23 @@ impl<R: Runtime> Coordinator<R> {
             }
             let cache = self.cached.read().expect("management snapshot").clone();
             let operation = matches!(route.target, Target::Operations | Target::Operation);
-            let mut body = if operation {
+            let revision = if operation {
+                ""
+            } else {
+                cache.as_ref().map_or("", |s| s.revision.as_str())
+            };
+            if req.wants_projection() && route.target == Target::OpenApi {
+                return self.api.project(revision, ReadBody::OpenApi).map(Some);
+            }
+            if req.wants_projection() && rel == "/" {
+                return self
+                    .api
+                    .project(revision, ReadBody::Root(browser_permissions))
+                    .map(Some);
+            }
+            let body = if let Some(browser) = browser_permissions {
+                stage::root(&self.api.mount, &self.api.routes, route, Some(&browser))
+            } else if operation {
                 let ledger = self.backend.operation_snapshot()?;
                 if route.target == Target::Operations {
                     ledger.index(&self.api, self.boot)
@@ -2168,31 +2189,12 @@ impl<R: Runtime> Coordinator<R> {
                     page,
                 )?
             };
-            if let Some((permissions, administers_accounts, can_commission)) = browser_permissions {
-                if !can_commission {
-                    body["_links"]
-                        .as_object_mut()
-                        .expect("root HAL links")
-                        .remove("rpt:commissioning");
-                }
-                body["permissions"] = permissions;
-                if !administers_accounts {
-                    let links = body["_links"].as_object_mut().expect("root HAL links");
-                    for relation in [
-                        "rpt:access-users",
-                        "rpt:access-roles",
-                        "rpt:access-role-groups",
-                        "rpt:api-keys",
-                    ] {
-                        links.remove(relation);
-                    }
-                }
+            if req.wants_projection() {
+                return self
+                    .api
+                    .project(revision, ReadBody::Resource(body))
+                    .map(Some);
             }
-            let revision = if operation {
-                ""
-            } else {
-                cache.as_ref().map_or("", |s| s.revision.as_str())
-            };
             Ok(Some(validated_response(
                 req.target.as_str(),
                 revision,
@@ -2262,55 +2264,6 @@ impl<R> Drop for Coordinator<R> {
 }
 
 /// Bind a successful read to the target, selected revision and exact representation.
-fn validated_response(
-    target: &str,
-    revision: &str,
-    body: Value,
-    route: &Route,
-    media: &'static str,
-) -> Response<Vec<u8>> {
-    let tag = validator(target, revision, &body);
-    let mut reply = response(StatusCode::OK, body, Some(route), media);
-    reply
-        .headers_mut()
-        .insert("etag", tag.parse().expect("digest validator"));
-    reply
-}
-
-fn response(
-    status: StatusCode,
-    body: Value,
-    r: Option<&Route>,
-    media: &'static str,
-) -> Response<Vec<u8>> {
-    json_response(status, &body, r, media)
-}
-
-fn json_response(
-    status: StatusCode,
-    body: &impl serde::Serialize,
-    r: Option<&Route>,
-    media: &'static str,
-) -> Response<Vec<u8>> {
-    let mut reply = Response::new(serde_json::to_vec(body).expect("serializable HAL JSON"));
-    *reply.status_mut() = status;
-    let headers = reply.headers_mut();
-    headers.insert("content-type", media.parse().expect("known media"));
-    headers.insert("cache-control", "no-store".parse().expect("cache policy"));
-    if let Some(r) = r {
-        headers.insert(
-            "allow",
-            r.methods.join(", ").parse().expect("known methods"),
-        );
-        if r.methods.contains(&"PATCH") {
-            headers.insert(
-                "accept-patch",
-                "application/json-patch+json".parse().expect("patch media"),
-            );
-        }
-    }
-    reply
-}
 fn error_response(
     api: &Api,
     relative: &str,
@@ -2339,17 +2292,6 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn validator(target: &str, revision: &str, body: &Value) -> String {
-    // Length-prefix arbitrary path, revision and representation for unambiguous digest input.
-    let bytes = serde_json::to_vec(&(target, revision, body)).expect("public validator input");
-    let mut tag = String::with_capacity(66);
-    tag.push('"');
-    for byte in artifact_sha256(&bytes) {
-        write!(tag, "{byte:02x}").expect("string write");
-    }
-    tag.push('"');
-    tag
-}
 fn require(headers: &HeaderMap, tag: &str) -> Result<(), Fault> {
     let values = headers.get_all("if-match");
     if values.iter().next().is_none() {

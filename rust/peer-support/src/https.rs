@@ -1,11 +1,16 @@
 //! Mandatory mTLS loopback transport. Only the host's serialized executor claims requests.
 mod http;
+mod profile;
+pub use profile::TransportProfile;
 #[cfg(test)]
 mod queue_tests;
 #[cfg(test)]
 mod review_tests;
 mod status;
 mod trust;
+pub use self::http::relay::{
+    Presenter, PublicRead, ReadBody, RootAccess, StationIngress, StationListener,
+};
 pub use self::http::{OriginPolicy, canonical_validator};
 pub use status::{
     STATUS_MAX_HZ, STATUS_METER_RATES, StatusMeter, StatusPublisher, StatusResyncReason,
@@ -131,15 +136,21 @@ pub struct AdmittedRequest {
     browser_principal: Option<BrowserPrincipal>,
     api_credential: Option<Zeroizing<String>>,
     status_upgrade: bool,
+    projection: bool,
     reply: oneshot::Sender<CoordinatorReply>,
 }
 
-enum CoordinatorReply {
+enum CoordinatorReply<T = StatusStream> {
     Http(Response<Vec<u8>>),
-    Status(StatusStream),
+    Status(T),
 }
 
 impl AdmittedRequest {
+    /// Whether this ordinary GET was admitted through a frontend with a public renderer.
+    pub fn wants_projection(&self) -> bool {
+        self.projection
+    }
+
     /// Complete once. A client disconnect only discards the response.
     pub fn respond(self, response: Response<Vec<u8>>) {
         let _ = self.reply.send(CoordinatorReply::Http(response));
@@ -173,14 +184,14 @@ impl AdmittedRequest {
 }
 
 struct Snapshot {
-    config: Arc<ServerConfig>,
+    config: Option<Arc<ServerConfig>>,
     trust: Arc<ServiceTrust>,
 }
 impl Snapshot {
     fn new(server: &Arc<SingleCertAndKey>, trust: ServiceTrust) -> Result<Self, TransportError> {
         let trust = Arc::new(trust);
         Ok(Self {
-            config: Arc::new(trust::configure(server.clone(), trust.clone())?),
+            config: Some(Arc::new(trust::configure(server.clone(), trust.clone())?)),
             trust,
         })
     }
@@ -360,6 +371,7 @@ impl Health {
 }
 /// A single dedicated networking thread. Dropping it closes admission and joins every connection.
 pub struct Listener {
+    reactor: tokio::runtime::Handle,
     address: SocketAddr,
     identity: Arc<SingleCertAndKey>,
     state: Shared,
@@ -402,6 +414,7 @@ impl Listener {
         let (stop, stopped) = oneshot::channel();
         let health = Arc::new(Health::default());
         let network_health = health.clone();
+        let reactor = runtime.handle().clone();
         let worker = thread::Builder::new()
             .name("rpt-management".into())
             .spawn(move || {
@@ -417,6 +430,7 @@ impl Listener {
         let inbox = CoordinatorInbox(state.clone());
         Ok((
             Self {
+                reactor,
                 address,
                 identity,
                 state,
@@ -430,6 +444,16 @@ impl Listener {
     /// Take coalesced events and the current listener availability for host logging.
     pub fn take_diagnostics(&self) -> ListenerDiagnostics {
         self.health.take()
+    }
+
+    /// Check that the TLS worker can still schedule work without consulting
+    /// the station, accounts or any network service. Call from outside its thread.
+    pub fn responsive(&self, within: Duration) -> bool {
+        let (sender, answer) = std::sync::mpsc::sync_channel(1);
+        self.reactor.spawn(async move {
+            let _ = sender.send(());
+        });
+        answer.recv_timeout(within).is_ok()
     }
 
     /// Actual local socket address, including a kernel-assigned port.
@@ -537,6 +561,7 @@ struct HttpInput {
     browser_principal: Option<BrowserPrincipal>,
     api_credential: Option<Zeroizing<String>>,
     status_upgrade: bool,
+    projection: bool,
 }
 
 fn enqueue(
@@ -570,6 +595,7 @@ fn enqueue(
         browser_principal: input.browser_principal,
         api_credential: input.api_credential,
         status_upgrade: input.status_upgrade,
+        projection: input.projection,
         reply,
     };
     queue.pending.push_back(Pending {

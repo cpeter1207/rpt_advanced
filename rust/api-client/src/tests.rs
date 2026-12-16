@@ -1,0 +1,194 @@
+use super::*;
+use rptadv_peer_support::https::{PublicRead, ReadBody};
+use serde_json::json;
+
+fn read(body: ReadBody) -> PublicRead {
+    PublicRead {
+        revision: "current".into(),
+        inventory: json!({"mount":"/api/v1","webrtc":false,"preview":false,
+            "voice":false,"access":false,"commissioning":false,"stream_profile":{"mode":"live"}}),
+        body,
+    }
+}
+
+#[test]
+fn inventory_is_reused_only_while_the_full_station_selection_matches() {
+    let cache = Mutex::new(None);
+    let mut public = read(ReadBody::OpenApi).inventory;
+    let current = Inventory::select(&cache, public.clone()).unwrap();
+    let same = Inventory::select(&cache, public.clone()).unwrap();
+    assert!(Arc::ptr_eq(&current, &same));
+    assert!(current.document().unwrap()["paths"]["/commissioning/"].is_null());
+    public["commissioning"] = json!(true);
+    let setup = Inventory::select(&cache, public.clone()).unwrap();
+    assert!(!Arc::ptr_eq(&current, &setup));
+    assert!(setup.document().unwrap()["paths"]["/commissioning/"].is_object());
+    public["stream_profile"]["mode"] = json!("updated");
+    let changed = Inventory::select(&cache, public.clone()).unwrap();
+    assert_eq!(
+        changed.document().unwrap()["x-rptadv-status-stream"]["mode"],
+        "updated"
+    );
+    assert_eq!(
+        setup.document().unwrap()["x-rptadv-status-stream"]["mode"],
+        "live"
+    );
+    public["mount"] = json!("/next");
+    let moved = Inventory::select(&cache, public).unwrap();
+    assert_eq!(moved.selection.mount, "/next");
+    assert!(Inventory::select(&cache, Value::Null).is_err());
+    assert!(Arc::ptr_eq(&cache.lock().unwrap().clone().unwrap(), &moved));
+}
+
+#[test]
+fn only_editable_resources_advertise_patch_and_errors_omit_methods() {
+    let edit = present(
+        "/api/v1/configuration/site/radio/".parse().unwrap(),
+        read(ReadBody::Resource(json!({}))),
+    )
+    .unwrap();
+    assert_eq!(
+        edit.headers()["accept-patch"],
+        "application/json-patch+json"
+    );
+    let error = response(StatusCode::BAD_REQUEST, json!({}), None, "application/json");
+    assert!(!error.headers().contains_key("allow"));
+    assert!(!error.headers().contains_key("accept-patch"));
+}
+
+#[test]
+fn oversized_profile_fails_closed_without_poisoning_the_next_selection() {
+    let path: PathAndQuery = "/api/v1/openapi.json".parse().unwrap();
+    let mut invalid = read(ReadBody::OpenApi);
+    invalid.inventory["stream_profile"] = json!({"padding": "x".repeat(1024 * 1024)});
+    assert_eq!(
+        present(path.clone(), invalid).unwrap_err(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let current = present(path, read(ReadBody::OpenApi)).unwrap();
+    assert_eq!(current.status(), StatusCode::OK);
+}
+
+#[test]
+fn authorized_read_keeps_etag_content_negotiation_and_input_target() {
+    let target = "/api/v1/health/";
+    let body = json!({"status":{"ready":true}});
+    let rendered = present(
+        target.parse().unwrap(),
+        read(ReadBody::Resource(body.clone())),
+    )
+    .unwrap();
+    assert_eq!(
+        rendered.headers()["etag"],
+        validator(target, "current", &body)
+    );
+    assert_ne!(
+        rendered.headers()["etag"],
+        validator(target, "previous", &body)
+    );
+    assert_eq!(rendered.headers()["content-type"], "application/hal+json");
+    assert_eq!(rendered.headers()["allow"], "GET");
+    assert_eq!(rendered.headers()["cache-control"], "no-store");
+    let local = validated_response(
+        target,
+        "current",
+        body.clone(),
+        &Inventory::select(&Mutex::new(None), read(ReadBody::OpenApi).inventory)
+            .unwrap()
+            .routes["/health/"],
+        "application/hal+json",
+    );
+    assert_eq!(local.headers(), rendered.headers());
+    assert_eq!(local.body(), rendered.body());
+    assert_eq!(
+        serde_json::from_slice::<Value>(rendered.body()).unwrap(),
+        body
+    );
+}
+
+#[test]
+fn openapi_is_generated_from_owner_selection_and_never_from_client_fields() {
+    let target = "/api/v1/openapi.json";
+    let response = present(target.parse().unwrap(), read(ReadBody::OpenApi)).unwrap();
+    let body: Value = serde_json::from_slice(response.body()).unwrap();
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(body["x-rptadv-status-stream"]["mode"], "live");
+    assert!(body["paths"]["/commissioning/"].is_null());
+    assert_eq!(
+        response.headers()["etag"],
+        validator(target, "current", &body)
+    );
+    for (path, kind) in [
+        (target, ReadBody::Resource(json!({}))),
+        ("/api/v1/health/", ReadBody::OpenApi),
+        ("/api/v1/commissioning/", ReadBody::Resource(json!({}))),
+        ("/unrelated/", ReadBody::Resource(json!({}))),
+    ] {
+        assert_eq!(
+            present(path.parse().unwrap(), read(kind)).unwrap_err(),
+            StatusCode::BAD_GATEWAY
+        );
+    }
+    let mut malformed = read(ReadBody::OpenApi);
+    malformed.inventory = json!({"mount":"/api/v1"});
+    assert_eq!(
+        present(target.parse().unwrap(), malformed).unwrap_err(),
+        StatusCode::BAD_GATEWAY
+    );
+}
+
+#[test]
+fn discovery_uses_the_admitted_permissions_for_each_request() {
+    let root = |accounts, commissioning| {
+        let mut input = read(ReadBody::Root(Some(RootAccess {
+            permissions: json!(["read"]),
+            accounts,
+            commissioning,
+        })));
+        input.inventory["access"] = json!(true);
+        input.inventory["commissioning"] = json!(true);
+        let response = present("/api/v1/".parse().unwrap(), input).unwrap();
+        let body: Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(body["permissions"], json!(["read"]));
+        assert_eq!(body["_links"]["self"]["href"], "/api/v1/");
+        assert_eq!(body["_links"]["rpt:health"]["href"], "/api/v1/health/");
+        assert_eq!(body["_links"]["rpt:access-users"].is_object(), accounts);
+        assert_eq!(
+            body["_links"]["rpt:commissioning"].is_object(),
+            commissioning
+        );
+        assert!(body["_links"]["rpt:voice-messaging"].is_null());
+        response.headers()["etag"].to_owned()
+    };
+    let full = root(true, true);
+    let restricted = root(false, false);
+    assert_ne!(full, restricted);
+    assert_ne!(root(true, false), root(false, true));
+    assert_eq!(root(true, true), full);
+
+    let default = || read(ReadBody::Root(None));
+    let response = present("/api/v1/".parse().unwrap(), default()).unwrap();
+    let body: Value = serde_json::from_slice(response.body()).unwrap();
+    assert!(body.get("permissions").is_none());
+    assert!(body["_links"]["rpt:access-users"].is_null());
+    assert_eq!(
+        present("/api/v1/health/".parse().unwrap(), default()).unwrap_err(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(
+        present("/api/v1/status/".parse().unwrap(), default()).unwrap_err(),
+        StatusCode::BAD_GATEWAY
+    );
+}
+
+#[test]
+fn relation_discovery_rejects_unknown_relations_and_preserves_registered_aliases() {
+    let routes = rptadv_controller_routes::routes::inventory_with_voice(true, false, false, false);
+    for name in ["status", "warning-macro", "close"] {
+        let definition = relation(&routes, Some(name)).unwrap();
+        assert_eq!(definition["relation"], name);
+    }
+    for name in [None, Some("not-a-controller-relation")] {
+        assert!(matches!(relation(&routes, name), Err(Fault::Missing)));
+    }
+}

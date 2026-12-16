@@ -96,6 +96,12 @@ Maintenance never copies delivered key material or marks a runtime active.
 
 ## Controller status publication
 
+The standalone service can delegate HTTPS, WebSocket connections and
+public discovery to an independent API service. The station retains
+status capture, authorization, accepted WebRTC media and operation
+receipts. [ADR 0050](decisions/0050-standalone-api-listener.md) describes
+the per-connection station channel, limits and rollback procedure.
+
 The standalone station can answer a root worker's readiness check on a
 private Unix stream independently of the HTTP request queue. Both probes
 use the same live revision and readiness projection. The opt-in listener

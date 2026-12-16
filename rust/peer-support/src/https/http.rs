@@ -20,10 +20,11 @@ use zeroize::Zeroizing;
 
 use super::{
     BrowserPrincipal, CONNECTIONS, Chain, CoordinatorReply, HANDSHAKES, HttpInput, RequestBody,
-    ServiceId, ServiceTrust, Shared, StatusStream, TransportError, dispatch, status,
+    ServiceId, ServiceTrust, Shared, TransportError, dispatch, status,
 };
 
 mod compression;
+pub(super) mod relay;
 pub use compression::canonical_validator;
 
 const HEADERS: usize = 64;
@@ -43,6 +44,8 @@ const SHUTDOWN_TIME: Duration = Duration::from_secs(3);
 pub struct OriginPolicy {
     hosts: Vec<Authority>,
     origins: Vec<HeaderValue>,
+    station: Option<(std::path::PathBuf, u32)>,
+    presenter: Option<relay::Presenter>,
 }
 impl OriginPolicy {
     /// Configure exact authorities and origins. An absent Origin is valid for a direct CLI.
@@ -75,7 +78,25 @@ impl OriginPolicy {
                 HeaderValue::from_str(&origin).map_err(|_| TransportError::Policy)
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { hosts, origins })
+        Ok(Self {
+            hosts,
+            origins,
+            station: None,
+            presenter: None,
+        })
+    }
+
+    /// Route admitted operations to a UID-verified station. There is no
+    /// local fallback if the station is unavailable or a reply is lost.
+    pub fn with_station(mut self, path: std::path::PathBuf, uid: u32) -> Self {
+        self.station = Some((path, uid));
+        self
+    }
+
+    /// Render public representations only after successful station authorization.
+    pub fn with_presenter(mut self, presenter: relay::Presenter) -> Self {
+        self.presenter = Some(presenter);
+        self
     }
 
     fn check(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -244,6 +265,29 @@ fn media(method: &Method, headers: &HeaderMap) -> Result<bool, StatusCode> {
     Ok(true)
 }
 
+const FORWARDED: [HeaderName; 4] = [
+    header::ACCEPT,
+    header::CONTENT_TYPE,
+    header::IF_MATCH,
+    header::IF_NONE_MATCH,
+];
+
+fn body_limits(
+    method: &Method,
+    target: &PathAndQuery,
+    headers: &HeaderMap,
+) -> Result<(usize, Duration), StatusCode> {
+    let allowed = media(method, headers)?;
+    Ok(if !allowed {
+        (0, BODY_TIME)
+    } else if method == Method::POST && target.path().ends_with("/voice-messaging/announcements/") {
+        // 45 seconds of 48 kHz mono S16LE takes 5,760,000 bytes in base64.
+        (ANNOUNCEMENT_BODY_BYTES, ANNOUNCEMENT_BODY_TIME)
+    } else {
+        (BODY_BYTES, BODY_TIME)
+    })
+}
+
 async fn read_body(mut input: Incoming, cap: usize) -> Result<RequestBody, StatusCode> {
     let error = if cap != 0 {
         StatusCode::PAYLOAD_TOO_LARGE
@@ -277,7 +321,7 @@ struct Upgrade {
     compressed: bool,
     offer: hyper::upgrade::OnUpgrade,
     actor: ServiceId,
-    stream: StatusStream,
+    stream: status::Feed,
 }
 
 pub(super) struct Connection {
@@ -286,6 +330,7 @@ pub(super) struct Connection {
     chain: Chain,
     proof: super::ConnectionProof,
     upgrade: Mutex<Option<Upgrade>>,
+    station: tokio::sync::Mutex<Option<relay::Peer>>,
 }
 
 impl Connection {
@@ -304,6 +349,7 @@ impl Connection {
             chain,
             proof: owner.0.clone(),
             upgrade: Mutex::new(None),
+            station: tokio::sync::Mutex::new(None),
         });
         serve(connection).await;
     }
@@ -338,17 +384,7 @@ impl Connection {
         } else {
             browser_principal(request.headers(), &trust, &self.chain)?
         };
-        let allowed = media(request.method(), request.headers())?;
-        let (body_cap, body_time) = if !allowed {
-            (0, BODY_TIME)
-        } else if request.method() == Method::POST
-            && target.path().ends_with("/voice-messaging/announcements/")
-        {
-            // 45 seconds of 48 kHz mono S16LE takes 5,760,000 bytes in base64.
-            (ANNOUNCEMENT_BODY_BYTES, ANNOUNCEMENT_BODY_TIME)
-        } else {
-            (BODY_BYTES, BODY_TIME)
-        };
+        let (body_cap, body_time) = body_limits(request.method(), &target, request.headers())?;
         let gzip = compression::accepts_gzip(request.headers());
         let upgrade = status::accept_key(
             target.path(),
@@ -359,12 +395,7 @@ impl Connection {
         .map(|key| (key, hyper::upgrade::on(&mut request)));
         let (parts, body) = request.into_parts();
         let mut headers = HeaderMap::new();
-        for name in [
-            header::ACCEPT,
-            header::CONTENT_TYPE,
-            header::IF_MATCH,
-            header::IF_NONE_MATCH,
-        ] {
+        for name in FORWARDED {
             for value in parts.headers.get_all(&name) {
                 let value = if name == header::IF_MATCH || name == header::IF_NONE_MATCH {
                     compression::canonical_validators(value)
@@ -377,21 +408,33 @@ impl Connection {
         let body = timeout(body_time, read_body(body, body_cap))
             .await
             .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
-        let reply = dispatch(
-            self.state.clone(),
-            self.chain.clone(),
-            (actor.clone(), self.proof.clone()),
-            HttpInput {
-                method: parts.method,
-                target,
-                headers,
-                body,
-                browser_principal,
-                api_credential,
-                status_upgrade: upgrade.is_some(),
-            },
-        )
-        .await;
+        let input = HttpInput {
+            method: parts.method,
+            target,
+            headers,
+            body,
+            browser_principal,
+            api_credential,
+            status_upgrade: upgrade.is_some(),
+            projection: false,
+        };
+        let reply = if let Some((path, uid)) = &self.policy.station {
+            self.forward(path, *uid, input).await?
+        } else {
+            match dispatch(
+                self.state.clone(),
+                self.chain.clone(),
+                (actor.clone(), self.proof.clone()),
+                input,
+            )
+            .await
+            {
+                CoordinatorReply::Http(response) => CoordinatorReply::Http(response),
+                CoordinatorReply::Status(stream) => {
+                    CoordinatorReply::Status(status::Feed::from(stream))
+                }
+            }
+        };
         match reply {
             CoordinatorReply::Http(reply) => Ok(encode(compression::apply(reply, gzip))),
             CoordinatorReply::Status(stream) => {
@@ -407,6 +450,39 @@ impl Connection {
                 });
                 Ok(status::switch(key))
             }
+        }
+    }
+
+    async fn forward(
+        &self,
+        path: &std::path::Path,
+        uid: u32,
+        input: HttpInput,
+    ) -> Result<CoordinatorReply<status::Feed>, StatusCode> {
+        let mut slot = self.station.lock().await;
+        // Own the socket while an exchange is outstanding. Cancellation or a
+        // partial reply discards it rather than presenting a stale response.
+        let mut peer = match slot.take() {
+            Some(peer) => peer,
+            None => timeout(HANDSHAKE_TIME, async {
+                let stream = tokio::net::UnixStream::connect(path).await?;
+                relay::Peer::connect(stream, uid, &self.chain).await
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        };
+        match peer
+            .call(input, self.policy.presenter)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+        {
+            CoordinatorReply::Http(response) => {
+                *slot = Some(peer);
+                Ok(CoordinatorReply::Http(response))
+            }
+            CoordinatorReply::Status(()) => Ok(CoordinatorReply::Status(peer.subscribe())),
         }
     }
 
@@ -540,7 +616,7 @@ pub(super) async fn serve(
                 };
                 let Ok(http_slot) = http_slots.clone().try_acquire_owned() else { continue; };
                 let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue; };
-                let config = state.lock().expect("management state").snapshot.as_ref().map(|s| s.config.clone());
+                let config = state.lock().expect("management state").snapshot.as_ref().and_then(|s| s.config.clone());
                 let Some(config) = config else { break; };
                 let state = state.clone();
                 let policy = policy.clone();

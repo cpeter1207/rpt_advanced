@@ -116,7 +116,7 @@ pub(super) fn switch(
 }
 
 /// Reason a subscriber needs a new capture.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, serde::Deserialize)]
 pub enum StatusResyncReason {
     /// A producer lost a state edge.
     ProducerLoss,
@@ -676,10 +676,159 @@ async fn close_if_unauthorized(
     true
 }
 
+// Only the API side owns WebSocket framing, compression, heartbeats and
+// per-client reauthorization. The station publishes one bounded ordered cut.
+use super::http::relay::Link;
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Packet {
+    frame: String,
+    reason: Option<StatusResyncReason>,
+}
+
+pub(super) enum Feed {
+    Local(StatusStream),
+    Remote(tokio::sync::mpsc::Receiver<Packet>),
+}
+
+impl From<StatusStream> for Feed {
+    fn from(stream: StatusStream) -> Self {
+        Self::Local(stream)
+    }
+}
+
+impl Feed {
+    pub(super) fn remote(mut link: Link) -> Self {
+        let (writer, reader) = tokio::sync::mpsc::channel(1);
+        // read_exact is not cancellation-safe. Keep a single reader across
+        // heartbeat and authorization ticks, stopping when the upgrade dies.
+        tokio::spawn(async move {
+            loop {
+                let bytes = tokio::select! {
+                    _ = writer.closed() => break,
+                    result = link.receive_bytes() => result,
+                };
+                let Ok(bytes) = bytes else { break };
+                let Ok(packet) = serde_json::from_slice::<Packet>(&bytes) else {
+                    break;
+                };
+                if packet.frame.len() > DATA_BYTES || writer.send(packet).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self::Remote(reader)
+    }
+
+    pub(super) async fn frame(&mut self, seq: u64) -> Option<Frame> {
+        match self {
+            Self::Remote(reader) => reader.recv().await.map(|packet| Frame {
+                message: Message::text(packet.frame),
+                reason: packet.reason,
+                meter: None,
+            }),
+            Self::Local(stream) => {
+                let outgoing = stream.next(seq == 1).await;
+                if matches!(outgoing, Outgoing::Closed) {
+                    return None;
+                }
+                let encoded = outgoing.encode(&stream.boot_id, seq);
+                let meter = match &outgoing {
+                    Outgoing::Meters(batch, _) => Some((
+                        batch.clone(),
+                        encoded.as_ref().map_or(0, |(_, count)| *count),
+                    )),
+                    _ => None,
+                };
+                let (message, reason) = match encoded {
+                    Some((message, _)) => {
+                        let reason = match outgoing {
+                            Outgoing::Resync(reason) => Some(reason),
+                            _ => None,
+                        };
+                        (message, reason)
+                    }
+                    None => {
+                        let reason = StatusResyncReason::ProducerLoss;
+                        let (message, _) = Outgoing::Resync(reason)
+                            .encode(&stream.boot_id, seq)
+                            .expect("bounded resync envelope");
+                        (message, Some(reason))
+                    }
+                };
+                Some(Frame {
+                    message,
+                    reason,
+                    meter,
+                })
+            }
+        }
+    }
+
+    // Authorization can observe a newer capture after encoding. Commit the
+    // chunk only at the owning stream's final write boundary.
+    fn current(&mut self, frame: &Frame) -> bool {
+        match (self, &frame.meter) {
+            (Self::Local(stream), Some((batch, count))) => stream.admit_meter_chunk(batch, *count),
+            _ => true,
+        }
+    }
+}
+
+pub(super) struct Frame {
+    pub(super) message: Message,
+    pub(super) reason: Option<StatusResyncReason>,
+    meter: Option<(MeterBatch, usize)>,
+}
+
+pub(super) async fn publish(stream: StatusStream, mut link: Link) -> io::Result<()> {
+    let mut stream = Feed::Local(stream);
+    let mut seq = 1u64;
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = link.interrupted() => return Ok(()),
+            frame = stream.frame(seq) => frame,
+        };
+        let Some(frame) = frame else { return Ok(()) };
+        if !stream.send_frame(frame, &mut link, &mut seq).await? {
+            return Ok(());
+        }
+    }
+}
+
+impl Feed {
+    // Don't advance the sequence for a measurement superseded while encoding.
+    async fn send_frame(
+        &mut self,
+        frame: Frame,
+        link: &mut Link,
+        seq: &mut u64,
+    ) -> io::Result<bool> {
+        if !self.current(&frame) {
+            return Ok(true);
+        }
+        let Frame {
+            message, reason, ..
+        } = frame;
+        let packet = Packet {
+            frame: message
+                .into_text()
+                .expect("serialized status text")
+                .to_string(),
+            reason,
+        };
+        timeout(WRITE_TIME, link.send(&packet)).await??;
+        *seq = seq.saturating_add(1);
+        Ok(reason.is_none())
+    }
+}
+
 /// Keep the socket and subscription on the exact TLS listener connection owner.
 pub(super) async fn run(
     upgraded: upgrade::OnUpgrade,
-    stream: StatusStream,
+    stream: impl Into<Feed>,
     compressed: bool,
     authorization: impl FnMut() -> Authorization,
     stop: watch::Receiver<bool>,
@@ -700,12 +849,13 @@ pub(super) async fn run(
 
 async fn stream_status(
     mut socket: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
-    mut stream: StatusStream,
+    stream: impl Into<Feed>,
     compressed: bool,
     mut authorization: impl FnMut() -> Authorization,
     mut stop: watch::Receiver<bool>,
     idle_period: Duration,
 ) {
+    let mut stream = stream.into();
     let mut encoder = compressed.then(compression::Encoder::new);
     let mut policy = tokio::time::interval(Duration::from_secs(1));
     let mut idle = Instant::now() + idle_period;
@@ -770,35 +920,16 @@ async fn stream_status(
                     idle = Instant::now() + idle_period;
                 }
             }
-            outgoing = stream.next(seq == 1) => {
-                if matches!(outgoing, Outgoing::Closed) {
+            frame = stream.frame(seq) => {
+                let Some(frame) = frame else {
                     close(&mut socket, CloseCode::Away, "publisher_stopped").await;
                     break;
-                }
-                let encoded = outgoing.encode(&stream.boot_id, seq);
+                };
                 if close_if_unauthorized(&mut socket, authorization()).await {
                     break;
                 }
-                if let Outgoing::Meters(batch, _) = &outgoing
-                    && !stream.admit_meter_chunk(batch, encoded.as_ref().map_or(0, |(_, count)| *count))
-                {
-                    continue;
-                }
-                let (message, resync) = match encoded {
-                    Some((message, _)) => {
-                        let reason = match outgoing {
-                            Outgoing::Resync(reason) => Some(reason),
-                            _ => None,
-                        };
-                        (message, reason)
-                    }
-                    None => {
-                        let reason = StatusResyncReason::ProducerLoss;
-                        let (message, _) = Outgoing::Resync(reason).encode(&stream.boot_id, seq)
-                            .expect("bounded resync envelope");
-                        (message, Some(reason))
-                    }
-                };
+                if !stream.current(&frame) { continue; }
+                let Frame {message,reason:resync,..} = frame;
                 let message = match &mut encoder {
                     Some(encoder) => encoder.encode(message),
                     None => message,
@@ -944,8 +1075,16 @@ mod tests {
         let (_stop, stopping) = watch::channel(false);
         let published = Cell::new(false);
         let superseded = Cell::new(false);
+        // Both the initial interval tick and the opening snapshot authorize.
+        // Wait for both to avoid superseding the sample before encoding it.
+        let initial_checks = Cell::new(0);
+        let ready = tokio::sync::Notify::new();
         let recent = json!({"level":-20});
         let authorize = || {
+            initial_checks.set(initial_checks.get() + 1);
+            if initial_checks.get() == 2 {
+                ready.notify_one();
+            }
             if published.get() && !superseded.replace(true) {
                 publisher.meters(&[reading("rx", recent.clone())]);
             }
@@ -956,6 +1095,7 @@ mod tests {
             let value: Value = serde_json::from_str(snapshot.to_text().unwrap()).unwrap();
             assert_eq!(value["type"], "snapshot");
 
+            ready.notified().await;
             publisher.meters(&[reading("rx", json!({"level":-40}))]);
             published.set(true);
             let meter = peer.next().await.unwrap().unwrap();
@@ -1407,5 +1547,108 @@ mod tests {
                     | (None, Outgoing::Closed)
             ));
         }
+    }
+
+    async fn links() -> (Link, Link) {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let uid = rptadv_station_ipc::service_uid();
+        let (a, b) = tokio::join!(Link::negotiate(a, uid), Link::connect(b, uid, None));
+        (a.unwrap(), b.unwrap())
+    }
+
+    #[tokio::test]
+    async fn remote_status_retires_on_bad_packet_or_lost_station() {
+        for invalid in [
+            json!({"unexpected": true}),
+            json!({"frame":"x".repeat(DATA_BYTES+1)}),
+        ] {
+            let (mut station, peer) = links().await;
+            let mut feed = Feed::remote(peer);
+            station.send(&invalid).await.unwrap();
+            assert!(feed.frame(1).await.is_none());
+        }
+        let (station, peer) = links().await;
+        let mut feed = Feed::remote(peer);
+        drop(station);
+        assert!(feed.frame(1).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_status_delivers_one_last_resync_or_closes_on_publisher_loss() {
+        for resync in [true, false] {
+            let (station, peer) = links().await;
+            let (publisher, stream) =
+                StatusStream::new("boot".into(), vec![json!({"cut":1})], None);
+            let mut feed = Feed::remote(peer);
+            let server = tokio::spawn(publish(stream, station));
+            assert!(
+                feed.frame(1)
+                    .await
+                    .unwrap()
+                    .message
+                    .to_text()
+                    .unwrap()
+                    .contains("snapshot")
+            );
+            if resync {
+                publisher.resync(StatusResyncReason::StateOverflow);
+                assert!(matches!(
+                    feed.frame(2).await.unwrap().reason,
+                    Some(StatusResyncReason::StateOverflow)
+                ));
+            }
+            drop(publisher);
+            server.await.unwrap().unwrap();
+            assert!(feed.frame(3).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_latest_encoded_measurement_crosses_the_station_socket() {
+        let (mut station, mut peer) = links().await;
+        let (publisher, stream) = StatusStream::new("boot".into(), vec![], Some(15));
+        let mut feed = Feed::Local(stream);
+        let mut seq = 2;
+        publisher.meters(&[reading("rx", json!({"level":-40}))]);
+        let stale = feed.frame(seq).await.unwrap();
+        publisher.meters(&[reading("rx", json!({"level":-20}))]);
+        assert!(
+            feed.send_frame(stale, &mut station, &mut seq)
+                .await
+                .unwrap()
+        );
+        assert_eq!(seq, 2);
+        let newest = feed.frame(seq).await.unwrap();
+        assert!(
+            feed.send_frame(newest, &mut station, &mut seq)
+                .await
+                .unwrap()
+        );
+        let packet: Packet = serde_json::from_slice(&peer.receive_bytes().await.unwrap()).unwrap();
+        let data: Value = serde_json::from_str(&packet.frame).unwrap();
+        assert_eq!(data["seq"], "2");
+        assert_eq!(data["data"], json!([{"level":-20}]));
+    }
+
+    #[tokio::test]
+    async fn subscriber_loss_releases_a_reader_waiting_for_output_capacity() {
+        let (mut station, peer) = links().await;
+        let feed = Feed::remote(peer);
+        for _ in 0..2 {
+            station
+                .send(&Packet {
+                    frame: "{}".into(),
+                    reason: None,
+                })
+                .await
+                .unwrap();
+        }
+        // On this single-threaded runtime the reader runs until its second
+        // send has to wait for the first buffered frame to be consumed.
+        tokio::task::yield_now().await;
+        drop(feed);
+        timeout(Duration::from_secs(1), station.interrupted())
+            .await
+            .unwrap();
     }
 }

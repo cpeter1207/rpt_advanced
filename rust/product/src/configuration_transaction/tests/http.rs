@@ -2065,6 +2065,11 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             )
             .env("RPTADV_HAL_TEST_CHILD", "1");
         let case = std::env::var("RPTADV_HAL_REVIEW_CASE");
+        if case.as_deref() == Ok("managed-external-api") {
+            child
+                .env("RPT_ADVANCED_EXTERNAL_API", "1")
+                .env("RUNTIME_DIRECTORY", "/run/rpt-advanced");
+        }
         if matches!(
             case.as_deref(),
             Ok("standalone-managed-phone-dial"

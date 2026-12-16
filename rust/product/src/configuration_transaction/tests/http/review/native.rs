@@ -3074,6 +3074,69 @@ pub(super) fn inspection_after_reconciliation(scenario: &Scenario<'_>) {
     assert_eq!(readback(), confirmed);
 }
 
+/// Restart just the TLS frontend. The station receives only client trust material.
+pub(super) fn external_api(scenario: &Scenario<'_>) {
+    use rptadv_peer_support::https::TransportProfile;
+    use rptadv_station_ipc::service_uid;
+    let (mut document, address) = provisioning(scenario);
+    let bytes = serde_json::to_vec(&document).unwrap();
+    let tls = TransportProfile::decode(&bytes).unwrap();
+    document["server_key"] = json!("not-delivered-to-station");
+    let station = serde_json::to_vec(&document).unwrap();
+    assert_eq!(managed_check(&station, None), 0);
+    let socket = scenario.client.pki.join("api.sock");
+    let mut poll = crate::lifecycle::bootstrap::private_poll(&station, &socket);
+    let app = Coordinator::with_profile_inputs(
+        scenario.fixture.managed_store().unwrap(),
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        Arc::new(RuntimeFixture::default()),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    let stopping = AtomicBool::new(false);
+    thread::scope(|s| {
+        let running = &stopping;
+        s.spawn(move || {
+            while !running.load(Ordering::Acquire) {
+                if !poll(&app) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let _stop = Stop(&stopping);
+        let client = Client {
+            pki: scenario.client.pki,
+            port: address.port(),
+            proxy: None,
+        };
+        let mut prior = None;
+        for _ in 0..2 {
+            let (identity, trust, policy) = tls.transport().unwrap();
+            let (_frontend, _unused) = Listener::start(
+                address,
+                identity,
+                trust,
+                policy
+                    .with_station(socket.clone(), service_uid())
+                    .with_presenter(rptadv_controller_api_client::present),
+            )
+            .unwrap();
+            let health = client.get("/api/v1/health/");
+            assert_eq!(health.code, 200);
+            let revision = health.body["status"]["desired_revision"].as_str().unwrap();
+            if let Some(expected) = prior.replace(revision.to_owned()) {
+                assert_eq!(revision, expected);
+            }
+            assert_eq!(client.get("/api/v1/").code, 200);
+            let spec = client.get("/api/v1/openapi.json");
+            assert_eq!(spec.code, 200);
+            assert!(spec.body["paths"]["/health/"]["get"].is_object());
+        }
+    });
+    assert!(!socket.exists());
+}
+
 /// Exercise the public management descriptor and a real, separately authenticated listener.
 pub(super) fn bootstrap(scenario: &Scenario<'_>) {
     let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());

@@ -741,6 +741,61 @@ async fn receive_only(
         "receiver RTP and authenticated HAL meter did not share the in-band anchor",
     );
 
+    // A separate-process fixture can interrupt only the HTTP owner while the
+    // same authenticated ICE binding keeps receiving the station's marker.
+    if let Some(directory) = std::env::var_os("RPTADV_TEST_API_RESTART") {
+        let directory = PathBuf::from(directory);
+        let reference = anchor.as_ref().unwrap();
+        fs::write(directory.join("restart"), b"").unwrap();
+        let mut packets = 0;
+        let mut during = 0;
+        let mut after = 0;
+        let mut previous = None;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match driver.next_event().await.unwrap() {
+                    Event::RtpPacket(packet) => {
+                        assert_eq!(packet.header.payload_type, opus_pt);
+                        assert_eq!(*packet.header.ssrc, reference.ssrc);
+                        let result = decode
+                            .decode(&packet.payload, &mut pcm, &mut spans)
+                            .unwrap();
+                        assert_eq!(result.frames, PACKET_FRAMES as usize);
+                        let timestamp = packet.time.numer();
+                        if let Some(last) = previous {
+                            assert_eq!(timestamp, last + u64::from(PACKET_FRAMES));
+                        }
+                        previous = Some(timestamp);
+                        packets += 1;
+                        if marker(&pcm[..result.frames], 1000.0, 48_000.0) {
+                            if directory.join("restarted").exists() {
+                                after += 1;
+                                if after >= 5 {
+                                    break;
+                                }
+                            } else if directory.join("down").exists() {
+                                during += 1;
+                            }
+                        }
+                    }
+                    Event::Closed => panic!("media ended with the API"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("API must resume while the station keeps sending audio");
+        assert!(during >= 10);
+        assert_eq!(
+            browser(client, "GET", &browser_peer.session, None).body["phase"],
+            "active"
+        );
+        assert_eq!(fs::read(ptt).unwrap(), idle_trace);
+        eprintln!(
+            "Continuous WebRTC binding across API restart, {packets} consecutive packets, {during} marker packets during loss, {after} after recovery"
+        );
+    }
+
     let status_root_url = href(&client.get("/api/v1/").body, "rpt:status").to_owned();
     let status_root = client.get(&status_root_url);
     let stream = href(&status_root.body, "rpt:status-stream");

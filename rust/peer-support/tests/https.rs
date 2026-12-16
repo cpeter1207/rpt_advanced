@@ -1584,3 +1584,92 @@ fn admitted_requests_share_only_their_own_live_tls_connection() {
     assert!(!initial.is_alive() && !renewed.is_alive());
     assert!(other.is_alive());
 }
+
+#[test]
+fn frontend_restart_reopens_control_and_status_at_the_same_station() {
+    use rptadv_peer_support::https::{PublicRead, ReadBody, Response, StationIngress};
+    use rptadv_station_ipc::service_uid;
+    let pki = Pki::new();
+    let path = pki.0.join("api.sock");
+    let uid = service_uid();
+    let trust = || pki.trust("client", &[("cli", "cli")]);
+    let (worker, mut station) = StationIngress::bind(&path, uid, Arc::new(trust())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o660);
+    assert!(StationIngress::bind(&path, uid, Arc::new(trust())).is_err());
+    assert!(!worker.take_diagnostics().accept_unavailable());
+    let start = |uid| {
+        Listener::start(
+            "127.0.0.1:0".parse().unwrap(),
+            ServerIdentity::new(vec![pki.cert("server")], pki.key("server")),
+            trust(),
+            OriginPolicy::new(vec!["localhost".into()], vec![])
+                .unwrap()
+                .with_station(path.clone(), uid)
+                .with_presenter(|target, read| {
+                    assert_eq!(target.as_str(), "/health");
+                    assert_eq!(read.revision, "first");
+                    assert_eq!(read.inventory, json!({"mount":"/"}));
+                    assert!(
+                        matches!(read.body, ReadBody::Resource(body) if body==json!({"valid":true}))
+                    );
+                    Ok(Response::builder().status(204).body(Vec::new()).unwrap())
+                }),
+        )
+        .unwrap()
+    };
+    let client = pki.client("backend", Some("cli"));
+    for _ in 0..2 {
+        let (api, mut local) = start(uid);
+        assert!(api.responsive(Duration::from_secs(1)));
+        let mut command = connect(api.local_addr(), client.clone(), "localhost");
+        let mut subscription = connect(api.local_addr(), client.clone(), "localhost");
+        send_status(&mut subscription, "localhost", "");
+        let admitted = claim(&mut station);
+        assert!(admitted.is_status_upgrade());
+        assert!(!admitted.wants_projection());
+        let (publisher, stream) =
+            StatusStream::new("same-station".into(), vec![json!({"complete":true})], None);
+        admitted.respond_status_stream(stream);
+        let mut websocket = status_socket(subscription);
+        assert_eq!(status_frame(&mut websocket)["type"], "snapshot");
+        let mut connection = None;
+        for n in 0..2 {
+            send(&mut command, GET).unwrap();
+            let request = claim(&mut station);
+            assert_eq!(request.actor.as_str(), "cli");
+            if let Some(last) = &connection {
+                assert!(request.connection.same_connection(last));
+            }
+            connection = Some(request.connection.clone());
+            assert!(request.wants_projection());
+            if n == 0 {
+                request.respond(
+                    PublicRead {
+                        revision: "first".to_owned(),
+                        inventory: json!({"mount":"/"}),
+                        body: ReadBody::Resource(json!({"valid":true})),
+                    }
+                    .into_response(),
+                );
+            } else {
+                request.respond(Response::builder().status(204).body(Vec::new()).unwrap());
+            }
+            assert_eq!(status(&mut command).unwrap(), 204);
+        }
+        assert!(local.try_recv().is_none());
+        drop(api);
+        let limit = Instant::now() + Duration::from_secs(2);
+        while publisher.is_open() || connection.as_ref().unwrap().is_alive() {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+    let (api, _inbox) = start(uid ^ 1);
+    let mut client = connect(api.local_addr(), client, "localhost");
+    send(&mut client, GET).unwrap();
+    assert_eq!(status(&mut client).unwrap(), 503);
+    assert!(station.try_recv().is_none());
+    drop(worker);
+    assert!(!path.exists());
+}

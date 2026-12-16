@@ -6,13 +6,17 @@ use rpt_advanced_core::{
     },
     management::routes::{self, Parameters, Presence, Route, Target, View},
 };
+use rptadv_controller_routes::schema::Description;
+use rptadv_peer_support::https::{PublicRead, ReadBody, Response};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 pub(super) struct Api {
     pub mount: String,
     pub routes: BTreeMap<String, Route>,
-    openapi: Value,
+    description: Description,
+    openapi: OnceLock<Result<Value, Fault>>,
 }
 
 pub(super) fn binding_id(s: &Snapshot, r: &Route, p: Parameters<'_>) -> Option<Id> {
@@ -92,12 +96,26 @@ impl Api {
             stream_profile: super::status::profile(true)?,
         };
         let routes = description.routes();
-        let openapi = super::stage::describe(&description)?;
         Ok(Self {
-            mount: description.mount,
+            mount: description.mount.clone(),
             routes,
-            openapi,
+            description,
+            openapi: OnceLock::new(),
         })
+    }
+
+    /// Only redacted reads and the station-selected inventory are sent for public rendering.
+    pub(super) fn project(
+        &self,
+        revision: &str,
+        body: ReadBody,
+    ) -> Result<Response<Vec<u8>>, Fault> {
+        Ok(PublicRead {
+            inventory: serde_json::to_value(&self.description).map_err(|_| Fault::Unavailable)?,
+            revision: revision.to_owned(),
+            body,
+        }
+        .into_response())
     }
 
     pub fn lookup<'a, 'b>(&'a self, path: &'b str) -> Result<(&'a Route, Parameters<'b>), Fault> {
@@ -105,7 +123,7 @@ impl Api {
     }
 
     pub(super) fn href(&self, path: &str) -> Value {
-        json!({"href":format!("{}{path}",self.mount)})
+        super::stage::href(&self.mount, path)
     }
 
     fn authoring_href(&self, b: Binding, s: &Snapshot) -> Result<String, Fault> {
@@ -161,8 +179,7 @@ impl Api {
         ))
     }
     pub fn links(&self, path: &str, profile: &str) -> Value {
-        json!({"self":self.href(path),"profile":self.href(&format!("/profiles/{profile}/")),
-            "curies":[{"name":"rpt","href":format!("{}/rels/{{rel}}/",self.mount),"templated":true}]})
+        super::stage::links(&self.mount, path, profile)
     }
 
     fn link_status_views(&self, links: &mut Value, query: &str) {
@@ -203,7 +220,12 @@ impl Api {
             links["rpt:preview"] = self.href(&format!("{relative}preview/"));
         }
         match r.target {
-            Target::OpenApi => return Ok(self.openapi.clone()),
+            Target::OpenApi => {
+                return self
+                    .openapi
+                    .get_or_init(|| super::stage::describe(&self.description))
+                    .clone();
+            }
             Target::Schema | Target::Profile => {
                 let name = p.name.ok_or(Fault::Missing)?;
                 if r.target == Target::Schema && name == "json-patch" {
@@ -255,86 +277,9 @@ impl Api {
                     self.link_status_views(&mut links, "");
                 }
             }
-            Target::Relation => {
-                let name = p.name.ok_or(Fault::Missing)?;
-                let registered = self.routes.values().any(|r| {
-                    r.relation() == name
-                        || matches!(
-                            (name, r.target),
-                            ("close", Target::WebRtcSession)
-                                | ("allstarlink-codecs", Target::Section(Kind::Allstarlink))
-                                | ("recorded-announcements", Target::VoiceAnnouncements)
-                                | ("voice-messaging", Target::VoiceSessions)
-                        )
-                });
-                if !registered
-                    && ![
-                        "start-macro",
-                        "status-all-ports",
-                        "lease",
-                        "end-macro",
-                        "warning-macro",
-                        "site",
-                        "ports",
-                        "status",
-                        "operations",
-                        "configuration",
-                        "effective",
-                        "changes",
-                        "health",
-                        "sections",
-                        "protocols",
-                        "collections",
-                        "credentials",
-                        "schema",
-                        "source",
-                        "desired",
-                        "request",
-                        "speech-voices",
-                        "access-users",
-                        "access-roles",
-                        "access-role-groups",
-                        "api-keys",
-                    ]
-                    .contains(&name)
-                {
-                    return Err(Fault::Missing);
-                }
-                body["relation"] = json!(name);
-            }
+            Target::Relation => body = super::stage::relation(&self.routes, p.name)?,
             Target::Navigation if r.view.is_none() => {
-                for (rel, path) in [
-                    ("rpt:site", "/configuration/site/"),
-                    ("rpt:ports", "/configuration/ports/"),
-                    ("rpt:configuration", "/configuration/"),
-                    ("rpt:effective", "/effective/"),
-                    ("rpt:status", "/status/"),
-                    ("rpt:operations", "/operations/"),
-                    ("rpt:speech-voices", "/speech/voices/"),
-                    ("rpt:rig-control-options", "/rig-control/options/"),
-                    ("rpt:changes", "/changes/"),
-                    ("rpt:health", "/health/"),
-                    ("describedby", "/openapi.json"),
-                    ("help", "/docs"),
-                ] {
-                    links[rel] = self.href(path);
-                }
-                for (rel, path) in [
-                    (
-                        "rpt:recorded-announcements",
-                        "/voice-messaging/announcements/",
-                    ),
-                    ("rpt:voice-messaging", "/voice-messaging/sessions/"),
-                    ("rpt:access-users", "/access/users/"),
-                    ("rpt:access-roles", "/access/roles/"),
-                    ("rpt:access-role-groups", "/access/role-groups/"),
-                    ("rpt:api-keys", "/access/api-keys/"),
-                    ("rpt:commissioning", "/commissioning/"),
-                ] {
-                    if self.routes.contains_key(path) {
-                        links[rel] = self.href(path);
-                    }
-                }
+                return Ok(super::stage::root(&self.mount, &self.routes, r, None));
             }
             Target::Navigation if r.path == "/status/" && s.is_none() => {
                 body["status"] = state(s, live);
@@ -880,19 +825,6 @@ mod tests {
             let (route, parameters) = api.lookup(&path).unwrap();
             assert_eq!(api.parent_link(route, parameters), api.href(parent));
         }
-    }
-
-    #[test]
-    fn relation_discovery_rejects_unknown_relations_and_preserves_registered_aliases() {
-        let api = Api::with_webrtc("/review/v1", true).unwrap();
-        for relation in ["status", "warning-macro", "close"] {
-            let definition = read_without_snapshot(&api, &format!("/rels/{relation}/")).unwrap();
-            assert_eq!(definition["relation"], relation);
-        }
-        assert!(matches!(
-            read_without_snapshot(&api, "/rels/not-a-controller-relation/"),
-            Err(Fault::Missing)
-        ));
     }
 
     #[test]
