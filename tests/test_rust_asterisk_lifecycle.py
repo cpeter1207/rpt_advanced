@@ -68,11 +68,12 @@ def main() -> None:
                         )
                     time.sleep(0.02)
 
-        with logfile.open("w", encoding="utf-8") as output:
+        with store.api(), logfile.open("w", encoding="utf-8") as output:
             process = subprocess.Popen(
                 ["asterisk", "-f", "-C", str(config)],
                 stdin=subprocess.DEVNULL,
                 env=store.environment,
+                **store.station_process,
                 stdout=output,
                 stderr=subprocess.STDOUT,
             )
