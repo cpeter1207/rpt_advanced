@@ -334,3 +334,18 @@ fn operation_reads_render_the_original_links_receipt_and_etag_on_the_api_side() 
         );
     }
 }
+
+#[test]
+fn projected_root_retains_the_stations_verified_message_locales() {
+    let body = json!({"_embedded":{"rpt:message-locales":{"locales":["en-US","es"]}}});
+    let rendered = present(
+        "/api/v1/".parse().unwrap(),
+        read(ReadBody::Resource(body.clone())),
+    )
+    .unwrap();
+    assert_eq!(rendered.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(rendered.body()).unwrap(),
+        body
+    );
+}

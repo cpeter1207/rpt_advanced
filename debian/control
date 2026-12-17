@@ -85,6 +85,7 @@ Architecture: amd64 arm64
 Multi-Arch: same
 Depends: ${misc:Depends}, ${shlibs:Depends}, libopus0,
  rpt-advanced-defaults (>= 1.0.0-1), rpt-advanced-defaults (<< 2~),
+ rpt-advanced-lang-en-us (>= 1.0.0-1), rpt-advanced-lang-en-us (<< 2~),
  libusbradioplus-product1 (>= 0.1.0~alpha40-1),
  librptadvradio5 (>= 0.1.0~alpha16),
  librate-adjusting-pcm-ring3 (>= 3.0.0~alpha6),

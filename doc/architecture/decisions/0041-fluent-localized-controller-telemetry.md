@@ -79,3 +79,20 @@ The site extension adds localized read-only meter/input reports and composed
 alarm messages. Shared snapshots carry measurement quality and age; reports
 never substitute zero for unavailable data. Configured IDs, tails and message
 commands reuse that composition path rather than a second formatter.
+
+## Versioned language packages
+
+Current Debian consumers require the signed v1 English data package through
+`librptadv-product3`. Standalone and Asterisk load canonical language packs
+from `/usr/share/rpt-advanced/messages/v1/<tag>.ftl` on the control plane.
+An installed English baseline must validate before overlays; a missing v1 file
+retains embedded/legacy compatibility for development and unpackaged consumers.
+The v1 English package supersedes legacy packaged English, but administrator
+overrides retain precedence. Language packages do not restart services.
+An existing station keeps its captured catalog sources until its normal
+lifecycle reloads them.
+
+The authenticated browser API entry may embed `rpt:message-locales` with a
+`locales` array of canonical tags: English plus fully validated v1 packs from
+the station's existing source snapshot. This is on-air language discovery,
+not the browser UI language or a rewrite of existing configured values.

@@ -153,6 +153,19 @@ def test_factory_catalog_has_a_compatible_separate_provider() -> None:
     )
 
 
+def test_both_hosts_require_the_compatible_english_pack() -> None:
+    stanzas = package_stanzas()
+    for name in ("rpt-advanced", "app-rpt-advanced"):
+        assert "librptadv-product3 (= ${binary:version})" in depends(stanzas[name])
+    product = depends(stanzas["librptadv-product3"])
+    assert "rpt-advanced-lang-en-us (>= 1.0.0-1)" in product
+    assert "rpt-advanced-lang-en-us (<< 2~)" in product
+    assert all(
+        "messages/v1" not in path.read_text()
+        for path in (ROOT / "debian").glob("*.install")
+    )
+
+
 def test_jitter_runtime_and_development_manifests() -> None:
     stanzas = package_stanzas()
     runtime = stanzas["librptadv-jitter-adapter1"]
@@ -270,6 +283,7 @@ if __name__ == "__main__":
         test_resolver_runtime_and_development_manifests,
         test_jitter_runtime_and_development_manifests,
         test_factory_catalog_has_a_compatible_separate_provider,
+        test_both_hosts_require_the_compatible_english_pack,
         test_site_packages_are_optional_and_separately_installable,
         test_only_host_packages_require_the_api_and_break_old_watchdogs,
     )

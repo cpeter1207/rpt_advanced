@@ -2117,6 +2117,8 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         };
         let incoming_root = get_as_incoming("/api/v1/");
         assert_eq!((owner_root.code, incoming_root.code), (200, 200));
+        let locales = &incoming_root.body["_embedded"]["rpt:message-locales"]["locales"];
+        assert!(locales.as_array().unwrap().contains(&json!("en-US")));
         let rejected_root_edit = send("POST", "/api/v1/", None, Some(json!({})));
         assert_eq!(rejected_root_edit.code, 405, "{}", rejected_root_edit.body);
         assert_eq!(rejected_root_edit.body["error"], "method_not_allowed");

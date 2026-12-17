@@ -18,6 +18,7 @@ use std::{
 use unic_langid::LanguageIdentifier;
 
 const ENGLISH: &str = include_str!("../../../messages/en-US.ftl");
+const VERSIONED_PACKAGE_DIR: &str = "/usr/share/rpt-advanced/messages/v1";
 const PACKAGE_DIRS: [&str; 2] = [
     "/usr/share/rpt-advanced/messages",
     "/usr/share/asterisk/rpt_advanced/messages",
@@ -506,18 +507,63 @@ struct CatalogLayer {
 
 /// Immutable installed Fluent source layers in package/administrator precedence order.
 /// Each preparation gets a separate bundle based on these same pristine sources.
-pub struct InstalledMessageSources(BTreeMap<String, Vec<String>>);
+pub struct InstalledMessageSources {
+    english: Result<Option<String>, CatalogError>,
+    layers: BTreeMap<String, Vec<String>>,
+    versioned_locales: Vec<String>,
+}
 
 impl InstalledMessageSources {
     /// Capture the installed locale files once on the management/bootstrap thread.
     /// Missing optional translations use the same built-in English fallback as the runtime.
     pub fn capture() -> Self {
-        Self::capture_from_catalog_dirs(&ADMIN_DIRS.map(Path::new), &PACKAGE_DIRS.map(Path::new))
+        Self::capture_with_versioned(
+            &ADMIN_DIRS.map(Path::new),
+            &PACKAGE_DIRS.map(Path::new),
+            Path::new(VERSIONED_PACKAGE_DIR),
+        )
     }
 
+    #[cfg(test)]
     fn capture_from_catalog_dirs(admin_dirs: &[&Path], package_dirs: &[&Path]) -> Self {
+        Self::capture_layers(admin_dirs, package_dirs, None)
+    }
+
+    fn capture_with_versioned(
+        admin_dirs: &[&Path],
+        package_dirs: &[&Path],
+        versioned: &Path,
+    ) -> Self {
+        Self::capture_layers(admin_dirs, package_dirs, Some(versioned))
+    }
+
+    fn capture_layers(
+        admin_dirs: &[&Path],
+        package_dirs: &[&Path],
+        versioned: Option<&Path>,
+    ) -> Self {
+        let english = match versioned.map(|dir| fs::read_to_string(catalog_path(dir, "en-US"))) {
+            Some(Ok(source)) => Ok(Some(source)),
+            Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(CatalogError::InvalidEnglish)
+            }
+            _ => Ok(None),
+        };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Source {
+            Legacy,
+            Versioned,
+            Admin,
+        }
+        let mut versioned_locales = Vec::new();
         let mut layers = BTreeMap::<String, Vec<String>>::new();
-        for directory in package_dirs.iter().rev().chain(admin_dirs.iter().rev()) {
+        for (directory, kind) in package_dirs
+            .iter()
+            .rev()
+            .map(|dir| (*dir, Source::Legacy))
+            .chain(versioned.into_iter().map(|dir| (dir, Source::Versioned)))
+            .chain(admin_dirs.iter().rev().map(|dir| (*dir, Source::Admin)))
+        {
             let Ok(entries) = fs::read_dir(directory) else {
                 continue;
             };
@@ -529,19 +575,56 @@ impl InstalledMessageSources {
                 let Some(language) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if language.parse::<unic_langid::LanguageIdentifier>().is_ok()
+                if let Ok(tag) = language.parse::<LanguageIdentifier>()
                     && let Some(source) = read_optional(&path)
                 {
+                    if language == "en-US"
+                        && (kind == Source::Versioned
+                            || kind == Source::Legacy && matches!(english, Ok(Some(_))))
+                    {
+                        continue;
+                    }
+                    if kind == Source::Versioned {
+                        let canonical = tag.to_string();
+                        if canonical != language {
+                            continue;
+                        }
+                        if parse_bundle(language, &source)
+                            .is_ok_and(|layer| validate_translation(&layer.bundle, true).is_empty())
+                        {
+                            versioned_locales.push(canonical);
+                        }
+                    }
                     layers.entry(language.into()).or_default().push(source);
                 }
             }
         }
-        Self(layers)
+        versioned_locales.sort();
+        Self {
+            english,
+            layers,
+            versioned_locales,
+        }
+    }
+
+    /// Return canonical, fully validated installed pack tags plus the baseline.
+    pub fn locales(&self) -> Result<Vec<String>, CatalogError> {
+        self.catalog("en-US")?;
+        let mut locales = self.versioned_locales.clone();
+        locales.push("en-US".into());
+        locales.sort();
+        Ok(locales)
     }
     /// Build a fresh installed-only catalog without filesystem access.
     pub fn catalog(&self, language: &str) -> Result<MessageCatalog, CatalogError> {
-        MessageCatalog::from_installed(language, |language, catalog| {
-            if let Some(layers) = self.0.get(language) {
+        let english = self
+            .english
+            .as_ref()
+            .map_err(|error| *error)?
+            .as_deref()
+            .unwrap_or(ENGLISH);
+        MessageCatalog::from_installed(language, english, |language, catalog| {
+            if let Some(layers) = self.layers.get(language) {
                 for layer in layers {
                     catalog.add_overlay(language, layer);
                 }
@@ -589,17 +672,16 @@ impl MessageCatalog {
     /// Missing translations use English. A malformed English source rejects the candidate
     /// generation, so the caller can keep the currently active catalog.
     pub fn load(locale: &str) -> Result<Self, CatalogError> {
-        let admin_dirs = ADMIN_DIRS.map(PathBuf::from);
-        let package_dirs = PACKAGE_DIRS.map(PathBuf::from);
-        Self::load_from_catalog_dirs(locale, &admin_dirs, &package_dirs)
+        InstalledMessageSources::capture().catalog(locale)
     }
 
+    #[cfg(test)]
     fn load_from_catalog_dirs(
         locale: &str,
         admin_dirs: &[PathBuf],
         package_dirs: &[PathBuf],
     ) -> Result<Self, CatalogError> {
-        Self::from_installed(locale, |language, catalog| {
+        Self::from_installed(locale, ENGLISH, |language, catalog| {
             for directory in package_dirs.iter().rev().chain(admin_dirs.iter().rev()) {
                 if let Some(source) = read_optional(&catalog_path(directory, language)) {
                     catalog.add_overlay(language, &source);
@@ -610,9 +692,10 @@ impl MessageCatalog {
 
     fn from_installed(
         locale: &str,
+        english: &str,
         mut layers: impl FnMut(&str, &mut Self),
     ) -> Result<Self, CatalogError> {
-        let mut catalog = Self::from_sources("en-US", ENGLISH, None)?;
+        let mut catalog = Self::from_sources("en-US", english, None)?;
         for language in std::iter::once("en-US").chain((locale != "en-US").then_some(locale)) {
             let before = catalog.overlays.len();
             layers(language, &mut catalog);
