@@ -7,6 +7,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sysconfig
 import threading
 import uuid
 from contextlib import contextmanager
@@ -24,6 +25,20 @@ def installed_api(directory, credentials, socket_directory, station_account):
     account = pwd.getpwnam("rpt-advanced-api")
     address = f"rpt-fixture-api-{uuid.uuid4().hex}"
     log = directory / "api.log"
+    environment = {
+        "CREDENTIALS_DIRECTORY": str(credentials),
+        "NOTIFY_SOCKET": "@" + address,
+        "RPT_ADVANCED_STATION_ACCOUNT": station_account,
+        "RPT_ADVANCED_STATION_RUNTIME_DIRECTORY": str(socket_directory),
+    }
+    # Only the sealed sibling has an extracted SDK instead of installed libraries.
+    if Path("/fixture/rpt-advanced-api.sysusers").is_file():
+        library = Path("/fixture/sdk/usr/lib") / sysconfig.get_config_var("MULTIARCH")
+        if not (library / "librptadvcontrollerapi.so.1").is_file():
+            raise FileNotFoundError(
+                "signed controller API library missing from sibling SDK"
+            )
+        environment["LD_LIBRARY_PATH"] = str(library)
     with (
         socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify,
         log.open("wb") as output,
@@ -32,12 +47,7 @@ def installed_api(directory, credentials, socket_directory, station_account):
         notify.settimeout(15)
         process = subprocess.Popen(
             [API_BINARY],
-            env={
-                "CREDENTIALS_DIRECTORY": str(credentials),
-                "NOTIFY_SOCKET": "@" + address,
-                "RPT_ADVANCED_STATION_ACCOUNT": station_account,
-                "RPT_ADVANCED_STATION_RUNTIME_DIRECTORY": str(socket_directory),
-            },
+            env=environment,
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.STDOUT,

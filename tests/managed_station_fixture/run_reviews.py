@@ -282,9 +282,7 @@ def review(
             raise ValueError("isolated SA818 fixture UART required")
     # Use a parent the dropped user can always traverse.
     with (
-        tempfile.TemporaryDirectory(
-            prefix="rptadv-native-review-", dir="/tmp"
-        ) as temporary,
+        tempfile.TemporaryDirectory(prefix="rpa-", dir="/tmp") as temporary,
         ExitStack() as uart_fixture,
     ):
         if isolated_sa818:
@@ -391,7 +389,7 @@ def review(
                 cases = CASES
             if cli and not isolated:
                 cases += (MAINTENANCE_CASE,)
-            for case in cases:
+            for index, case in enumerate(cases):
                 print(f"Native standalone review {case}", flush=True)
                 case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}
                 if template:
@@ -418,7 +416,8 @@ def review(
                     ("standalone-", "native-private-")
                 )
                 if paired:
-                    with paired_api(stage / case, case) as (
+                    # Keep nested Unix sockets below Linux sun_path without changing case IDs.
+                    with paired_api(stage / f"p{index}", case) as (
                         case_work,
                         privilege,
                         api_environment,
