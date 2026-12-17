@@ -319,7 +319,11 @@ fn installed_catalog_snapshot_keeps_package_and_admin_layers_after_files_change(
         &[package.as_path()],
     );
     assert_eq!(
-        captured.0.keys().map(String::as_str).collect::<Vec<_>>(),
+        captured
+            .layers
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         ["fr-CA"]
     );
 
@@ -698,4 +702,67 @@ fn unread_mailbox_announcements_select_plural_forms_in_each_language() {
         assert_eq!(forms.tts, spoken);
         assert_eq!(forms.morse, spoken);
     }
+}
+
+#[test]
+fn versioned_english_is_validated_before_any_overlay() {
+    let directories = TemporaryCatalogs::new();
+    let versioned = directories.package().join("v1");
+    fs::create_dir(&versioned).unwrap();
+    fs::write(versioned.join("en-US.ftl"), "incomplete = English").unwrap();
+    let snapshot = InstalledMessageSources::capture_with_versioned(
+        &[&directories.admin()],
+        &[&directories.package()],
+        &versioned,
+    );
+    assert!(matches!(
+        snapshot.catalog("es"),
+        Err(super::CatalogError::InvalidEnglish)
+    ));
+}
+
+#[test]
+fn versioned_packs_keep_admin_precedence_and_advertise_only_valid_canonical_tags() {
+    let directories = TemporaryCatalogs::new();
+    let versioned = directories.package().join("v1");
+    fs::create_dir(&versioned).unwrap();
+    let english = ENGLISH.replacen(".tts = No links", ".tts = Installed English", 1);
+    fs::write(versioned.join("en-US.ftl"), english).unwrap();
+    let spanish = ENGLISH.replacen(".tts = No links", ".tts = Sin enlaces", 1);
+    fs::write(versioned.join("es.ftl"), &spanish).unwrap();
+    fs::write(versioned.join("ES.ftl"), &spanish).unwrap();
+    fs::write(versioned.join("fr.ftl"), "incomplete = French").unwrap();
+    fs::write(directories.package().join("en-US.ftl"), ENGLISH).unwrap();
+    fs::write(
+        directories.admin().join("es.ftl"),
+        "no-links =\n    .text = ADMIN\n",
+    )
+    .unwrap();
+    let snapshot = InstalledMessageSources::capture_with_versioned(
+        &[&directories.admin()],
+        &[&directories.package()],
+        &versioned,
+    );
+    assert_eq!(snapshot.locales().unwrap(), ["en-US", "es"]);
+    let en = snapshot
+        .catalog("en-US")
+        .unwrap()
+        .format(&Message::NoLinks)
+        .unwrap();
+    let es = snapshot
+        .catalog("es")
+        .unwrap()
+        .format(&Message::NoLinks)
+        .unwrap();
+    assert_eq!(en.tts, "Installed English");
+    assert_eq!(es.tts, "Sin enlaces");
+    assert_eq!(es.text, "ADMIN");
+
+    fs::write(versioned.join("en-US.ftl"), "incomplete = English").unwrap();
+    assert_eq!(snapshot.locales().unwrap(), ["en-US", "es"]);
+    assert!(
+        InstalledMessageSources::capture_with_versioned(&[], &[], &versioned)
+            .locales()
+            .is_err()
+    );
 }

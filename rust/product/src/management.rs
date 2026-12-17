@@ -675,6 +675,7 @@ struct Backend<R> {
     store: Arc<ManagedStore>,
     key: KeyId,
     inputs: Arc<ProfileInputs>,
+    message_locales: Option<Vec<String>>,
     runtime: Arc<R>,
     api: Arc<Api>,
     cached: Arc<RwLock<Option<Arc<Snapshot>>>>,
@@ -1684,6 +1685,7 @@ impl<R: Runtime> Coordinator<R> {
             commissioning: Default::default(),
             store,
             key,
+            message_locales: inputs.messages.locales().ok(),
             inputs,
             api: Arc::clone(&api),
             runtime: Arc::clone(&runtime),
@@ -2167,7 +2169,15 @@ impl<R: Runtime> Coordinator<R> {
             let read = if route.target == Target::OpenApi {
                 ReadBody::OpenApi
             } else if rel == "/" {
-                ReadBody::Root(browser_permissions)
+                match (browser_permissions, &self.backend.message_locales) {
+                    (Some(browser), Some(locales)) => {
+                        let mut body =
+                            stage::root(&self.api.mount, &self.api.routes, route, Some(&browser));
+                        body["_embedded"]["rpt:message-locales"] = json!({"locales": locales});
+                        ReadBody::Resource(body)
+                    }
+                    (browser, _) => ReadBody::Root(browser),
+                }
             } else if operation {
                 let ledger = self.backend.operation_snapshot()?;
                 if route.target == Target::Operations {

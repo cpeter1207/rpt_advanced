@@ -937,17 +937,24 @@ remote_node = 506315
 
 ## Localized built-in messages
 
-`[general] language` selects the shared message locale and a node's `language`
-overrides it. Standalone ships English at
-`/usr/share/rpt-advanced/messages/en-US.ftl`. Put local message files in
-`/etc/rpt_advanced/messages/<locale>.ftl`. For Asterisk, the paths are
-`/usr/share/asterisk/rpt_advanced/messages/en-US.ftl` and
-`/etc/asterisk/rpt_advanced/messages/<locale>.ftl`.
-An absent translation falls back to English independently for text, speech,
-and Morse. An invalid localized entry also falls back for that entry. Invalid
-required English content rejects a candidate reload, preserving the active
-configuration and catalog. Built-in wording is edited in the selected FTL
-bundle, not embedded in source or copied into each node section.
+The site's `language` setting supplies the default for controller messages.
+An individual port can override it. Both Debian controller packages install the
+English catalog as a dependency. Install additional languages from the signed
+project archive, for example with `apt install rpt-advanced-lang-es` for Spanish.
+Packages install their catalogs in `/usr/share/rpt-advanced/messages/v1/`.
+
+Language packages do not restart the controller or change saved settings. After
+installing or removing a pack, restart the standalone service or restart
+Asterisk when the controller is running as a module, at a convenient time.
+The web console lists the installed languages reported by the controller, not
+the browser's preferred languages.
+
+Keep local message files under `/etc/rpt_advanced/messages/` (standalone) or
+`/etc/asterisk/rpt_advanced/messages/` (Asterisk). Use one `<locale>.ftl` file per
+locale. Missing or invalid translated entries fall back to English independently
+for text, speech and Morse. Removing a pack does not erase a saved language
+selection. Invalid required English content rejects a candidate reload and
+preserves the active configuration and catalog.
 
 You may also add your own catalog entries. For example, add this entry to your
 local language file:
