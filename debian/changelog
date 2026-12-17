@@ -1,3 +1,13 @@
+rpt-advanced (0.1.0~alpha36-1) unstable; urgency=medium
+
+  * Make the independently supervised API service the only HTTPS listener.
+    Keep station management and reload available over the private channel.
+  * Require API alpha3 for either controller host so Asterisk can use its own
+    verified station account. Prevent older watchdog packages from rotating
+    certificates against the removed listener.
+
+ -- Codex <codex@users.noreply.github.com>  Wed, 16 Dec 2026 23:14:00 +0000
+
 rpt-advanced (0.1.0~alpha35-1) unstable; urgency=medium
 
   * Support a separately supervised API listener through bounded station

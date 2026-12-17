@@ -104,17 +104,12 @@ mod cases {
         native_disable,
         native_stop,
         native_inspection_registered,
-        inspection_r1,
         inspection_after_reconciliation,
         native_bookkeeping,
         native_repair,
         native_new_fault,
         native_local,
-        managed_bootstrap,
         managed_external_api,
-        managed_bootstrap_webrtc,
-        managed_maintenance,
-        managed_offline_first,
         managed_backup_first,
         managed_migrate_radio_interface,
         public_pending_backup,
@@ -191,7 +186,7 @@ impl Drop for Stop<'_> {
 
 struct Scenario<'a> {
     fixture: &'a Fixture,
-    listener: &'a Listener,
+    listener: &'a ReviewListener,
     inbox: &'a mut CoordinatorInbox,
     client: &'a Client<'a>,
 }
@@ -225,7 +220,7 @@ impl Scenario<'_> {
         thread::scope(|s| {
             s.spawn(|| {
                 while !stopping.load(Ordering::Acquire) {
-                    if !app.poll_listener(self.listener, self.inbox) {
+                    if !self.listener.poll(&app, self.inbox) {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -4089,10 +4084,85 @@ fn public_pending_after_backup(scenario: &mut Scenario<'_>) {
     }
 }
 
+// These cases exercise a Product instance with the separately packaged frontend.
+// The disposable launcher supplies only operator credentials, never the API server key.
+struct PairedScenario<'a> {
+    fixture: &'a Fixture,
+    client: Client<'a>,
+    profile: Value,
+}
+
+pub(super) fn run_paired(case: &str, fixture: &Fixture, profile_path: &Path) {
+    let profile: Value = serde_json::from_slice(&fs::read(profile_path).unwrap()).unwrap();
+    let address: std::net::SocketAddr = profile["listen"].as_str().unwrap().parse().unwrap();
+    assert!(address.ip().is_loopback());
+    let scenario = PairedScenario {
+        fixture,
+        client: Client {
+            pki: profile_path.parent().unwrap(),
+            port: address.port(),
+            proxy: None,
+        },
+        profile,
+    };
+    match case {
+        "standalone-operator-dtmf" => native::operator_dtmf::run(&scenario),
+        "standalone-managed-commissioning"
+        | "standalone-managed-commissioning-audio-shapes"
+        | "standalone-managed-commissioning-serial" => {
+            native::managed_commissioning::run(&scenario, case)
+        }
+        "asterisk-managed" | "asterisk-private-pending" => {
+            native::asterisk(&scenario, case == "asterisk-private-pending")
+        }
+        "standalone-managed" | "standalone-private-pending" => {
+            native::standalone(&scenario, case == "standalone-private-pending")
+        }
+        "standalone-managed-direct-echo" => native::managed_echo::activation(&scenario),
+        "standalone-managed-webrtc-receive-only" | "standalone-managed-webrtc-transceive" => {
+            native::webrtc::run(&scenario, case == "standalone-managed-webrtc-transceive");
+        }
+        "standalone-managed-asl-activation"
+        | "standalone-managed-asl-originate"
+        | "standalone-managed-asl-permanent" => native::managed_asl::activation(&scenario, case),
+        "native-private-authorized"
+        | "native-private-outgoing-publication-retry"
+        | "native-private-auto-attach"
+        | "native-private-registration-retirement"
+        | "native-private-retained-vad"
+        | "native-private-managed-iax"
+        | "native-private-inband"
+        | "native-private-wideband-l16"
+        | "native-private-unowned-mailbox"
+        | "native-private-mailbox-suspended"
+        | "native-private-mailbox-access" => native::positive_phone(&scenario),
+        "standalone-managed-phone-dial"
+        | "standalone-managed-phone-pending"
+        | "standalone-managed-phone-hangup"
+        | "standalone-managed-phone-idle-rtp"
+        | "standalone-managed-phone-progress"
+        | "standalone-managed-phone-progress-terminal"
+        | "standalone-managed-phone-rtp-handover" => {
+            native::managed_phone_dial::run(&scenario, case)
+        }
+        "standalone-managed-phone-incoming" => native::managed_phone_incoming::run(&scenario),
+        "standalone-managed-phone-prompt-clock"
+        | "standalone-managed-phone-login-timers"
+        | "standalone-managed-phone-login-barge"
+        | "standalone-managed-phone-mix-minus" => native::managed_phone_incoming::run(&scenario),
+        "managed-bootstrap"
+        | "managed-bootstrap-webrtc"
+        | "managed-maintenance"
+        | "managed-offline-first"
+        | "inspection-r1" => native::bootstrap(&scenario),
+        _ => panic!("unexpected separate API fixture case {case}"),
+    }
+}
+
 pub(super) fn run(
     case: &str,
     fixture: &Fixture,
-    listener: &Listener,
+    listener: &ReviewListener,
     inbox: &mut CoordinatorInbox,
     client: &Client<'_>,
 ) {
@@ -4170,47 +4240,7 @@ pub(super) fn run(
         "snapshot-paging" => scenario.serve(inputs(), live_status::paging),
         "maintenance-lease" => scenario.serve(inputs(), maintenance::read),
         "native-maintenance-session" => native::run(&mut scenario, case),
-        "standalone-operator-dtmf" => native::operator_dtmf::run(&scenario),
-        "standalone-managed-commissioning"
-        | "standalone-managed-commissioning-audio-shapes"
-        | "standalone-managed-commissioning-serial" => {
-            native::managed_commissioning::run(&scenario, case)
-        }
         "poll" => scenario.serve(inputs(), |c, rt| poll(c, fixture, rt)),
-        "asterisk-managed" | "asterisk-private-pending" => {
-            native::asterisk(&scenario, case == "asterisk-private-pending")
-        }
-        "standalone-managed" | "standalone-private-pending" => {
-            native::standalone(&scenario, case == "standalone-private-pending")
-        }
-        "standalone-managed-direct-echo" => native::managed_echo::activation(&scenario),
-        "standalone-managed-webrtc-receive-only" | "standalone-managed-webrtc-transceive" => {
-            native::webrtc::run(&scenario, case == "standalone-managed-webrtc-transceive");
-        }
-        "standalone-managed-asl-activation"
-        | "standalone-managed-asl-originate"
-        | "standalone-managed-asl-permanent" => native::managed_asl::activation(&scenario, case),
-        "native-private-authorized"
-        | "native-private-outgoing-publication-retry"
-        | "native-private-auto-attach"
-        | "native-private-registration-retirement"
-        | "native-private-retained-vad"
-        | "native-private-managed-iax"
-        | "native-private-inband"
-        | "native-private-wideband-l16"
-        | "native-private-unowned-mailbox"
-        | "native-private-mailbox-suspended"
-        | "native-private-mailbox-access" => native::positive_phone(&scenario),
-        "standalone-managed-phone-dial"
-        | "standalone-managed-phone-pending"
-        | "standalone-managed-phone-hangup"
-        | "standalone-managed-phone-idle-rtp"
-        | "standalone-managed-phone-progress"
-        | "standalone-managed-phone-progress-terminal"
-        | "standalone-managed-phone-rtp-handover" => {
-            native::managed_phone_dial::run(&scenario, case)
-        }
-        "standalone-managed-phone-incoming" => native::managed_phone_incoming::run(&scenario),
         "managed-backup-first" | "managed-migrate-radio-interface" => {
             first_cold_start_after_backup(fixture, case == "managed-migrate-radio-interface")
         }
@@ -4218,17 +4248,8 @@ pub(super) fn run(
             cold_start_bookkeeping_repair(&mut scenario)
         }
         "public-pending-backup" => public_pending_after_backup(&mut scenario),
-        "standalone-managed-phone-prompt-clock"
-        | "standalone-managed-phone-login-timers"
-        | "standalone-managed-phone-login-barge"
-        | "standalone-managed-phone-mix-minus" => native::managed_phone_incoming::run(&scenario),
         "inspection-after-reconciliation" => native::inspection_after_reconciliation(&scenario),
         "managed-external-api" => native::external_api(&scenario),
-        "managed-bootstrap"
-        | "managed-bootstrap-webrtc"
-        | "managed-maintenance"
-        | "managed-offline-first"
-        | "inspection-r1" => native::bootstrap(&scenario),
         "native-runtime"
         | "native-site-resume-uncertain"
         | "native-site-zero"

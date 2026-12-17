@@ -624,7 +624,7 @@ pub(super) fn snapshot_contention(scenario: &mut Scenario<'_>) {
     )
     .unwrap();
     // Seed a real site snapshot before a second publication holds its lock.
-    app.poll_listener(scenario.listener, scenario.inbox);
+    scenario.listener.poll(&app, scenario.inbox);
     let client = scenario.client;
     let wait = Duration::from_secs(10);
     thread::scope(|scope| {
@@ -669,7 +669,7 @@ pub(super) fn snapshot_contention(scenario: &mut Scenario<'_>) {
         let fresh = scope.spawn(move || client.get(SNAPSHOT));
         let until = Instant::now() + wait;
         while !fresh.is_finished() {
-            app.poll_listener(scenario.listener, scenario.inbox);
+            scenario.listener.poll(&app, scenario.inbox);
             assert!(Instant::now() < until, "snapshot service did not recover");
             thread::sleep(Duration::from_millis(1));
         }
@@ -691,7 +691,7 @@ pub(super) fn snapshot_shutdown(scenario: &mut Scenario<'_>) {
         Arc::new(inputs()),
     )
     .unwrap();
-    app.poll_listener(scenario.listener, scenario.inbox);
+    scenario.listener.poll(&app, scenario.inbox);
     let (arrival, waiting) = std::sync::mpsc::channel();
     *runtime.status_projection_arrival.lock().unwrap() = Some(arrival);
     let client = scenario.client;
@@ -700,7 +700,7 @@ pub(super) fn snapshot_shutdown(scenario: &mut Scenario<'_>) {
             scope.spawn(|| client.send_raw_as_account("GET", SNAPSHOT, None, None, None, None));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            app.poll_listener(scenario.listener, scenario.inbox);
+            scenario.listener.poll(&app, scenario.inbox);
             if waiting.try_recv().is_ok() {
                 break;
             }
@@ -765,7 +765,7 @@ pub(super) fn store_writer_disconnected(scenario: &mut Scenario<'_>) {
                 });
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while !request.is_finished() {
-                    app.poll_listener(scenario.listener, scenario.inbox);
+                    scenario.listener.poll(app, scenario.inbox);
                     assert!(Instant::now() < deadline, "public requests did not finish");
                     thread::sleep(Duration::from_millis(1));
                 }

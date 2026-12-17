@@ -181,10 +181,23 @@ def report_failure(log_path):
 
 
 @contextmanager
-def serve_coturn(turnserver, *, tcp_peer):
+def serve_coturn(turnserver, *, tcp_peer, account=None):
     with tempfile.TemporaryDirectory(prefix="rpt-turn-probe-") as temporary:
         directory = Path(temporary)
         config = start_configuration(directory, tcp_peer=tcp_peer)
+        identity = {}
+        if account is not None:
+            uid, gid = account
+            assert uid != 0 and gid != 0
+            # The relay owns its directory and server key, not the operator inputs.
+            for path in (
+                directory,
+                config,
+                directory / "server.pem",
+                directory / "server.key",
+            ):
+                os.chown(path, uid, gid)
+            identity = {"user": uid, "group": gid, "extra_groups": ()}
         log_path = directory / "coturn.log"
         with log_path.open("wb") as log:
             server = subprocess.Popen(
@@ -192,6 +205,7 @@ def serve_coturn(turnserver, *, tcp_peer):
                 cwd=directory,
                 stdout=log,
                 stderr=subprocess.STDOUT,
+                **identity,
             )
             try:
                 wait_ready(server)
@@ -249,12 +263,18 @@ def require_loopback():
 
 def product_inside(turnserver, reviewer, standalone, native_runner):
     require_loopback()
-    if os.geteuid() == 0:
-        raise RuntimeError("Product TURN requires an unprivileged fixture owner")
-    sys.path.insert(0, str(Path(native_runner).resolve(strict=True).parent))
+    if os.geteuid() != 0:
+        raise RuntimeError("paired Product TURN requires a disposable root launcher")
+    native_runner = Path(native_runner).resolve(strict=True)
+    checkout = native_runner.parents[2].stat()
+    uid, gid = checkout.st_uid, checkout.st_gid
+    if uid == 0 or gid == 0:
+        account = pwd.getpwnam("nobody")
+        uid, gid = account.pw_uid, account.pw_gid
+    sys.path.insert(0, str(native_runner.parent))
     from run_reviews import review
 
-    with serve_coturn(turnserver, tcp_peer=False) as directory:
+    with serve_coturn(turnserver, tcp_peer=False, account=(uid, gid)) as directory:
         status = review(Path(reviewer), Path(standalone), turn_fixture=directory)
         if status:
             raise subprocess.CalledProcessError(status, reviewer)
@@ -274,22 +294,11 @@ def inside(turnserver, test, *product):
     run_coturn(turnserver, test, tcp_peer=False)
     run_coturn(turnserver, test, tcp_peer=True)
     if product:
-        # Keep the coturn keys and the native review under the same private UID.
-        native_runner = Path(product[2]).resolve(strict=True)
-        checkout = native_runner.parents[2].stat()
-        uid, gid = checkout.st_uid, checkout.st_gid
-        if uid == 0 or gid == 0:
-            owner = pwd.getpwnam("nobody")
-            uid, gid = owner.pw_uid, owner.pw_gid
+        # The paired fixture supervises separate relay, station and API users.
         profiles = Path(os.environ["RPTADV_TURN_COVERAGE_DIRECTORY"]) / "product"
         profiles.mkdir(mode=0o700)
-        os.chown(profiles, uid, gid)
         subprocess.run(
             [
-                "setpriv",
-                f"--reuid={uid}",
-                f"--regid={gid}",
-                "--clear-groups",
                 sys.executable,
                 "-B",
                 Path(__file__).resolve(),

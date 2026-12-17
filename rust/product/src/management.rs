@@ -1902,16 +1902,6 @@ impl<R: Runtime> Coordinator<R> {
         request.respond(reply);
     }
 
-    /// Drain coalesced listener health events and then claim at most one request.
-    pub fn poll_listener(
-        &self,
-        listener: &rptadv_peer_support::https::Listener,
-        inbox: &mut CoordinatorInbox,
-    ) -> bool {
-        self.report_listener_events(listener.take_diagnostics().events());
-        self.poll(inbox)
-    }
-
     pub(crate) fn report_listener_events(
         &self,
         events: impl IntoIterator<Item = rptadv_peer_support::https::TransportEvent>,
@@ -2174,64 +2164,31 @@ impl<R: Runtime> Coordinator<R> {
             } else {
                 cache.as_ref().map_or("", |s| s.revision.as_str())
             };
-            if req.wants_projection() && route.target == Target::OpenApi {
-                return self.api.project(revision, ReadBody::OpenApi).map(Some);
-            }
-            if req.wants_projection() && rel == "/" {
-                return self
-                    .api
-                    .project(revision, ReadBody::Root(browser_permissions))
-                    .map(Some);
-            }
-            let body = if let Some(browser) = browser_permissions {
-                stage::root(&self.api.mount, &self.api.routes, route, Some(&browser))
+            let read = if route.target == Target::OpenApi {
+                ReadBody::OpenApi
+            } else if rel == "/" {
+                ReadBody::Root(browser_permissions)
             } else if operation {
                 let ledger = self.backend.operation_snapshot()?;
                 if route.target == Target::Operations {
-                    let index = ledger.index(self.boot);
-                    if req.wants_projection() {
-                        return self
-                            .api
-                            .project(revision, ReadBody::Operations(index))
-                            .map(Some);
-                    }
-                    stage::operations(&self.api.mount, &index)
+                    ReadBody::Operations(ledger.index(self.boot))
                 } else {
-                    let view = ledger.view(
+                    ReadBody::Operation(ledger.view(
                         params.boot.ok_or(Fault::Missing)?,
                         params.request.ok_or(Fault::Missing)?,
-                    )?;
-                    if req.wants_projection() {
-                        return self
-                            .api
-                            .project(revision, ReadBody::Operation(view))
-                            .map(Some);
-                    }
-                    stage::operation(&self.api.mount, &view)
+                    )?)
                 }
             } else {
-                self.api.read(
+                ReadBody::Resource(self.api.read(
                     route,
                     params,
                     rel,
                     cache.as_deref(),
                     &self.runtime.observed(),
                     page,
-                )?
+                )?)
             };
-            if req.wants_projection() {
-                return self
-                    .api
-                    .project(revision, ReadBody::Resource(body))
-                    .map(Some);
-            }
-            Ok(Some(validated_response(
-                req.target.as_str(),
-                revision,
-                body,
-                route,
-                media,
-            )))
+            self.api.project(revision, read).map(Some)
         })();
         match result {
             Err(e) => {

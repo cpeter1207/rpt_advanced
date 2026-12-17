@@ -136,12 +136,13 @@ def server(
     store = WorkingStore(directory)
     stores[configuration] = store
     logfile = directory / "console.log"
-    with logfile.open("w", encoding="utf-8") as output:
+    with store.api(), logfile.open("w", encoding="utf-8") as output:
         listener.close()
         process = subprocess.Popen(
             ["asterisk", "-f", "-C", str(configuration)],
             stdin=subprocess.DEVNULL,
             env=store.environment,
+            **store.station_process,
             stdout=output,
             stderr=subprocess.STDOUT,
         )
@@ -196,6 +197,7 @@ def same_server(modules):
         tempfile.TemporaryDirectory(prefix="rpt-advanced-same-server-") as temporary,
         reserve_udp_port() as (listener, endpoint),
     ):
+        Path(temporary).chmod(0o711)
         directory = Path(temporary) / "server"
         with server(
             directory,
@@ -268,6 +270,7 @@ def rate_adapter(modules):
             reserve_udp_port() as (second_listener, second_port),
         ):
             directory = Path(temporary)
+            directory.chmod(0o711)
             with (
                 server(
                     directory / "a",
@@ -355,6 +358,7 @@ def dtmf_links(modules):
         reserve_udp_port() as (second_listener, second_port),
     ):
         directory = Path(temporary)
+        directory.chmod(0o711)
         with (
             server(
                 directory / "b",
@@ -456,6 +460,7 @@ def main():
             reserve_udp_port() as (second_listener, second_port),
         ):
             directory = Path(temporary)
+            directory.chmod(0o711)
             with (
                 server(
                     directory / "a",

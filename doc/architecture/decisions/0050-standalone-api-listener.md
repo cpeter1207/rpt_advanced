@@ -1,18 +1,13 @@
 # ADR 0050. Standalone API listener and station channel
 
-Accepted for opt-in preparation. Appliance activation requires a compatible
-API package and a separate provisioning step.
-
-## Decision
-
-Keep the public HTTPS URL and status WebSocket protocol. The standalone
-service normally starts the embedded listener. A provisioned standalone
-unit with `RPT_ADVANCED_EXTERNAL_API=1` and the station runtime directory
-`/run/rpt-advanced` instead opens `/run/rpt-advanced-control/api.sock`.
-The independent `rpt-advanced-api` account owns HTTPS and the server key.
-Keep the station's client trust, service pins and browser policy in the
-station. Reject an invalid selector or missing trust during preparation.
-Refuse an occupied socket on startup. Never start a second listener as a recovery action.
+Accepted. The separate API service is the sole public HTTPS and WebSocket
+owner. The station opens only its private `api.sock` for public API
+forwarding, keeps the client trust and browser policy, and never loads the
+HTTPS server key or starts a public listener. The default directory is
+`/run/rpt-advanced-control`. Explicit provisioning may give both processes
+the same protected, station-owned runtime directory; neither searches for
+another path. Refuse an occupied socket or unavailable client trust during
+startup.
 
 The API and station check the kernel peer UID before negotiating version
 1 of the [station framing protocol](0047-private-station-probe.md). Each
@@ -40,7 +35,7 @@ the station reply has a fifteen-second deadline. A status upgrade moves
 the connection out of the 16 control slots into a separate pool of 64
 viewers. Reconnecting always starts a fresh snapshot.
 
-For both listeners, bind an account-authorized status stream to the stable
+Bind an account-authorized status stream to the stable
 account UUID. While any such streams are open, the station's status worker
 checks one bounded account roster once a second, outside the publication
 lock. Drop publishers for absent or disabled accounts and accounts that
@@ -63,8 +58,7 @@ For operation reads the station selects ledger entries in their original
 order and supplies only the public request fields and outcomes. The API
 checks the boot and request IDs against the admitted URL before rendering
 the receipt. It also renders the collection links and the template for
-requests on the current boot. Both listener modes share the formatter so
-conditional edits use the same validator after a listener restart.
+requests on the current boot. The API formatter keeps conditional edit validators stable across an API restart.
 
 The station selects an immutable status page and checks the cursor against
 its original reader. The listener builds the snapshot links, the restart
@@ -81,18 +75,11 @@ mutation only once. If a client loses the reply it can query that original
 operation after reconnecting. Replacing the API closes its client connections.
 The station boot and admitted media sessions survive.
 
-## Deployment and rollback
+## Upgrade and rollback
 
-Use the independent [probe](0047-private-station-probe.md),
-[restore activation](0048-private-station-recovery.md) and
-[service reload](0049-station-reload.md) paths before removing HTTPS
-from station lifecycle management. Install a compatible API service
-before selecting it. Provision the protected control directory, separate
-TLS credentials and unit configuration as one change. Leave the public
-proxy routes and client pins intact.
-
-To roll back, finish or reconcile pending effects, stop the external
-listener, restore the station server credentials and embedded listener
-selection, then restart the station in a maintenance window. Verify the
-original URL, active revision and history before removing the API
-package. The store layout and public Product ABI are unchanged.
+Install and provision the compatible API service and its account, protected
+socket directory and server credentials before restarting the station.
+The upgrade preserves existing proxy routes, client pins, and store layout.
+There is no runtime listener selector. If the upgrade must be rolled back,
+reinstall the previous compatible package cohort and follow its deployment
+instructions. Verify the original URL, active revision and history.

@@ -436,6 +436,19 @@ mod tests {
         let read = |path| {
             let target = format!("/api/v1{path}");
             let (route, parameters) = api.lookup(&target).unwrap();
+            use rptadv_peer_support::https::{PublicRead, ReadBody};
+            if matches!(path, "/" | "/openapi.json") {
+                let body = if path == "/" {
+                    ReadBody::Root(None)
+                } else {
+                    ReadBody::OpenApi
+                };
+                let mut response = api.project("", body).unwrap();
+                let read = response.extensions_mut().remove::<PublicRead>().unwrap();
+                let response =
+                    crate::management::stage::present(target.parse().unwrap(), read).unwrap();
+                return serde_json::from_slice(response.body()).unwrap();
+            }
             api.read(route, parameters, path, None, &Observed::default(), None)
                 .unwrap()
         };

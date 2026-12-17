@@ -69,7 +69,7 @@ fn probe_unpublished_call(socket: &UdpSocket, source: SocketAddr) {
     );
 }
 
-pub(super) fn check(scenario: &Scenario<'_>, client: &Client<'_>, process: &mut Foreground) {
+pub(super) fn check(fixture: &Fixture, client: &Client<'_>, process: &mut Foreground) {
     first_edit(
         client,
         "PATCH",
@@ -96,7 +96,7 @@ pub(super) fn check(scenario: &Scenario<'_>, client: &Client<'_>, process: &mut 
         registrar
     });
     let previous = client.get("/api/v1/health/").body["status"]["active_revision"].clone();
-    let ports = scenario.fixture.0.join("working/ports");
+    let ports = fixture.0.join("working/ports");
     let mut enabled = Vec::new();
     for item in fs::read_dir(ports).unwrap() {
         let file = item.unwrap().path().join("metadata.json");
@@ -104,14 +104,8 @@ pub(super) fn check(scenario: &Scenario<'_>, client: &Client<'_>, process: &mut 
         let key = metadata["key"].as_str().unwrap().to_owned();
         assert!(matches!(key.as_str(), "call" | "held"));
         metadata["configuration"]["enabled"] = json!(true);
-        let relative = file
-            .strip_prefix(&scenario.fixture.0)
-            .unwrap()
-            .to_str()
-            .unwrap();
-        scenario
-            .fixture
-            .put(relative, &serde_json::to_vec(&metadata).unwrap());
+        let relative = file.strip_prefix(&fixture.0).unwrap().to_str().unwrap();
+        fixture.put(relative, &serde_json::to_vec(&metadata).unwrap());
         enabled.push(key);
     }
     enabled.sort();

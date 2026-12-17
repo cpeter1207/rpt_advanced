@@ -208,7 +208,7 @@ fn check_manual_links(path: &Path, ports: Value) {
     });
 }
 
-pub(in super::super) fn activation(scenario: &Scenario<'_>, case: &str) {
+pub(in super::super) fn activation(scenario: &PairedScenario<'_>, case: &str) {
     let (provision, address) = provisioning(scenario);
     let document = scenario.client.pki.join("managed-asl-service.json");
     fs::write(&document, serde_json::to_vec(&provision).unwrap()).unwrap();

@@ -1,6 +1,7 @@
 //! Authenticated desired state is adopted by the actual checked product executor.
 use super::*;
 use crate::{fixture, lifecycle::Engine, management::native::NativeRuntime};
+use std::path::PathBuf;
 #[path = "maintenance_session.rs"]
 mod maintenance_session;
 
@@ -107,7 +108,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
     }
     let path = scenario.fixture.0.clone();
     let inspection_document = (case == "native-inspection-registered")
-        .then(|| serde_json::to_vec(&provisioning(scenario).0).unwrap());
+        .then(|| serde_json::to_vec(&inspection_provisioning(scenario).0).unwrap());
     // The checked station group includes the existing commit/rollback callback.
     // This fixture refuses physical open, so it can never own an update to finish.
     unsafe extern "C" fn no_radio_update(
@@ -153,7 +154,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !stopping.load(Ordering::Acquire) {
-                    if !coordinator.poll_listener(scenario.listener, scenario.inbox) {
+                    if !scenario.listener.poll(&coordinator, scenario.inbox) {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -1414,7 +1415,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !end.load(Ordering::Acquire) {
-                    if !app.poll_listener(scenario.listener, scenario.inbox) {
+                    if !scenario.listener.poll(&app, scenario.inbox) {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -1489,7 +1490,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>, case: &str) {
         thread::scope(|s| {
             s.spawn(|| {
                 while !end.load(Ordering::Acquire) {
-                    if !app.poll_listener(scenario.listener, scenario.inbox) {
+                    if !scenario.listener.poll(&app, scenario.inbox) {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -2952,7 +2953,7 @@ pub(super) fn inspection_after_reconciliation(scenario: &Scenario<'_>) {
     use rpt_advanced_core::config::resources::PortKey;
     use std::ffi::{c_char, c_void};
 
-    let document = serde_json::to_vec(&provisioning(scenario).0).unwrap();
+    let document = serde_json::to_vec(&inspection_provisioning(scenario).0).unwrap();
     let store = WorkingFiles::open(&scenario.fixture.0).unwrap();
     let port = {
         let edit = store.try_edit().unwrap();
@@ -3080,7 +3081,7 @@ pub(super) fn external_api(scenario: &Scenario<'_>) {
     use rptadv_station_ipc::service_uid;
     use std::sync::atomic::AtomicUsize;
     static STATUS_READS: AtomicUsize = AtomicUsize::new(0);
-    let (mut document, address) = provisioning(scenario);
+    let (mut document, address) = inspection_provisioning(scenario);
     let bytes = serde_json::to_vec(&document).unwrap();
     let tls = TransportProfile::decode(&bytes).unwrap();
     document["server_key"] = json!("not-delivered-to-station");
@@ -3197,7 +3198,7 @@ pub(super) fn external_api(scenario: &Scenario<'_>) {
 }
 
 /// Exercise the public management descriptor and a real, separately authenticated listener.
-pub(super) fn bootstrap(scenario: &Scenario<'_>) {
+pub(super) fn bootstrap(scenario: &PairedScenario<'_>) {
     let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     let (provision, address) = provisioning(scenario);
     // SAFETY: process-lifetime management table exported by this product.
@@ -3432,7 +3433,10 @@ pub(super) fn bootstrap(scenario: &Scenario<'_>) {
     let check_restart = std::env::var(CASE).as_deref() == Ok("managed-bootstrap");
     if check_restart {
         let bytes = serde_json::to_vec(&provision).unwrap();
-        let occupied = std::net::TcpListener::bind(address).unwrap();
+        let runtime =
+            PathBuf::from(std::env::var_os("RPT_ADVANCED_STATION_RUNTIME_DIRECTORY").unwrap());
+        let socket = runtime.join("api.sock");
+        let occupied = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         assert_eq!(start(&bytes), -1);
         let store = WorkingFiles::open(&scenario.fixture.0).unwrap();
         assert!(
@@ -3440,6 +3444,7 @@ pub(super) fn bootstrap(scenario: &Scenario<'_>) {
             "failed listen retained the store writer"
         );
         drop(occupied);
+        fs::remove_file(socket).unwrap();
 
         let mut missing_store = provision.clone();
         missing_store["store_path"] = json!(scenario.fixture.0.join("missing-store"));
@@ -3605,14 +3610,37 @@ fn denied_save(client: &Client<'_>, root: &Path, reason: &str) {
     assert_eq!(before, fs::read(root.join("state.json")).unwrap());
 }
 
-fn provisioning(scenario: &Scenario<'_>) -> (Value, std::net::SocketAddr) {
+fn provisioning(scenario: &PairedScenario<'_>) -> (Value, std::net::SocketAddr) {
     provisioning_with_browser(scenario, false)
 }
 
 fn provisioning_with_browser(
-    scenario: &Scenario<'_>,
+    scenario: &PairedScenario<'_>,
     browser_proxy: bool,
 ) -> (Value, std::net::SocketAddr) {
+    let mut provision = scenario.profile.clone();
+    assert_eq!(provision.get("origins").is_some(), browser_proxy);
+    let fields = provision.as_object_mut().unwrap();
+    fields.insert("store_path".into(), json!(scenario.fixture.0));
+    fields.insert("store_uuid".into(), json!(STORE));
+    fields.insert("write_key_id".into(), json!("example"));
+    let directory = PathBuf::from(std::env::var_os("CREDENTIALS_DIRECTORY").unwrap());
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["client", "cli"]
+        .into_iter()
+        .chain(browser_proxy.then_some("nginx"))
+    {
+        let path = directory.join(format!("rpt-advanced.tls.{name}"));
+        fs::write(&path, cert(scenario.client.pki, name)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+    let address = provision["listen"].as_str().unwrap().parse().unwrap();
+    assert!(!directory.join("rpt-advanced.tls.server-key").exists());
+    (provision, address)
+}
+
+fn inspection_provisioning(scenario: &Scenario<'_>) -> (Value, std::net::SocketAddr) {
     let directory = std::path::PathBuf::from(std::env::var_os("CREDENTIALS_DIRECTORY").unwrap());
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     let put = |name: &str, bytes: &[u8]| {
@@ -3622,9 +3650,6 @@ fn provisioning_with_browser(
     };
     for name in ["server", "client", "cli"] {
         put(name, cert(scenario.client.pki, name).as_ref());
-    }
-    if browser_proxy {
-        put("nginx", cert(scenario.client.pki, "nginx").as_ref());
     }
     let key = Command::new("openssl")
         .args(["pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in"])
@@ -3638,18 +3663,12 @@ fn provisioning_with_browser(
         .unwrap()
         .local_addr()
         .unwrap();
-    let mut provision = json!({
+    let provision = json!({
         "store_path":scenario.fixture.0, "store_uuid":STORE, "write_key_id":"example",
         "listen":address.to_string(),"authorities":["localhost",format!("localhost:{}",address.port())],
         "server_chain":["server"],"server_key":"server-key","client_issuers":["client"],
         "clients":[{"identity":"cli","leaf_certificate":"cli"}]
     });
-    if browser_proxy {
-        provision["origins"] = json!(["https://console.local"]);
-        provision["clients"].as_array_mut().unwrap().push(json!(
-            {"identity":"nginx","leaf_certificate":"nginx","browser_principal_proxy":true}
-        ));
-    }
     (provision, address)
 }
 
@@ -3713,7 +3732,7 @@ pub(super) mod managed_phone_dial;
 #[path = "native_managed_phone_incoming.rs"]
 pub(super) mod managed_phone_incoming;
 
-pub(super) fn standalone(scenario: &Scenario<'_>, phone: bool) {
+pub(super) fn standalone(scenario: &PairedScenario<'_>, phone: bool) {
     let binary =
         std::env::var_os("RPTADV_TEST_STANDALONE_BIN").expect("actual built foreground binary");
     let (service, address) = provisioning(scenario);
@@ -3879,7 +3898,7 @@ fn reject_foreground(binary: &std::ffi::OsStr, document: &std::path::Path, expec
 }
 
 fn check_frontend_reload(
-    scenario: &Scenario<'_>,
+    scenario: &PairedScenario<'_>,
     address: std::net::SocketAddr,
     store: &WorkingFiles,
     process: &mut Foreground,
@@ -3903,7 +3922,7 @@ fn check_frontend_reload(
         Err(rptadv_peer_support::working_files::CaptureError::Busy)
     ));
     if phone {
-        private_phone::check(scenario, &client, process);
+        private_phone::check(scenario.fixture, &client, process);
         return;
     }
     let path = "working/site/metadata.json";
@@ -3949,7 +3968,7 @@ fn wait_stopped(process: &mut Foreground) {
     }
 }
 
-pub(super) fn asterisk(scenario: &Scenario<'_>, phone: bool) {
+pub(super) fn asterisk(scenario: &PairedScenario<'_>, phone: bool) {
     let modules = std::path::PathBuf::from(
         std::env::var_os("RPT_TEST_MODULE_DIR").expect("fresh module directory"),
     );

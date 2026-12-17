@@ -1811,7 +1811,7 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         });
         scope.spawn(|| {
             while !stop.load(Ordering::Acquire) {
-                if !app.poll_listener(scenario.listener, scenario.inbox) {
+                if !scenario.listener.poll(&app, scenario.inbox) {
                     thread::sleep(Duration::from_millis(1));
                 }
             }

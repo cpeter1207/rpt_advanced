@@ -7,9 +7,11 @@ import pwd
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
+import sys
 import tempfile
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 REVIEW = "configuration_transaction::tests::http::authenticated_edits_and_receipts_use_the_selected_store"
@@ -17,7 +19,15 @@ MANAGED_CASE = "standalone-managed"
 TERMINAL_CASE = "standalone-managed-phone-progress-terminal"
 MAINTENANCE_CASE = "native-maintenance-session"
 DEVICE_CLAIMS_CASE = "native-commissioning-device-claims"
+BOOTSTRAP_CASES = (
+    "managed-bootstrap",
+    "managed-bootstrap-webrtc",
+    "managed-maintenance",
+    "managed-offline-first",
+    "inspection-r1",
+)
 CASES = (
+    *BOOTSTRAP_CASES,
     MANAGED_CASE,
     "standalone-private-pending",
     "standalone-operator-dtmf",
@@ -139,17 +149,111 @@ def run_case(command: list[str | Path], environment: dict[str, str]) -> int:
                     os.killpg(child.pid, signal.SIGKILL)
 
 
-def collect_profiles(work: Path, destination: Path) -> int:
-    profiles = list(work.glob("*.profraw"))
-    for profile in profiles:
-        target = destination / profile.name
-        with profile.open("rb") as source, target.open("xb") as output:
-            try:
-                shutil.copyfileobj(source, output)
-            except BaseException:
-                target.unlink()
-                raise
-    return len(profiles)
+@contextmanager
+def paired_api(root, case):
+    """Prepare a real separate API and a station-owned runtime before child spawn."""
+    from api_fixture import installed_api, owned_directory
+
+    assert os.geteuid() == 0, "paired API tests require a disposable root launcher"
+    station = pwd.getpwnam("rpt-advanced")
+    api = pwd.getpwnam("rpt-advanced-api")
+    assert station.pw_uid not in (0, api.pw_uid)
+    browser = case.startswith(
+        ("standalone-managed-commissioning", "standalone-managed-webrtc")
+    ) or case in {"standalone-operator-dtmf", "native-private-mailbox-suspended"}
+    root.mkdir(mode=0o711)
+    root.chmod(0o711)
+    private = root / "pki"
+    private.mkdir(mode=0o700)
+    client = root / "operator"
+    owned_directory(client, station.pw_uid, station.pw_gid, 0o700)
+    credentials = root / "api"
+    owned_directory(credentials, api.pw_uid, api.pw_gid, 0o700)
+    runtime = root / "control"
+    owned_directory(runtime, station.pw_uid, api.pw_gid, 0o2750)
+    work = root / "work"
+    owned_directory(work, station.pw_uid, station.pw_gid, 0o700)
+    subprocess.run(
+        ["sh", SOURCES.parent.parent / "rust/peer-support/tests/https-pki.sh", private],
+        check=True,
+        capture_output=True,
+    )
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    callers = [{"identity": "cli", "leaf_certificate": "cli"}]
+    profile = {
+        "listen": f"127.0.0.1:{port}",
+        "authorities": ["localhost", f"localhost:{port}"],
+        "server_chain": ["server"],
+        "server_key": "server-key",
+        "client_issuers": ["client"],
+        "clients": callers,
+    }
+    if browser:
+        callers.append(
+            {
+                "identity": "nginx",
+                "leaf_certificate": "nginx",
+                "browser_principal_proxy": True,
+            }
+        )
+        profile["origins"] = ["https://console.local"]
+    (credentials / "rpt-advanced.tls.api-profile").write_text(json.dumps(profile))
+    for name in ["server", "client", "cli", *(["nginx"] if browser else [])]:
+        cert = private / f"{name}.pem"
+        der = subprocess.check_output(
+            ["openssl", "x509", "-outform", "DER", "-in", cert]
+        )
+        (credentials / f"rpt-advanced.tls.{name}").write_bytes(der)
+    key = subprocess.check_output(
+        [
+            "openssl",
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-outform",
+            "DER",
+            "-in",
+            private / "server.key",
+        ]
+    )
+    (credentials / "rpt-advanced.tls.server-key").write_bytes(key)
+    for path in credentials.iterdir():
+        os.chown(path, api.pw_uid, api.pw_gid)
+        path.chmod(0o400)
+    credentials.chmod(0o500)
+    for name in [
+        "backend.pem",
+        "client.pem",
+        "cli.pem",
+        "cli.key",
+        *(["nginx.pem", "nginx.key"] if browser else []),
+    ]:
+        path = client / name
+        shutil.copyfile(private / name, path)
+        os.chown(path, station.pw_uid, station.pw_gid)
+        path.chmod(0o400)
+    profile_path = client / "profile.json"
+    profile_path.write_text(json.dumps(profile))
+    os.chown(profile_path, station.pw_uid, station.pw_gid)
+    profile_path.chmod(0o400)
+    with installed_api(root, credentials, runtime, "rpt-advanced"):
+        yield (
+            work,
+            [
+                "setpriv",
+                f"--reuid={station.pw_uid}",
+                f"--regid={station.pw_gid}",
+                "--clear-groups",
+            ],
+            {
+                "HOME": str(work),
+                "TMPDIR": str(work),
+                "RPTADV_TEST_PAIRED_API_PROFILE": str(profile_path),
+                "RPT_ADVANCED_STATION_RUNTIME_DIRECTORY": str(runtime),
+            },
+        )
 
 
 def review(
@@ -160,6 +264,9 @@ def review(
     isolated_sa818: bool = False,
     turn_fixture: Path | None = None,
 ) -> int:
+    sys.path.insert(0, str(SOURCES.parent))
+    from api_fixture import collect_profiles
+
     if sum((isolated_echo, isolated_sa818, turn_fixture is not None)) > 1:
         raise ValueError("native isolated fixture choices are mutually exclusive")
     isolated = isolated_echo or isolated_sa818 or turn_fixture is not None
@@ -175,9 +282,7 @@ def review(
             raise ValueError("isolated SA818 fixture UART required")
     # Use a parent the dropped user can always traverse.
     with (
-        tempfile.TemporaryDirectory(
-            prefix="rptadv-native-review-", dir="/tmp"
-        ) as temporary,
+        tempfile.TemporaryDirectory(prefix="rpa-", dir="/tmp") as temporary,
         ExitStack() as uart_fixture,
     ):
         if isolated_sa818:
@@ -201,7 +306,8 @@ def review(
                 user = pwd.getpwnam("nobody")
                 uid, gid = user.pw_uid, user.pw_gid
             if isolated_sa818:
-                os.chown(serial_endpoint, uid, gid)
+                station = pwd.getpwnam("rpt-advanced")
+                os.chown(serial_endpoint, station.pw_uid, station.pw_gid)
                 serial_endpoint.chmod(0o600)
             stage.chmod(0o711)
             os.chown(work, uid, gid)
@@ -270,6 +376,7 @@ def review(
         ] != [f"{REVIEW}: test"]:
             raise RuntimeError(f"expected one native reviewer test: {inventory.stdout}")
         command.append("--nocapture")
+        paired_coverage = []
         try:
             statuses = []
             if isolated_echo:
@@ -282,11 +389,9 @@ def review(
                 cases = CASES
             if cli and not isolated:
                 cases += (MAINTENANCE_CASE,)
-            for case in cases:
+            for index, case in enumerate(cases):
                 print(f"Native standalone review {case}", flush=True)
                 case_environment = {**environment, "RPTADV_HAL_REVIEW_CASE": case}
-                if turn_fixture is not None:
-                    case_environment["RPTADV_TURN_FIXTURE_DIR"] = str(turn_fixture)
                 if template:
                     case_environment["LLVM_PROFILE_FILE"] = str(
                         work / f"{case}-{Path(template).name}"
@@ -307,10 +412,66 @@ def review(
                     shutil.copyfile(SOURCES / "terminal_speech_worker.py", worker)
                     worker.chmod(0o755)
                     case_environment["RPTADV_SHERPA_WORKER"] = str(worker)
-                statuses.append(run_case(command, case_environment))
+                paired = case in BOOTSTRAP_CASES or case.startswith(
+                    ("standalone-", "native-private-")
+                )
+                if paired:
+                    # Keep nested Unix sockets below Linux sun_path without changing case IDs.
+                    with paired_api(stage / f"p{index}", case) as (
+                        case_work,
+                        privilege,
+                        api_environment,
+                    ):
+                        case_environment.update(api_environment)
+                        if turn_fixture is not None:
+                            # The relay fixture is generated by the outer isolated
+                            # runner. Copy only the three inputs the station reads.
+                            station = pwd.getpwnam("rpt-advanced")
+                            target = case_work / "turn"
+                            target.mkdir(mode=0o700)
+                            os.chown(target, station.pw_uid, station.pw_gid)
+                            for name in (
+                                "ca.der",
+                                "tls.credentials",
+                                "udp.credentials",
+                            ):
+                                source = turn_fixture / name
+                                assert not source.is_symlink() and source.is_file(), (
+                                    source
+                                )
+                                file = target / name
+                                with source.open("rb") as supplied:
+                                    data = supplied.read(65537)
+                                assert 0 < len(data) <= 65536, source
+                                file.write_bytes(data)
+                                os.chown(file, station.pw_uid, station.pw_gid)
+                                file.chmod(0o400)
+                            case_environment["RPTADV_TURN_FIXTURE_DIR"] = str(target)
+                        if template:
+                            case_environment["LLVM_PROFILE_FILE"] = str(
+                                case_work / f"{case}-{Path(template).name}"
+                            )
+                            paired_coverage.append(case_work)
+                        statuses.append(
+                            run_case(
+                                [
+                                    *privilege,
+                                    reviewer,
+                                    "--exact",
+                                    REVIEW,
+                                    "--nocapture",
+                                ],
+                                case_environment,
+                            )
+                        )
+                else:
+                    statuses.append(run_case(command, case_environment))
         finally:
             if template:
-                profiles = collect_profiles(work, Path(template).parent)
+                profiles = sum(
+                    collect_profiles(root, Path(template).parent)
+                    for root in [work, *paired_coverage]
+                )
                 print(
                     f"Collected {profiles} native review coverage profiles", flush=True
                 )

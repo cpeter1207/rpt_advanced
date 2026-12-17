@@ -12,7 +12,6 @@ SupplementaryGroups=audio dialout
 ExecStart=/usr/bin/rpt-advanced --foreground /etc/rpt_advanced/rpt_advanced.service.json
 Environment=RPT_ADVANCED_STATION_RELOAD=1
 ExecReload=/usr/bin/rpt-advanced-cli station-reload
-ImportCredential=rpt-advanced.tls.*
 ImportCredential=rpt-advanced.aead.*
 Environment=RPT_ADVANCED_SERVICE_ACTIONS=1
 RestartForceExitStatus=75
@@ -27,6 +26,7 @@ StateDirectory=rpt-advanced
 LogsDirectory=rpt-advanced
 RuntimeDirectory=rpt-advanced
 RuntimeDirectoryMode=0700
+ReadWritePaths=/run/rpt-advanced-control
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

@@ -147,7 +147,7 @@ fn attach_authenticated_caller(caller: &mut Caller, client: &Client<'_>, calls: 
     );
 }
 
-pub(in super::super) fn run(scenario: &Scenario<'_>) {
+pub(in super::super) fn run(scenario: &PairedScenario<'_>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(12)))
