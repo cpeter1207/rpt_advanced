@@ -518,16 +518,15 @@ impl StatusApi {
             return Err(Fault::TooLarge);
         }
         if stream {
-            self.stream(request, route, api, boot, query)
+            self.stream(request, api, boot, query)
         } else {
-            self.snapshot(request, route, api, boot, query)
+            self.snapshot(request, api, boot, query)
         }
     }
 
     fn stream(
         &self,
         request: &AdmittedRequest,
-        route: &Route,
         api: &Api,
         boot: Id,
         query: Query,
@@ -539,12 +538,12 @@ impl StatusApi {
                     .expect("status observations")
                     .capture(&query.selection)?;
             }
-            return public_read(
-                request,
-                route,
-                api,
-                StatusRead::Upgrade(query.selection.selector),
-            );
+            return api
+                .project(
+                    "",
+                    ReadBody::Status(StatusRead::Upgrade(query.selection.selector)),
+                )
+                .map(Output::Http);
         }
         let (sink, mut stream) = StatusStream::new(boot.to_string(), Vec::new(), query.meter_hz);
         // Bind to the account resolved at admission, never to a reusable login name.
@@ -571,7 +570,6 @@ impl StatusApi {
     fn snapshot(
         &self,
         request: &AdmittedRequest,
-        route: &Route,
         api: &Api,
         boot: Id,
         query: Query,
@@ -608,22 +606,8 @@ impl StatusApi {
             }
             StatusRead::Page(Box::new(page))
         };
-        public_read(request, route, api, read)
+        api.project("", ReadBody::Status(read)).map(Output::Http)
     }
-}
-
-fn public_read(
-    request: &AdmittedRequest,
-    route: &Route,
-    api: &Api,
-    read: StatusRead,
-) -> Result<Output, Fault> {
-    let reply = if request.wants_projection() {
-        api.project("", ReadBody::Status(read))?
-    } else {
-        presentation::response(&api.mount, route, read).map_err(|_| Fault::Unavailable)?
-    };
-    Ok(Output::Http(reply))
 }
 
 pub(super) enum Output {

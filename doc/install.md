@@ -92,7 +92,7 @@ installed host needs them.
 
 ## Set up standalone
 
-1. Stop Asterisk if it uses the same radio:
+1. Stop Asterisk if it is the provisioned station on this appliance:
 
    ```sh
    sudo systemctl stop asterisk
@@ -106,15 +106,14 @@ installed host needs them.
    authorities, server certificate chain and authorized client identities.
    Keep the document root- or service-owned and writable only by its owner.
 
-3. Provision the credential names listed in that document. The TLS entries use
-   the `rpt-advanced.tls.` prefix. Supply DER certificates and a DER server
-   private key. Each admitted client has a distinct service identity and pinned
-   leaf certificate issued by a configured client CA. The store key uses
-   `rpt-advanced.aead.<write_key_id>`. The standalone unit imports these
-   namespaces into its private systemd credentials directory. Provide at least
-   the listener credentials before startup. A missing store key leaves verified
-   public configuration readable through authenticated management.
-
+3. Provision the credential names listed in that document. Each service
+   receives its own systemd `LoadCredential=` entries with the
+   `rpt-advanced.tls.` prefix. Give the station the configured client CA and
+   pinned client leaves, not the HTTPS server certificate chain or private key.
+   Give the API the client trust, server certificate chain and private key, not
+   the store key. Certificates and key files are DER. The station's store key
+   is `rpt-advanced.aead.<write_key_id>` and remains in the station-only
+   credential namespace.
    For a new store, run `rpt-advanced-store init ROOT UUID KEY_ID` as the
    service account, with the delivered 32-byte store key in the same credential
    namespace. Use the root, UUID and key ID from the service JSON. This creates
@@ -123,9 +122,9 @@ installed host needs them.
 4. Start the service and check its log.
 
    ```sh
-   sudo systemctl enable --now rpt-advanced
-   systemctl status rpt-advanced
-   sudo journalctl -u rpt-advanced -n 50 --no-pager
+   sudo systemctl enable --now rpt-advanced rpt-advanced-api
+   systemctl status rpt-advanced rpt-advanced-api
+   sudo journalctl -u rpt-advanced -u rpt-advanced-api -n 50 --no-pager
    ```
 
    The authenticated management service starts with zero radio ports. Configure
@@ -288,27 +287,52 @@ confirm the reload over a private socket. This works while HTTPS is down.
 The journal records the station boot ID and request ID. If confirmation
 times out, use those IDs to check the original receipt and the active
 revision through the authenticated API before submitting another reload.
-Restart the unit to refresh systemd credentials or listener provisioning.
+Rotating the HTTPS server identity restarts only the API unit; the station and
+its active sessions remain running.
 
-To upgrade standalone:
+### Upgrading a station with the former in-process listener
 
-```sh
-sudo apt-get update
-sudo apt-get install --only-upgrade rpt-advanced
-sudo systemctl restart rpt-advanced
-```
-
-Restart after a package upgrade, then repeat the radio checks. A restart drops
-live links; configured permanent links will retry.
+Deploy the compatible controller, API and watchdog packages together in a
+maintenance window. Complete any certificate rotation already started under
+the old packages before upgrading. Review local systemd drop-ins: deliver the
+client trust and store key to the station, remove old station server TLS
+credentials, and deliver the server identity only to the API. Confirm the
+selected station owns the protected socket directory and the API group can
+traverse it. Start the two services and verify the existing authenticated
+URL and active revision. A station restart drops live links; configured
+permanent links retry. To roll back, reinstall the previous compatible
+package cohort; there is no listener mode setting.
 
 ## Set up the Asterisk controller
 
 Stop standalone if it owns this store or radio. Provision the same service
 document format at `rpt_advanced.service.json` in Asterisk's configuration
 directory, usually `/etc/asterisk`. Give the Asterisk service account access
-to the protected store. Configure `ImportCredential=rpt-advanced.tls.*` and
-`ImportCredential=rpt-advanced.aead.*` in its systemd service drop-in. The
-radio driver's own `/etc/asterisk/usbradioplus.conf` remains provider-owned.
+to the protected store. The separate API service owns HTTPS for either
+controller host. Before starting Asterisk, stop the standalone station and
+provision `/run/rpt-advanced-control` with Asterisk as owner, the API group
+(`rpt-advanced-api`), and mode `2750`. Use a local tmpfiles override so the
+ownership survives reboot. The fixed socket is exclusive to one station on
+the appliance. The API service must load the matching Asterisk service
+document and server credentials. Add this API unit drop-in at
+`/etc/systemd/system/rpt-advanced-api.service.d/station-account.conf`:
+
+```ini
+[Service]
+Environment=RPT_ADVANCED_STATION_ACCOUNT=asterisk
+```
+
+This identifies the one local station account that the API verifies on
+the private socket. Without the setting, the API expects the standalone
+`rpt-advanced` account, not Asterisk. Both processes use
+`/run/rpt-advanced-control/api.sock` by default. For a separately provisioned
+runtime directory, set `RPT_ADVANCED_STATION_RUNTIME_DIRECTORY` to the same
+absolute directory for both processes. It must already exist, belong to the
+station account, and allow no group or other writes or symlinked components.
+The filename is always `api.sock`; an invalid override fails rather than
+falling back. Give Asterisk only the client trust credentials and store
+key; it does not need the HTTPS server key. The radio
+driver's own `/etc/asterisk/usbradioplus.conf` remains provider-owned.
 
 In `/etc/asterisk/modules.conf`, load the radio driver before the controller:
 

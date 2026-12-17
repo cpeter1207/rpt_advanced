@@ -35,7 +35,7 @@ def test_standalone_package_is_independent_from_asterisk_adapter() -> None:
 
     assert "asterisk" not in standalone
     assert "app-rpt-advanced" not in standalone
-    assert "rpt-advanced" not in adapter
+    assert all(dep.strip().split()[0] != "rpt-advanced" for dep in adapter.split(","))
     assert "${asterisk:depends}" in adapter
 
 
@@ -202,6 +202,27 @@ def test_standalone_package_declares_its_service_account_provisioner() -> None:
     assert "adduser --system --group" in postinst
 
 
+def test_standalone_service_allows_only_the_fixed_api_socket_directory() -> None:
+    unit = (ROOT / "debian/rpt-advanced.service").read_text().splitlines()
+    assert "ReadWritePaths=/run/rpt-advanced-control" in unit
+    assert "ProtectSystem=strict" in unit
+    assert "ImportCredential=rpt-advanced.aead.*" in unit
+    assert not any(
+        line.startswith("ImportCredential=rpt-advanced.tls.") for line in unit
+    )
+    assert not any("RPT_ADVANCED_EXTERNAL_API" in line for line in unit)
+
+
+def test_only_host_packages_require_the_api_and_break_old_watchdogs() -> None:
+    stanzas = package_stanzas()
+    for host in ("rpt-advanced", "app-rpt-advanced"):
+        assert "rpt-advanced-api (>= 0.1.0~alpha3-1)" in depends(stanzas[host])
+        assert "rpt-advanced-watchdog" not in depends(stanzas[host])
+        assert "Breaks: rpt-advanced-watchdog (<< 0.1.0~alpha4-1)" in stanzas[host]
+    assert "rpt-advanced-api" not in stanzas["librptadv-product3"]
+    assert "rpt-advanced-watchdog" not in stanzas["librptadv-product3"]
+
+
 def test_site_packages_are_optional_and_separately_installable() -> None:
     stanzas = package_stanzas()
     for name in ("gpiod", "hwmon"):
@@ -244,11 +265,13 @@ if __name__ == "__main__":
         test_either_host_installs_the_dynamically_loaded_echolink_runtime,
         test_radio_product_dependency_does_not_require_the_asterisk_integration,
         test_standalone_package_declares_its_service_account_provisioner,
+        test_standalone_service_allows_only_the_fixed_api_socket_directory,
         test_standalone_build_profile_excludes_asterisk_adapter_packages,
         test_resolver_runtime_and_development_manifests,
         test_jitter_runtime_and_development_manifests,
         test_factory_catalog_has_a_compatible_separate_provider,
         test_site_packages_are_optional_and_separately_installable,
+        test_only_host_packages_require_the_api_and_break_old_watchdogs,
     )
     for test in tests:
         test()

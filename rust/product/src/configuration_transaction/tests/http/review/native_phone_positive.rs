@@ -996,7 +996,7 @@ fn registration_retires_authenticated_caller(
     );
 }
 
-pub(in super::super) fn positive_phone(scenario: &Scenario<'_>) {
+pub(in super::super) fn positive_phone(scenario: &PairedScenario<'_>) {
     let case = std::env::var(CASE);
     if case.as_deref() != Ok("native-private-mailbox-suspended") {
         return exercise_positive_phone(scenario, None);
@@ -1045,7 +1045,7 @@ fn create_owned_caller_mailbox(client: &Client<'_>) {
     assert_eq!(mailbox.body["mailbox"]["pin_configured"], true);
 }
 
-fn exercise_positive_phone(scenario: &Scenario<'_>, suspend: Option<&AtomicBool>) {
+fn exercise_positive_phone(scenario: &PairedScenario<'_>, suspend: Option<&AtomicBool>) {
     const REMOVAL_DIALOG: u32 = 11;
 
     let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());

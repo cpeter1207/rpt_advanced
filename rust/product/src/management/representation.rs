@@ -10,13 +10,11 @@ use rptadv_controller_routes::schema::Description;
 use rptadv_peer_support::https::{PublicRead, ReadBody, Response};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 pub(super) struct Api {
     pub mount: String,
     pub routes: BTreeMap<String, Route>,
     description: Description,
-    openapi: OnceLock<Result<Value, Fault>>,
 }
 
 pub(super) fn binding_id(s: &Snapshot, r: &Route, p: Parameters<'_>) -> Option<Id> {
@@ -100,7 +98,6 @@ impl Api {
             mount: description.mount.clone(),
             routes,
             description,
-            openapi: OnceLock::new(),
         })
     }
 
@@ -220,12 +217,6 @@ impl Api {
             links["rpt:preview"] = self.href(&format!("{relative}preview/"));
         }
         match r.target {
-            Target::OpenApi => {
-                return self
-                    .openapi
-                    .get_or_init(|| super::stage::describe(&self.description))
-                    .clone();
-            }
             Target::Schema | Target::Profile => {
                 let name = p.name.ok_or(Fault::Missing)?;
                 if r.target == Target::Schema && name == "json-patch" {
@@ -278,9 +269,6 @@ impl Api {
                 }
             }
             Target::Relation => body = super::stage::relation(&self.routes, p.name)?,
-            Target::Navigation if r.view.is_none() => {
-                return Ok(super::stage::root(&self.mount, &self.routes, r, None));
-            }
             Target::Navigation if r.path == "/status/" && s.is_none() => {
                 body["status"] = state(s, live);
                 links["up"] = self.href("/");
@@ -702,6 +690,13 @@ mod tests {
     fn read_without_snapshot(api: &Api, path: &str) -> Result<Value, Fault> {
         let target = format!("{}{path}", api.mount);
         let (route, parameters) = api.lookup(&target)?;
+        if path == "/" {
+            // Public root is presented by the separate frontend from the station's inventory.
+            let mut response = api.project("", ReadBody::Root(None))?;
+            let read = response.extensions_mut().remove::<PublicRead>().unwrap();
+            let response = super::super::stage::present(target.parse().unwrap(), read).unwrap();
+            return Ok(serde_json::from_slice(response.body()).unwrap());
+        }
         api.read(
             route,
             parameters,

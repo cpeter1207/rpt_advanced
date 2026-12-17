@@ -1137,7 +1137,11 @@ impl Client<'_> {
         } else {
             c.output().unwrap()
         };
-        assert!(output.status.success(), "curl transport failed");
+        assert!(
+            output.status.success(),
+            "curl transport failed for {method} {path}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let boundary = output
             .stdout
             .windows(4)
@@ -1978,46 +1982,87 @@ fn cert(dir: &Path, name: &str) -> CertificateDer<'static> {
     CertificateDer::from(result.stdout)
 }
 
-fn start_review_listener(dir: &Path) -> (Listener, rptadv_peer_support::https::CoordinatorInbox) {
+struct ReviewListener {
+    frontend: Listener,
+    // Dropping the frontend inbox closes TLS admission, even though requests go to the station.
+    _frontend_inbox: rptadv_peer_support::https::CoordinatorInbox,
+    station: rptadv_peer_support::https::StationListener,
+}
+
+impl ReviewListener {
+    fn local_addr(&self) -> std::net::SocketAddr {
+        self.frontend.local_addr()
+    }
+
+    fn poll<R: crate::management::Runtime>(
+        &self,
+        coordinator: &Coordinator<R>,
+        inbox: &mut rptadv_peer_support::https::CoordinatorInbox,
+    ) -> bool {
+        coordinator.report_listener_events(self.station.take_diagnostics().events());
+        coordinator.report_listener_events(self.frontend.take_diagnostics().events());
+        coordinator.poll(inbox)
+    }
+}
+
+fn start_review_listener(
+    dir: &Path,
+) -> (ReviewListener, rptadv_peer_support::https::CoordinatorInbox) {
     let privkey = Command::new("openssl")
         .args(["pkcs8", "-topk8", "-nocrypt", "-outform", "DER", "-in"])
         .arg(dir.join("server.key"))
         .output()
         .unwrap();
     assert!(privkey.status.success());
-    let trust = ServiceTrust::new(
-        vec![cert(dir, "client")],
-        ["cli", "nginx", "apache", "appliance-management-probe"]
-            .into_iter()
-            .map(|service| {
-                (
-                    ServiceTrust::leaf_pin(&cert(dir, service)),
-                    ServiceId::new(service).unwrap(),
-                )
-            })
-            .collect(),
-    )
-    .unwrap()
-    .with_browser_principal_proxies([ServiceTrust::leaf_pin(&cert(dir, "nginx"))])
-    .unwrap();
+    let trust = || {
+        ServiceTrust::new(
+            vec![cert(dir, "client")],
+            ["cli", "nginx", "apache", "appliance-management-probe"]
+                .into_iter()
+                .map(|service| {
+                    (
+                        ServiceTrust::leaf_pin(&cert(dir, service)),
+                        ServiceId::new(service).unwrap(),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap()
+        .with_browser_principal_proxies([ServiceTrust::leaf_pin(&cert(dir, "nginx"))])
+        .unwrap()
+    };
     let address = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
-    Listener::start(
+    let socket = dir.join(format!("review-{}.sock", address.port()));
+    let uid = rptadv_station_ipc::service_uid();
+    let (station, inbox) =
+        rptadv_peer_support::https::StationIngress::bind(&socket, uid, Arc::new(trust())).unwrap();
+    let (frontend, frontend_inbox) = Listener::start(
         address,
         ServerIdentity::new(
             vec![cert(dir, "server")],
             PrivateKeyDer::try_from(privkey.stdout).unwrap(),
         ),
-        trust,
+        trust(),
         OriginPolicy::new(
             vec!["localhost".into(), format!("localhost:{}", address.port())],
             vec!["https://console.local".into()],
         )
-        .unwrap(),
+        .unwrap()
+        .with_station(socket, uid)
+        .with_presenter(rptadv_controller_api_client::present),
     )
-    .unwrap()
+    .unwrap();
+    (
+        ReviewListener {
+            frontend,
+            _frontend_inbox: frontend_inbox,
+            station,
+        },
+        inbox,
+    )
 }
 
 fn first_status_stream_frame(
@@ -2066,9 +2111,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             .env("RPTADV_HAL_TEST_CHILD", "1");
         let case = std::env::var("RPTADV_HAL_REVIEW_CASE");
         if case.as_deref() == Ok("managed-external-api") {
-            child
-                .env("RPT_ADVANCED_EXTERNAL_API", "1")
-                .env("RUNTIME_DIRECTORY", "/run/rpt-advanced");
+            child.env("RUNTIME_DIRECTORY", "/run/rpt-advanced");
         }
         if matches!(
             case.as_deref(),
@@ -2195,6 +2238,12 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
             "startup did not inhibit {activation:?} for the selected revision"
         );
     }
+    if let Some(profile) = std::env::var_os("RPTADV_TEST_PAIRED_API_PROFILE") {
+        let case = std::env::var("RPTADV_HAL_REVIEW_CASE").expect("paired API case");
+        drop(store);
+        review::run_paired(&case, &fixture, Path::new(&profile));
+        return;
+    }
     let dir = fixture.0.join("test-pki");
     fs::create_dir(&dir).unwrap();
     assert!(
@@ -2241,7 +2290,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
     let (frozen_bytes, prior_path) = thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Ordering::Acquire) {
-                if !app.poll_listener(&listener, &mut inbox) {
+                if !listener.poll(&app, &mut inbox) {
                     thread::sleep(Duration::from_millis(1));
                 }
             }
@@ -3553,7 +3602,7 @@ fn authenticated_edits_and_receipts_use_the_selected_store() {
     thread::scope(|s| {
         s.spawn(|| {
             while !done.load(Ordering::Acquire) {
-                if !restarted.poll_listener(&listener, &mut inbox) {
+                if !listener.poll(&restarted, &mut inbox) {
                     thread::sleep(Duration::from_millis(1));
                 }
             }

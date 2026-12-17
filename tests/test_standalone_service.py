@@ -38,7 +38,24 @@ def test_standalone_service_runs_as_dedicated_unprivileged_user() -> None:
     assert "rpt-advanced.cli." not in service
     assert "ExecReload=/bin/kill" not in service
     assert "rpt-advanced-cli (= ${binary:Version})" in package_stanza("rpt-advanced")
-    assert "ImportCredential=rpt-advanced.tls.*" in service
+    settings = service.splitlines()
+    credentials = {
+        line
+        for line in settings
+        if line.startswith(
+            (
+                "ImportCredential=",
+                "LoadCredential=",
+                "LoadCredentialEncrypted=",
+                "SetCredential=",
+                "SetCredentialEncrypted=",
+            )
+        )
+    }
+    # The vendor unit imports only store keys. Provisioning adds the explicit
+    # client CA and pinned leaves; the API alone receives the server identity.
+    assert credentials == {"ImportCredential=rpt-advanced.aead.*"}
+    assert "ReadWritePaths=/run/rpt-advanced-control" in settings
     assert "ImportCredential=rpt-advanced.aead.*" in service
     assert "Restart=on-failure" in service
     assert "NoNewPrivileges=yes" in service

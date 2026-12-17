@@ -222,11 +222,12 @@ def main() -> None:
         )
         radio_configuration = WorkingStore(directory)
         logfile = directory / "console.log"
-        with logfile.open("w", encoding="utf-8") as output:
+        with radio_configuration.api(), logfile.open("w", encoding="utf-8") as output:
             process = subprocess.Popen(
                 ["asterisk", "-f", "-C", str(configuration)],
                 stdin=subprocess.DEVNULL,
                 env=radio_configuration.environment,
+                **radio_configuration.station_process,
                 stdout=output,
                 stderr=subprocess.STDOUT,
             )

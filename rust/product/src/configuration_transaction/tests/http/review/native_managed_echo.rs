@@ -21,7 +21,7 @@ fn wait_marker(directory: &Path, name: &str, fixture: &mut Foreground) {
     }
 }
 
-pub(in super::super) fn activation(scenario: &Scenario<'_>) {
+pub(in super::super) fn activation(scenario: &PairedScenario<'_>) {
     let parent =
         std::env::var_os("RPTADV_TEST_PARENT_NETNS").expect("outer net namespace identity");
     let here = fs::read_link("/proc/self/ns/net").unwrap();

@@ -59,7 +59,7 @@ fn browser_login() -> Option<String> {
     std::env::var_os("RPTADV_TEST_API_RESTART").map(|_| format!("owner+{OWNER}"))
 }
 
-pub(in super::super) fn run(scenario: &Scenario<'_>, transceive: bool) {
+pub(in super::super) fn run(scenario: &PairedScenario<'_>, transceive: bool) {
     let (mut provision, address) = provisioning_with_browser(scenario, true);
     let mut accounts = None;
     if !transceive && let Some(directory) = std::env::var_os("RPTADV_TEST_API_RESTART") {

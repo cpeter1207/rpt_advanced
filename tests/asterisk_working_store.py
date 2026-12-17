@@ -6,6 +6,7 @@ import fcntl
 import http.client
 import json
 import os
+import pwd
 import socket
 import ssl
 import subprocess
@@ -13,6 +14,8 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+
+from api_fixture import collect_profiles, installed_api, owned_directory
 
 PORTS = "/api/v1/configuration/ports/"
 STATUS_PROTOCOL = "rptadv.status.v1"
@@ -78,15 +81,35 @@ class StatusSubscriber:
 
 
 class WorkingStore:
-    """The test owns the service document, keys, listener, store and operator identity."""
+    """An isolated Asterisk station with its own separately supervised HTTPS API."""
 
     def __init__(self, directory: Path):
         self.directory = directory
+        assert os.geteuid() == 0, (
+            "Asterisk/API integration requires separate service accounts"
+        )
+        asterisk = pwd.getpwnam("asterisk")
+        api = pwd.getpwnam("rpt-advanced-api")
+        assert asterisk.pw_uid != api.pw_uid
+        self.station_process = {
+            "user": asterisk.pw_uid,
+            "group": asterisk.pw_gid,
+            "extra_groups": (),
+        }
+        os.chown(directory, asterisk.pw_uid, api.pw_gid)
+        directory.chmod(0o710)
         credentials = directory / "credentials"
+        api_credentials = directory / "api-credentials"
         pki = directory / "pki"
         store = directory / "store"
-        for path in (credentials, pki, store):
+        socket_directory = directory / "control"
+        for path in (credentials, api_credentials, pki, store, socket_directory):
             path.mkdir(mode=0o700)
+        for path in (credentials, store):
+            os.chown(path, asterisk.pw_uid, asterisk.pw_gid)
+        os.chown(api_credentials, api.pw_uid, api.pw_gid)
+        os.chown(socket_directory, asterisk.pw_uid, api.pw_gid)
+        socket_directory.chmod(0o2750)
         subprocess.run(
             ["sh", "rust/peer-support/tests/https-pki.sh", pki],
             check=True,
@@ -94,12 +117,14 @@ class WorkingStore:
             stderr=subprocess.PIPE,
         )
 
-        def credential(name, data):
-            path = credentials / name
+        def credential(target, name, data):
+            path = target / name
             path.write_bytes(data)
+            owner = target.stat()
+            os.chown(path, owner.st_uid, owner.st_gid)
             path.chmod(0o400)
 
-        credential("rpt-advanced.aead.service-key-1", os.urandom(32))
+        credential(credentials, "rpt-advanced.aead.service-key-1", os.urandom(32))
         for name, cert in (
             ("server-leaf", "server"),
             ("client-ca", "client"),
@@ -108,8 +133,11 @@ class WorkingStore:
             der = subprocess.check_output(
                 ["openssl", "x509", "-in", pki / (cert + ".pem"), "-outform", "DER"]
             )
-            credential("rpt-advanced.tls." + name, der)
+            credential(api_credentials, "rpt-advanced.tls." + name, der)
+            if name != "server-leaf":
+                credential(credentials, "rpt-advanced.tls." + name, der)
         credential(
+            api_credentials,
             "rpt-advanced.tls.server-key",
             subprocess.check_output(
                 [
@@ -125,7 +153,22 @@ class WorkingStore:
             ),
         )
         credentials.chmod(0o500)
-        self.environment = dict(os.environ, CREDENTIALS_DIRECTORY=str(credentials))
+        self.environment = dict(
+            os.environ,
+            CREDENTIALS_DIRECTORY=str(credentials),
+            RPT_ADVANCED_STATION_RUNTIME_DIRECTORY=str(socket_directory),
+        )
+        self.profiles = None
+        if template := self.environment.get("LLVM_PROFILE_FILE"):
+            self.profiles = directory / "profiles"
+            owned_directory(self.profiles, asterisk.pw_uid, asterisk.pw_gid, 0o700)
+            self.profile_destination = Path(template).parent
+            label = f"{directory.parent.name}-{directory.name}"
+            self.environment["LLVM_PROFILE_FILE"] = str(
+                self.profiles / f"{label}-{Path(template).name}"
+            )
+        self.api_credentials = api_credentials
+        self.socket_directory = socket_directory
         fake = Path("build/asterisk-fixture").resolve()
         self.environment["LD_LIBRARY_PATH"] = os.pathsep.join(
             [
@@ -145,8 +188,12 @@ class WorkingStore:
             authorities=[f"localhost:{self.port}"],
         )
         service = directory / "rpt_advanced.service.json"
-        service.write_text(json.dumps(document), encoding="utf-8")
+        profile = json.dumps(document).encode()
+        service.write_bytes(profile)
+        os.chown(service, asterisk.pw_uid, asterisk.pw_gid)
         service.chmod(0o600)
+        credential(api_credentials, "rpt-advanced.tls.api-profile", profile)
+        api_credentials.chmod(0o500)
         subprocess.run(
             [
                 "/usr/bin/rpt-advanced-store",
@@ -158,12 +205,33 @@ class WorkingStore:
             env=self.environment,
             check=True,
             stdout=subprocess.PIPE,
+            **self.station_process,
         )
         self.context = ssl.create_default_context(cafile=str(pki / "backend.pem"))
         self.context.load_cert_chain(pki / "cli.pem", pki / "cli.key")
         self.context.set_alpn_protocols(["http/1.1"])
         self.ports = {}
         self.ready_offset = 0
+
+    @contextmanager
+    def api(self):
+        complete = False
+        try:
+            with installed_api(
+                self.directory, self.api_credentials, self.socket_directory, "asterisk"
+            ):
+                yield
+            complete = True
+        finally:
+            if self.profiles is not None:
+                count = collect_profiles(self.profiles, self.profile_destination)
+                print(
+                    f"Collected {count} native Asterisk coverage profiles", flush=True
+                )
+                if complete:
+                    assert count > 0, (
+                        "instrumented Asterisk fixture produced no profiles"
+                    )
 
     def verify_maintenance_recovery(self):
         """Exercise the installed CLI against this store and a fresh recovery destination."""
@@ -172,6 +240,7 @@ class WorkingStore:
         restored = self.directory / "restored"
         for path in (backup, restored):
             path.mkdir(mode=0o700)
+            os.chown(path, self.station_process["user"], self.station_process["group"])
 
         def run(operation, root, *args, expected=0):
             result = subprocess.run(
@@ -181,6 +250,7 @@ class WorkingStore:
                 capture_output=True,
                 text=True,
                 timeout=20,
+                **self.station_process,
             )
             assert result.returncode == expected and not result.stderr, result
             return json.loads(result.stdout)
@@ -267,6 +337,9 @@ class WorkingStore:
             except (ConnectionError, OSError):
                 if time.monotonic() >= deadline:
                     raise
+                time.sleep(0.05)
+                continue
+            if code == 503 and time.monotonic() < deadline:
                 time.sleep(0.05)
                 continue
             assert code == 200 and headers["etag"]

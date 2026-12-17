@@ -5,7 +5,7 @@ use std::os::unix::net::UnixListener;
 
 const STATUS: &str = "*70#";
 
-pub(in super::super) fn run(scenario: &Scenario<'_>) {
+pub(in super::super) fn run(scenario: &PairedScenario<'_>) {
     let socket = scenario.fixture.0.join("acct.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();

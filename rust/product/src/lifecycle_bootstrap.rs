@@ -10,7 +10,7 @@ use crate::management::{
 };
 use rpt_advanced_core::config::resources::candidate::ResourceId;
 use rptadv_peer_support::{
-    https::{CoordinatorInbox, Listener, StationIngress, StationListener, TransportProfile},
+    https::{CoordinatorInbox, StationIngress, StationListener, TransportProfile},
     sealed_records::KeyId,
     working_files::{CaptureLimits, WorkingFiles},
 };
@@ -18,6 +18,7 @@ use serde::Deserialize;
 use std::{
     ffi::OsStr,
     net::IpAddr,
+    os::unix::fs::MetadataExt,
     path::{Component, PathBuf},
 };
 
@@ -65,42 +66,6 @@ impl VoiceStoragePolicy {
     }
 }
 
-fn external_api(flag: Option<&OsStr>, runtime: Option<&OsStr>) -> Result<bool, RuntimeError> {
-    match flag {
-        None => Ok(false),
-        Some(value) if value == "1" && runtime == Some(OsStr::new("/run/rpt-advanced")) => Ok(true),
-        Some(_) => Err(RuntimeError::Preparation),
-    }
-}
-
-fn external_selected() -> Result<bool, RuntimeError> {
-    external_api(
-        std::env::var_os("RPT_ADVANCED_EXTERNAL_API").as_deref(),
-        std::env::var_os("RUNTIME_DIRECTORY").as_deref(),
-    )
-}
-
-enum Endpoint {
-    Local(Listener),
-    Private(StationListener),
-}
-
-impl Endpoint {
-    fn poll<R: crate::management::Runtime>(
-        &self,
-        coordinator: &Coordinator<R>,
-        inbox: &mut CoordinatorInbox,
-    ) -> bool {
-        match self {
-            Self::Local(listener) => coordinator.poll_listener(listener, inbox),
-            Self::Private(listener) => {
-                coordinator.report_listener_events(listener.take_diagnostics().events());
-                coordinator.poll(inbox)
-            }
-        }
-    }
-}
-
 impl Provisioning {
     fn decode(bytes: &[u8]) -> Result<Self, RuntimeError> {
         if bytes.len() > LIMIT {
@@ -133,29 +98,17 @@ impl Provisioning {
             .map_err(|_| RuntimeError::Preparation)
     }
 
-    /// Use the installed API account and socket only for the standalone split.
     fn listener(
         &self,
         socket: &Path,
         lookup: fn(&str) -> std::io::Result<u32>,
-    ) -> Result<(Endpoint, CoordinatorInbox), RuntimeError> {
-        if external_selected()? {
-            let uid = lookup("rpt-advanced-api").map_err(|_| RuntimeError::Preparation)?;
-            let trust = self
-                .tls
-                .station_trust()
-                .map_err(|_| RuntimeError::Preparation)?;
-            let (listener, inbox) = StationIngress::bind(socket, uid, Arc::new(trust))
-                .map_err(|_| RuntimeError::Preparation)?;
-            return Ok((Endpoint::Private(listener), inbox));
-        }
-        let (identity, trust, policy) = self
+    ) -> Result<(StationListener, CoordinatorInbox), RuntimeError> {
+        let uid = lookup("rpt-advanced-api").map_err(|_| RuntimeError::Preparation)?;
+        let trust = self
             .tls
-            .transport()
+            .station_trust()
             .map_err(|_| RuntimeError::Preparation)?;
-        Listener::start(self.tls.listen(), identity, trust, policy)
-            .map(|(listener, inbox)| (Endpoint::Local(listener), inbox))
-            .map_err(|_| RuntimeError::Preparation)
+        StationIngress::bind(socket, uid, Arc::new(trust)).map_err(|_| RuntimeError::Preparation)
     }
 }
 
@@ -170,23 +123,40 @@ fn speech_cache_directory(store: &Path, state_directories: &OsStr) -> Option<Pat
         .then_some(cache)
 }
 
+// An explicitly provisioned host directory must have the same protections as
+// the appliance's default. A bad override never falls back to another socket.
+fn station_socket(directory: Option<&OsStr>, uid: u32) -> Option<PathBuf> {
+    let Some(directory) = directory else {
+        return Some(PathBuf::from("/run/rpt-advanced-control/api.sock"));
+    };
+    let components = directory.as_encoded_bytes().strip_prefix(b"/")?;
+    if components
+        .split(|byte| *byte == b'/')
+        .any(|part| part.is_empty() || matches!(part, b"." | b".."))
+    {
+        return None;
+    }
+    let directory = Path::new(directory);
+    let metadata = std::fs::symlink_metadata(directory).ok()?;
+    if !metadata.is_dir()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o022 != 0
+        || directory.canonicalize().ok()?.as_path() != directory
+    {
+        return None;
+    }
+    Some(directory.join("api.sock"))
+}
+
 /// Validate the provisioned service and its verified selected generation without binding
 /// the listener, taking a writer lease, editing the store, or opening a physical device.
 fn check(bytes: &[u8]) -> Result<crate::management::PreparedConfiguration, RuntimeError> {
     use crate::configuration_transaction::{StartupStatus, Transaction};
     let config = Provisioning::decode(bytes)?;
-    if external_selected()? {
-        config
-            .tls
-            .station_trust()
-            .map_err(|_| RuntimeError::Preparation)?;
-    } else {
-        let (identity, _, _) = config
-            .tls
-            .transport()
-            .map_err(|_| RuntimeError::Preparation)?;
-        identity.validate().map_err(|_| RuntimeError::Preparation)?;
-    }
+    config
+        .tls
+        .station_trust()
+        .map_err(|_| RuntimeError::Preparation)?;
     config.webrtc_relay()?;
     let expected: ResourceId = config
         .store_uuid
@@ -266,10 +236,13 @@ unsafe extern "C" fn start_management(
             identity,
             STORE_LIMITS,
         )?);
-        let (listener, mut inbox) = config.listener(
-            Path::new("/run/rpt-advanced-control/api.sock"),
-            rptadv_station_ipc::local_service_uid,
-        )?;
+        let socket = station_socket(
+            std::env::var_os("RPT_ADVANCED_STATION_RUNTIME_DIRECTORY").as_deref(),
+            rptadv_station_ipc::service_uid(),
+        )
+        .ok_or(RuntimeError::Preparation)?;
+        let (listener, mut inbox) =
+            config.listener(&socket, rptadv_station_ipc::local_service_uid)?;
         let access = config
             .access
             .as_ref()
@@ -352,7 +325,8 @@ unsafe extern "C" fn start_management(
                 .name("rpt-management-http".into())
                 .spawn(move || {
                     while station.accepting.load(Ordering::Acquire) {
-                        if !listener.poll(&coordinator, &mut inbox) {
+                        coordinator.report_listener_events(listener.take_diagnostics().events());
+                        if !coordinator.poll(&mut inbox) {
                             std::thread::park_timeout(std::time::Duration::from_millis(2));
                         }
                     }
@@ -497,9 +471,11 @@ pub(crate) fn private_poll<R: crate::management::Runtime>(
             .is_err()
     );
     let (endpoint, mut inbox) = config.listener(socket, lookup).unwrap();
-    assert!(matches!(endpoint, Endpoint::Private(_)));
     assert!(config.listener(socket, lookup).is_err());
-    move |coordinator| endpoint.poll(coordinator, &mut inbox)
+    move |coordinator| {
+        coordinator.report_listener_events(endpoint.take_diagnostics().events());
+        coordinator.poll(&mut inbox)
+    }
 }
 
 #[cfg(test)]
@@ -507,22 +483,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn external_listener_requires_an_explicit_standalone_selection() {
-        let yes = Some(OsStr::new("1"));
-        let directory = Some(OsStr::new("/run/rpt-advanced"));
-        assert!(!external_api(None, None).unwrap());
-        assert!(!external_api(None, directory).unwrap());
-        assert!(external_api(yes, directory).unwrap());
-        for (flag, runtime) in [
-            (yes, None),
-            (yes, Some(OsStr::new("/run/asterisk"))),
-            (Some(OsStr::new("true")), directory),
+    fn station_socket_accepts_only_the_provisioned_protected_directory() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let uid = rptadv_station_ipc::service_uid();
+        assert_eq!(
+            station_socket(None, uid).as_deref(),
+            Some(Path::new("/run/rpt-advanced-control/api.sock"))
+        );
+        for invalid in [
+            "",
+            "relative",
+            "/",
+            "/./tmp",
+            "/tmp/../run",
+            "/tmp//run",
+            "/tmp/",
         ] {
-            assert!(matches!(
-                external_api(flag, runtime),
-                Err(RuntimeError::Preparation)
-            ));
+            assert_eq!(station_socket(Some(OsStr::new(invalid)), uid), None);
         }
+
+        let root = std::env::temp_dir().join(format!("rpt-station-dir-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let directory = root.join("station");
+        let alias = root.join("alias");
+        assert_eq!(station_socket(Some(directory.as_os_str()), uid), None);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            station_socket(Some(directory.as_os_str()), uid),
+            Some(directory.join("api.sock"))
+        );
+        assert_eq!(station_socket(Some(directory.as_os_str()), uid ^ 1), None);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(station_socket(Some(directory.as_os_str()), uid), None);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::create_dir(directory.join("nested")).unwrap();
+        symlink(&directory, &alias).unwrap();
+        assert_eq!(station_socket(Some(alias.as_os_str()), uid), None);
+        assert_eq!(
+            station_socket(Some(alias.join("nested").as_os_str()), uid),
+            None
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

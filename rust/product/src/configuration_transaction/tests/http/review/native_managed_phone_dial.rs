@@ -235,7 +235,7 @@ fn withdraw(
     }
 }
 
-pub(in super::super) fn run(scenario: &Scenario<'_>, case: &str) {
+pub(in super::super) fn run(scenario: &PairedScenario<'_>, case: &str) {
     let test_hangup = case == "standalone-managed-phone-hangup";
     let test_progress = case == "standalone-managed-phone-progress";
     let terminal = case == "standalone-managed-phone-progress-terminal";
