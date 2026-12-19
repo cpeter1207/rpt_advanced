@@ -62,6 +62,7 @@ unsafe fn text(span: abi::ByteSpan, maximum: usize) -> Result<String, Error> {
 pub struct Provider {
     pub(super) api: Api,
     context: NonNull<abi::Context>,
+    prepare_timed: Option<abi::PrepareTimed>,
     // Drop only after context_destroy has returned.
     _library: Library,
 }
@@ -85,11 +86,31 @@ impl Provider {
         }
         .map_err(|_| Error::Load)?;
         let api = unsafe { Api::open(descriptor()) }.map_err(|_| Error::Contract)?;
+        let prepare_timed = match unsafe {
+            library.get::<unsafe extern "C" fn() -> *const abi::TimingDescriptor>(
+                b"rptadv_echolink_timing_descriptor_v1\0",
+            )
+        } {
+            Err(_) => None,
+            Ok(descriptor) => {
+                let ptr = unsafe { descriptor() };
+                // Only the size/version header is guaranteed at this point.
+                if ptr.is_null() || !ptr.is_aligned() {
+                    return Err(Error::Contract);
+                }
+                let [size, version] = unsafe { ptr.cast::<[u32; 2]>().read() };
+                if version != 1 || (size as usize) < std::mem::size_of::<abi::TimingDescriptor>() {
+                    return Err(Error::Contract);
+                }
+                Some(unsafe { (*ptr).account_prepare_timed }.ok_or(Error::Contract)?)
+            }
+        };
         let mut context = std::ptr::null_mut();
         completed(unsafe { api.table().context_create.unwrap()(config, &mut context) })?;
         Ok(Arc::new(Self {
             api,
             context: NonNull::new(context).ok_or(Error::Contract)?,
+            prepare_timed,
             _library: library,
         }))
     }
@@ -105,19 +126,36 @@ impl Provider {
         config: &abi::AccountConfig,
         secrets: &abi::AccountSecrets,
     ) -> Result<Arc<Account>, Error> {
+        self.prepare_with(config, |out| unsafe {
+            self.api.table().account_prepare.unwrap()(self.context.as_ptr(), config, secrets, out)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn prepare_timed(
+        self: &Arc<Self>,
+        config: &abi::TimedAccountConfig,
+        secrets: &abi::AccountSecrets,
+    ) -> Result<Arc<Account>, Error> {
+        let prepare = self
+            .prepare_timed
+            .ok_or(Error::Status(abi::Status::Unsupported))?;
+        self.prepare_with(&config.prefix, |out| unsafe {
+            prepare(self.context.as_ptr(), config, secrets, out)
+        })
+    }
+
+    fn prepare_with(
+        self: &Arc<Self>,
+        config: &abi::AccountConfig,
+        prepare: impl FnOnce(*mut *mut abi::Account) -> abi::Status,
+    ) -> Result<Arc<Account>, Error> {
         if config.enabled != 0 && !self.api.prepared_media_available() {
             return Err(Error::Status(abi::Status::Unsupported));
         }
         let local = unsafe { text(config.local_node, 32) }?;
         let mut handle = std::ptr::null_mut();
-        completed(unsafe {
-            self.api.table().account_prepare.unwrap()(
-                self.context.as_ptr(),
-                config,
-                secrets,
-                &mut handle,
-            )
-        })?;
+        completed(prepare(&mut handle))?;
         Ok(Arc::new(Account {
             handle: NonNull::new(handle).ok_or(Error::Contract)?,
             provider: Arc::clone(self),

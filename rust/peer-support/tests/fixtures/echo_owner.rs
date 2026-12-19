@@ -624,6 +624,18 @@ unsafe extern "C" fn destroy_context(context: *mut abi::Context) {
     CONTEXTS.fetch_sub(1, Ordering::SeqCst);
     unsafe { drop(Box::from_raw(context.cast::<u8>())) };
 }
+static ACCOUNT_TIMING_CAPTURE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fixture_account_timing_begin() {
+    ACCOUNT_TIMING_CAPTURE.store(0, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fixture_account_timing() -> usize {
+    ACCOUNT_TIMING_CAPTURE.load(Ordering::Acquire)
+}
+
 unsafe extern "C" fn prepare(
     _: *mut abi::Context,
     config: *const abi::AccountConfig,
@@ -634,6 +646,16 @@ unsafe extern "C" fn prepare(
         unsafe { out.write(ptr::null_mut()) };
         return abi::Status::Failed;
     }
+    if ACCOUNT_TIMING_CAPTURE.load(Ordering::Acquire) != usize::MAX {
+        ACCOUNT_TIMING_CAPTURE.store(0, Ordering::Release);
+    }
+    unsafe { prepare_account(config, out) }
+}
+
+unsafe fn prepare_account(
+    config: *const abi::AccountConfig,
+    out: *mut *mut abi::Account,
+) -> abi::Status {
     ACCOUNTS.fetch_add(1, Ordering::SeqCst);
     unsafe { out.write(Box::into_raw(Box::new((*config).node_number)).cast()) };
     abi::Status::Ok
@@ -842,4 +864,70 @@ pub extern "C" fn rptadv_echolink_descriptor_v1() -> *const abi::Descriptor {
     }
     #[cfg(not(managed))]
     ptr::from_ref(&TABLE)
+}
+
+#[cfg(managed)]
+static TIMING_COMPANION_FAULT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(managed)]
+#[unsafe(no_mangle)]
+pub extern "C" fn fixture_timing_companion_fault(value: usize) {
+    TIMING_COMPANION_FAULT.store(value, Ordering::Release);
+}
+
+#[cfg(managed)]
+unsafe extern "C" fn prepare_timed_account(
+    _: *mut abi::Context,
+    config: *const abi::TimedAccountConfig,
+    _: *const abi::AccountSecrets,
+    out: *mut *mut abi::Account,
+) -> abi::Status {
+    let prefix = config.cast::<abi::AccountConfig>();
+    let complete = size_of::<abi::TimedAccountConfig>();
+    if (unsafe { (*prefix).struct_size } as usize) < complete {
+        return abi::Status::Invalid;
+    }
+    // This fixture receives the complete C-layout timed record.
+    let interval = unsafe {
+        config
+            .cast::<u8>()
+            .add(size_of::<abi::AccountConfig>())
+            .cast::<u32>()
+            .read()
+    };
+    if interval == 0 {
+        return abi::Status::Invalid;
+    }
+    ACCOUNT_TIMING_CAPTURE.store(interval as usize, Ordering::Release);
+    unsafe { prepare_account(prefix, out) }
+}
+
+#[cfg(managed)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rptadv_echolink_timing_descriptor_v1() -> *const abi::TimingDescriptor {
+    const SIZE: u32 = size_of::<abi::TimingDescriptor>() as u32;
+    static VALID: abi::TimingDescriptor = abi::TimingDescriptor {
+        struct_size: SIZE,
+        abi_version: 1,
+        account_prepare_timed: Some(prepare_timed_account),
+    };
+    static SHORT: abi::TimingDescriptor = abi::TimingDescriptor {
+        struct_size: 8,
+        ..VALID
+    };
+    static WRONG_VERSION: abi::TimingDescriptor = abi::TimingDescriptor {
+        abi_version: 2,
+        ..VALID
+    };
+    static MISSING_OPERATION: abi::TimingDescriptor = abi::TimingDescriptor {
+        account_prepare_timed: None,
+        ..VALID
+    };
+    match TIMING_COMPANION_FAULT.load(Ordering::Acquire) {
+        1 => ptr::null(),
+        2 => &SHORT,
+        3 => &WRONG_VERSION,
+        4 => &MISSING_OPERATION,
+        _ => &VALID,
+    }
 }

@@ -55,6 +55,106 @@ fn admission_barrier_retries_a_full_control_owner_and_preserves_fifo() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn gateway_validates_credential_shape_and_leaves_jitter_to_the_proxy_owner() {
+    use rptadv_peer_support::echolink::JitterTiming;
+
+    let fixture = support::Fixture::new("managed");
+    let library = unsafe { libloading::Library::new(&fixture.0) }.unwrap();
+    let count =
+        unsafe { library.get::<unsafe extern "C" fn() -> usize>(b"fixture_accounts\0") }.unwrap();
+    let provider = unsafe { Provider::load(&fixture.0, &abi::RuntimeConfig::default()) }.unwrap();
+    let backend = rptadv_control_standalone_adapter::rptadv_control_standalone_descriptor_v1();
+    let control = Arc::new(unsafe { Client::open(backend.cast(), "echo-typed-proxy", 8) }.unwrap());
+    let owner = Accounts::new(provider, control, |_| {});
+    let span = |data: &'static [u8]| abi::ByteSpan {
+        data: data.as_ptr(),
+        length: data.len(),
+    };
+    let settings = |enabled, kind| abi::AccountConfig {
+        enabled,
+        node_number: 1000,
+        local_node: span(b"1000"),
+        transport: abi::TransportConfig {
+            kind,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let jitter = JitterTiming {
+        minimum_ms: 60,
+        initial_ms: 40,
+        maximum_ms: 80,
+    };
+    let proxy = Some(span(b"fixture-separate-proxy"));
+    let prepare = |enabled, kind, password| unsafe {
+        owner.prepare_gateway(
+            &settings(enabled, kind),
+            span(b"fixture-directory"),
+            password,
+            [7; 16],
+            jitter,
+        )
+    };
+    for (enabled, kind, credential) in [(0, 1, proxy), (1, 0, proxy), (1, 1, None), (1, 2, proxy)] {
+        assert!(matches!(
+            prepare(enabled, kind, credential),
+            Err(Error::Contract)
+        ));
+    }
+    assert_eq!(unsafe { count() }, 0);
+    assert!(matches!(
+        prepare(1, 0, None),
+        Err(Error::Status(abi::Status::Invalid))
+    ));
+    assert_eq!(
+        unsafe { count() },
+        0,
+        "invalid Direct jitter must not retain its entry"
+    );
+    let proxy = prepare(1, 1, proxy).unwrap();
+    assert_eq!(proxy.station(), "07070707-0707-0707-0707-070707070707");
+    assert_eq!(proxy.account().observe().unwrap().node_number, 1000);
+    assert_eq!(unsafe { count() }, 1);
+    drop(proxy);
+    assert_eq!(unsafe { count() }, 0);
+
+    let begin = unsafe {
+        library
+            .get::<unsafe extern "C" fn()>(b"fixture_account_timing_begin\0")
+            .unwrap()
+    };
+    let capture = unsafe {
+        library
+            .get::<unsafe extern "C" fn() -> usize>(b"fixture_account_timing\0")
+            .unwrap()
+    };
+    unsafe { begin() };
+    // A successful old call still supplies only its original record.
+    drop(prepare(1, 1, Some(span(b"fixture-separate-proxy"))).unwrap());
+    assert_eq!(unsafe { capture() }, 0);
+    // The fixture owner is known to implement and capture the complete timed ABI.
+    for interval in [500, 680] {
+        let config = abi::TimedAccountConfig::new(
+            settings(1, 1),
+            std::num::NonZeroU32::new(interval).unwrap(),
+        );
+        let prepare = |proxy| unsafe {
+            owner.prepare_gateway_timed(&config, span(b"fixture-directory"), proxy, [7; 16], jitter)
+        };
+        let before = unsafe { capture() };
+        assert!(matches!(prepare(None), Err(Error::Contract)));
+        assert_eq!(unsafe { capture() }, before);
+        assert_eq!(unsafe { count() }, 0);
+        let account = prepare(Some(span(b"fixture-separate-proxy"))).unwrap();
+        assert_eq!(unsafe { capture() }, interval as usize);
+        assert_eq!(account.station(), "07070707-0707-0707-0707-070707070707");
+        drop(account);
+        assert_eq!(unsafe { count() }, 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn direct_exchange_requires_a_current_receipt_before_reporting_success() {
     use rptadv_peer_support::echolink::{Exchange, JitterTiming};
     use std::{
@@ -1178,4 +1278,52 @@ fn accounts_prepare_private_credentials_then_handoff_or_reject_without_leaking()
         drop(control);
         std::fs::remove_file(path).unwrap();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn timed_gateway_requires_a_valid_companion_from_its_own_provider() {
+    use rptadv_peer_support::echolink::JitterTiming;
+
+    let plain = support::Fixture::new("network");
+    let provider = unsafe { Provider::load(&plain.0, &abi::RuntimeConfig::default()) }.unwrap();
+    let backend = rptadv_control_standalone_adapter::rptadv_control_standalone_descriptor_v1();
+    let control =
+        Arc::new(unsafe { Client::open(backend.cast(), "echo-legacy-timing", 8) }.unwrap());
+    let owner = Accounts::new(provider, control, |_| {});
+    let config = abi::TimedAccountConfig::new(
+        abi::AccountConfig {
+            enabled: 1,
+            ..Default::default()
+        },
+        std::num::NonZeroU32::new(500).unwrap(),
+    );
+    let jitter = JitterTiming {
+        minimum_ms: 20,
+        initial_ms: 40,
+        maximum_ms: 100,
+    };
+    assert!(matches!(
+        unsafe {
+            owner.prepare_gateway_timed(&config, abi::ByteSpan::default(), None, [9; 16], jitter)
+        },
+        Err(Error::Status(abi::Status::Unsupported))
+    ));
+
+    let managed = support::Fixture::new("managed");
+    let library = unsafe { libloading::Library::new(&managed.0) }.unwrap();
+    let set_fault = unsafe {
+        library
+            .get::<unsafe extern "C" fn(usize)>(b"fixture_timing_companion_fault\0")
+            .unwrap()
+    };
+    for damage in [1, 2, 3, 4] {
+        unsafe { set_fault(damage) };
+        assert!(matches!(
+            unsafe { Provider::load(&managed.0, &abi::RuntimeConfig::default()) },
+            Err(Error::Contract)
+        ));
+    }
+    unsafe { set_fault(0) };
+    assert!(unsafe { Provider::load(&managed.0, &abi::RuntimeConfig::default()) }.is_ok());
 }
