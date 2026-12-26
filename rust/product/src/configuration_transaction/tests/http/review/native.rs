@@ -1601,8 +1601,9 @@ fn speech_upload_availability(client: &Client<'_>, runtime: &NativeRuntime) {
         );
     }
     // A disconnected upload must return before trying to start the voice worker.
+    let unused = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
     assert_eq!(
-        runtime.verify_speech_model(Path::new("cancelled-upload.onnx"), &|| true),
+        runtime.verify_speech_model(&unused, &unused, &|| true),
         Err(Fault::Unavailable)
     );
 }

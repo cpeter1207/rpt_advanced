@@ -2071,6 +2071,125 @@ fn application_audio_requires_qualified_key_and_preserves_listen_only_mix_minus(
 }
 
 #[test]
+fn authoritative_asl_deadline_holds_only_after_real_audio_and_releases_at_boundary() {
+    const FRAME: usize = 960;
+    const BLOCK_NS: u64 = 20_000_000;
+    const DEADLINE: u64 = 1_000_000_000;
+    let signals = PeerSignals::new();
+    signals.prepare_asl_receive_fence();
+    signals.set_asl_watchdog(None);
+    signals.expire_webrtc_pcm();
+    signals.set_webrtc_silent_loss_deadline(DEADLINE);
+    assert!(!signals.webrtc_silent_loss_allows(Some(1)));
+    signals.set_asl_watchdog(Some(DEADLINE));
+    let redirected = PeerSignals::redirected(&signals.reply_target());
+    assert_eq!(redirected.asl_watchdog(), Some(DEADLINE));
+    redirected.set_asl_watchdog(None);
+    assert_eq!(signals.asl_watchdog(), None);
+    redirected.set_asl_watchdog(Some(DEADLINE));
+    let input = FiniteInput {
+        signals,
+        samples: std::collections::VecDeque::new(),
+    };
+    let (output, _received) = LinkAudioQueue::new(FRAME, 64).unwrap().into_endpoints();
+    let source = AudioPeer::new("200", Mode::TRANSCEIVE, input, output, FRAME, 0).unwrap();
+    let (mut graph, _) = LinkAudio::new(vec![source], FRAME).unwrap();
+    let (mut node, _) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let tick =
+        |graph: &mut LinkAudio<FiniteInput>, node: &mut NodeController, born, ptt, audible| {
+            let mut rf = [0.0; FRAME];
+            let result = graph
+                .process(
+                    node,
+                    false,
+                    &mut rf,
+                    SourcePosition {
+                        born_ns: Some(born),
+                        ..SourcePosition::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(result, ptt);
+            assert_eq!(rf.iter().any(|sample| sample.abs() > 0.001), audible);
+        };
+    tick(&mut graph, &mut node, 0, false, false);
+    graph.peers[0].input.samples.extend([0.125; 14 * FRAME]);
+    graph.peers[0].input.signals.publish_pcm();
+    tick(&mut graph, &mut node, BLOCK_NS, true, true);
+    graph.peers[0].input.samples.clear();
+    tick(&mut graph, &mut node, DEADLINE - BLOCK_NS - 1, true, false);
+    tick(&mut graph, &mut node, DEADLINE - BLOCK_NS, false, false);
+
+    // Renewing the hold cannot reopen a fenced or terminated peer.
+    let signal = graph.peers[0].input.signals();
+    signal.set_asl_watchdog(Some(DEADLINE * 2));
+    signal.set_asl_receive_fenced(true);
+    tick(&mut graph, &mut node, DEADLINE, false, false);
+    graph.peers[0].input.signals().end();
+    tick(&mut graph, &mut node, DEADLINE + BLOCK_NS, false, false);
+}
+
+#[test]
+fn authoritative_asl_hard_fence_blocks_both_ptt_paths_with_buffered_pcm() {
+    const FRAME: usize = 960;
+    for authoritative in [true, false] {
+        let signals = PeerSignals::new();
+        if authoritative {
+            signals.prepare_asl_receive_fence();
+        }
+        signals.publish_pcm();
+        signals.set_radio_keyed(true);
+        let input = FiniteInput {
+            signals,
+            samples: vec![0.125; 20 * FRAME].into(),
+        };
+        let (output, _received) = LinkAudioQueue::new(FRAME, 64).unwrap().into_endpoints();
+        let source = AudioPeer::new("200", Mode::TRANSCEIVE, input, output, FRAME, 0).unwrap();
+        let (mut graph, _) = LinkAudio::new(vec![source], FRAME).unwrap();
+        let (mut node, _) = NodeController::new(
+            ControllerSettings::default(),
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        let tick = |graph: &mut LinkAudio<FiniteInput>, node: &mut NodeController, wanted| {
+            let mut rf = [0.0; FRAME];
+            let ptt = graph
+                .process(node, false, &mut rf, SourcePosition::default())
+                .unwrap();
+            assert_eq!(graph.peer_source_active(), wanted);
+            assert_eq!(ptt, wanted);
+            assert_eq!(rf.iter().any(|sample| sample.abs() > 0.001), wanted);
+        };
+        tick(&mut graph, &mut node, true);
+        assert!(graph.peers[0].input.samples.len() > 10 * FRAME);
+        let signal = graph.peers[0].input.signals();
+        signal.set_radio_keyed(false);
+        // An audio-only peer never installed the fence and keeps PCM fallback.
+        signal.set_asl_receive_fenced(true);
+        assert_eq!(signal.receive_epoch() & 1, u64::from(authoritative));
+        if authoritative {
+            let redirected = PeerSignals::redirected(&signal.reply_target());
+            assert_ne!(redirected.receive_epoch() & 1, 0);
+        }
+        tick(&mut graph, &mut node, !authoritative);
+
+        // An already queued legacy positive observation cannot reopen a fence.
+        graph.peers[0].input.signals().set_radio_keyed(true);
+        tick(&mut graph, &mut node, !authoritative);
+        graph.peers[0].input.signals().end();
+        tick(&mut graph, &mut node, false);
+    }
+}
+
+#[test]
 fn webrtc_ptt_holds_across_one_concealed_frame() {
     const FRAME: usize = 960;
     let signals = PeerSignals::for_webrtc(uuid::Uuid::from_u128(1));
@@ -2131,6 +2250,217 @@ fn webrtc_ptt_holds_across_one_concealed_frame() {
     tick(&mut graph, true, 0.25);
     graph.peers[0].input.signals.set_radio_keyed(false);
     tick(&mut graph, false, 0.0);
+}
+
+#[test]
+fn webrtc_post_lease_callback_plays_only_already_admitted_originals() {
+    struct Accepted {
+        base: FiniteInput,
+        originals: std::collections::VecDeque<f32>,
+    }
+
+    impl PeerInput for Accepted {
+        fn source_rate(&self) -> u32 {
+            self.base.source_rate()
+        }
+
+        fn signals(&self) -> &PeerSignals {
+            &self.base.signals
+        }
+
+        fn available(&self) -> u64 {
+            self.base.available() + self.originals.len() as u64
+        }
+
+        fn render(&mut self, output: &mut [f32]) -> Option<usize> {
+            self.base.render(output)
+        }
+
+        fn render_admitted_tail(&mut self, output: &mut [f32]) -> Option<usize> {
+            let count = output.len().min(self.originals.len());
+            for slot in &mut output[..count] {
+                *slot = self.originals.pop_front().unwrap();
+            }
+            output[count..].fill(0.0);
+            Some(count)
+        }
+    }
+
+    let signals = PeerSignals::for_webrtc(uuid::Uuid::from_u128(11));
+    let reply = signals.reply_target();
+    signals.set_webrtc_deadline(100_000_000);
+    signals.set_webrtc_silent_loss_deadline(1_000_000_000);
+    signals.set_radio_keyed(true);
+    signals.publish_pcm();
+    let (writer, _) = LinkAudioQueue::new(960, 4).unwrap().into_endpoints();
+    let peer = AudioPeer::for_application(
+        &reply,
+        true,
+        Arc::new(AtomicBool::new(true)),
+        Accepted {
+            base: FiniteInput {
+                signals,
+                samples: std::iter::repeat_n(0.125, 13 * 960).collect(),
+            },
+            // These samples are already locally accepted before lease expiry.
+            originals: std::iter::repeat_n(0.375, 960).collect(),
+        },
+        writer,
+        960,
+    )
+    .unwrap();
+    let (mut graph, _) = LinkAudio::new(vec![peer], 960).unwrap();
+    let (mut node, _) = NodeController::new(
+        ControllerSettings {
+            hang_ms: 0,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let mut pump = |graph: &mut LinkAudio<Accepted>, start_ns| {
+        let mut out = [0.0; 960];
+        let keyed = graph
+            .process(
+                &mut node,
+                false,
+                &mut out,
+                SourcePosition {
+                    born_ns: Some(start_ns),
+                    ..SourcePosition::default()
+                },
+            )
+            .unwrap();
+        (keyed, out)
+    };
+    assert_eq!(pump(&mut graph, 20_000_000), (true, [0.125; 960]));
+    let hard_epoch = graph.peers[0].input.signals().receive_epoch();
+    graph.peers[0].input.signals().expire_webrtc_pcm();
+    assert_eq!(
+        graph.peers[0].input.signals().pcm_receive_epoch(),
+        hard_epoch
+    );
+    assert_eq!(pump(&mut graph, 120_000_000), (true, [0.375; 960]));
+    assert_eq!(
+        pump(&mut graph, 140_000_000),
+        (true, [0.0; 960]),
+        "key hold cannot forward ordinary/unattested PCM or replay the tail"
+    );
+    graph.peers[0].input.originals.extend([0.5; 960]);
+    graph.peers[0].input.signals().revoke_webrtc_receive();
+    assert_eq!(pump(&mut graph, 160_000_000), (false, [0.0; 960]));
+    assert_eq!(
+        graph.peers[0].input.originals.len(),
+        960,
+        "a hard revoke cannot consume the admitted-tail adapter"
+    );
+}
+
+#[test]
+fn webrtc_station_holds_only_an_already_qualified_key_during_silence() {
+    let signals = PeerSignals::for_webrtc(uuid::Uuid::from_u128(9));
+    let reply = signals.reply_target();
+    signals.set_webrtc_deadline(100_000_000);
+    signals.set_webrtc_silent_loss_deadline(1_000_000_000);
+    let (writer, _) = LinkAudioQueue::new(960, 4).unwrap().into_endpoints();
+    let peer = AudioPeer::for_application(
+        &reply,
+        true,
+        Arc::new(AtomicBool::new(true)),
+        FiniteInput {
+            signals,
+            samples: std::collections::VecDeque::new(),
+        },
+        writer,
+        960,
+    )
+    .unwrap();
+    let (mut graph, _) = LinkAudio::new(vec![peer], 960).unwrap();
+    let (mut node, _) = NodeController::new(
+        ControllerSettings {
+            hang_ms: 0,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let mut tick = |graph: &mut LinkAudio<FiniteInput>, start_ns| {
+        let mut out = [0.0; 960];
+        let keyed = graph
+            .process(
+                &mut node,
+                false,
+                &mut out,
+                SourcePosition {
+                    born_ns: Some(start_ns),
+                    ..SourcePosition::default()
+                },
+            )
+            .unwrap();
+        (keyed, out)
+    };
+    graph.peers[0].input.signals.set_radio_keyed(true);
+    assert_eq!(
+        tick(&mut graph, 0),
+        (false, [0.0; 960]),
+        "a received key without admitted audio must not assert PTT"
+    );
+
+    graph.peers[0].input.samples.extend([0.125; 13 * 960]);
+    graph.peers[0].input.signals.publish_pcm();
+    let (keyed, out) = tick(&mut graph, 20_000_000);
+    assert!(keyed, "accepted real PCM must assert station PTT");
+    assert!(out.iter().all(|sample| *sample == 0.125));
+    graph.peers[0].input.samples.clear();
+    for frame in 2..24 {
+        let (_, out) = tick(&mut graph, frame * 20_000_000);
+        assert_eq!(out, [0.0; 960], "silence may not replay previous samples");
+    }
+    graph.peers[0].input.samples.extend([0.25; 13 * 960]);
+    graph.peers[0].input.signals.publish_pcm();
+    let (keyed, out) = tick(&mut graph, 480_000_000);
+    assert!(keyed, "an already-qualified key holds during silent loss");
+    assert!(
+        out.iter().all(|sample| *sample == 0.0),
+        "expired PCM leaks no audio"
+    );
+    graph.peers[0].input.samples.clear();
+
+    let input = &mut graph.peers[0].input;
+    input.signals.set_webrtc_deadline(620_000_000);
+    input.signals.set_webrtc_silent_loss_deadline(1_520_000_000);
+    input.samples.extend([0.375; 13 * 960]);
+    input.signals.publish_pcm();
+    let (keyed, out) = tick(&mut graph, 520_000_000);
+    assert!(keyed, "fresh PCM resumes under current authority");
+    assert!(out.iter().all(|sample| *sample == 0.375));
+    graph.peers[0].input.samples.clear();
+    assert!(
+        tick(&mut graph, 980_000_000).0,
+        "fresh proof renewed the hold"
+    );
+    assert!(
+        !tick(&mut graph, 1_500_000_000).0,
+        "unkey at the renewed deadline"
+    );
+
+    let input = &mut graph.peers[0].input;
+    input.signals.set_webrtc_deadline(1_700_000_000);
+    input.signals.set_webrtc_silent_loss_deadline(2_600_000_000);
+    input.samples.extend([0.5; 13 * 960]);
+    input.signals.publish_pcm();
+    assert!(tick(&mut graph, 1_600_000_000).0);
+    graph.peers[0].input.signals.revoke_webrtc_receive();
+    let (keyed, out) = tick(&mut graph, 1_620_000_000);
+    assert!(!keyed, "explicit release wins before the deadline");
+    assert!(
+        out.iter().all(|sample| *sample == 0.0),
+        "release fences queued PCM"
+    );
 }
 
 #[test]
@@ -2273,4 +2603,204 @@ fn a_private_reverse_phone_transition_invalidates_prior_audio_and_requires_anoth
     reply.toggle_caller_rx_mute();
     assert!(!reply.rx_muted());
     assert!(!before.current());
+}
+
+#[test]
+fn sealed_direct_peer_keys_the_final_converted_block_but_not_the_first_empty_block() {
+    struct LastBlock {
+        signals: PeerSignals,
+        converting_tail: bool,
+    }
+    impl PeerInput for LastBlock {
+        fn source_rate(&self) -> u32 {
+            48_000
+        }
+        fn signals(&self) -> &PeerSignals {
+            &self.signals
+        }
+        fn available(&self) -> u64 {
+            0
+        }
+        fn finite_playout(&self) -> Option<bool> {
+            Some(self.converting_tail)
+        }
+        fn render(&mut self, output: &mut [f32]) -> Option<usize> {
+            assert!(self.converting_tail);
+            // Converter completion is published during the block that delivers its last audio.
+            self.converting_tail = false;
+            output.fill(0.25);
+            Some(output.len())
+        }
+    }
+
+    let signals = PeerSignals::new();
+    signals.publish_pcm();
+    signals.set_radio_keyed(true);
+    let input = LastBlock {
+        signals,
+        converting_tail: true,
+    };
+    let (outbound, _other) = LinkAudioQueue::new(960, 64).unwrap().into_endpoints();
+    let peer = AudioPeer::new("200", Mode::TRANSCEIVE, input, outbound, 960, 0).unwrap();
+    let (mut graph, _) = LinkAudio::new(vec![peer], 960).unwrap();
+    let (mut station, _) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let mut rf = [0.0; 960];
+    assert!(
+        graph
+            .process(&mut station, false, &mut rf, SourcePosition::default())
+            .unwrap()
+    );
+    assert!(rf.iter().any(|sample| sample.abs() > 0.01));
+    assert!(
+        !graph
+            .process(&mut station, false, &mut rf, SourcePosition::default())
+            .unwrap(),
+        "completed finite playout must unkey on the first empty block, even before the link owner clears its previous PTT snapshot"
+    );
+    assert!(rf.iter().all(|sample| *sample == 0.0));
+}
+
+#[test]
+fn a_rejected_crosspoint_plan_cannot_publish_stale_audio() {
+    let (writer, _reader) = LinkAudioQueue::new(960, 64).unwrap().into_endpoints();
+    let input = FiniteInput {
+        signals: PeerSignals::new(),
+        samples: Default::default(),
+    };
+    let peer = AudioPeer::new("200", Mode::TRANSCEIVE, input, writer, 960, 0).unwrap();
+    let (mut graph, mut dispatcher) = LinkAudio::new(vec![peer], 960).unwrap();
+    let (mut node, _control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let mut offer = |graph: &mut LinkAudio<FiniteInput>| {
+        graph.process(&mut node, true, &mut [0.25; 960], SourcePosition::default())
+    };
+    // A stale plan with fewer inputs must fail closed on either side of the queue.
+    let empty = crosspoint::PeerSum::prepare(0).unwrap();
+    let original = std::mem::replace(&mut graph.peer_sum, empty);
+    assert_eq!(offer(&mut graph), Err(AdmissionError::Invalid));
+    assert_eq!(dispatcher.dispatch(1), 0);
+    graph.peer_sum = original;
+    let short = crosspoint::PeerSum::prepare(1).unwrap();
+    let original = std::mem::replace(&mut graph.forward_sum, short);
+    for _ in 0..3 {
+        assert_eq!(offer(&mut graph), Err(AdmissionError::Invalid));
+        let result = dispatcher.dispatch_batch(1, |_| panic!("rejected audio"));
+        assert_eq!(result.completed_blocks, 1);
+    }
+    graph.forward_sum = original;
+    offer(&mut graph).unwrap();
+    assert_eq!(dispatcher.dispatch(1), 1);
+}
+
+#[test]
+fn a_receive_only_browser_cannot_prime_the_watchdog() {
+    let signals = PeerSignals::for_webrtc(uuid::Uuid::from_u128(1));
+    signals.publish_pcm();
+    signals.set_radio_keyed(true);
+    signals.set_webrtc_deadline(100_000_000);
+    signals.set_webrtc_silent_loss_deadline(1_000_000_000);
+    let reply = signals.reply_target();
+    let (writer, _reader) = LinkAudioQueue::new(960, 64).unwrap().into_endpoints();
+    let peer = AudioPeer::for_application(
+        &reply,
+        false,
+        Arc::new(AtomicBool::new(true)),
+        FiniteInput {
+            signals,
+            samples: vec![0.125; 13 * 960].into(),
+        },
+        writer,
+        960,
+    )
+    .unwrap();
+    let (mut graph, _dispatcher) = LinkAudio::new(vec![peer], 960).unwrap();
+    let (mut node, _control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    for born_ns in [0, 250_000_000] {
+        let source = SourcePosition {
+            born_ns: Some(born_ns),
+            ..SourcePosition::default()
+        };
+        let mut output = [0.0; 960];
+        assert!(
+            !graph
+                .process(&mut node, false, &mut output, source)
+                .unwrap()
+        );
+        assert!(!graph.peer_source_active());
+        assert_eq!(output, [0.0; 960]);
+    }
+}
+
+#[test]
+fn asl_render_cannot_renew_a_hold_across_a_closed_and_reopened_fence() {
+    struct Reopened(FiniteInput);
+    impl PeerInput for Reopened {
+        fn source_rate(&self) -> u32 {
+            self.0.source_rate()
+        }
+        fn signals(&self) -> &PeerSignals {
+            self.0.signals()
+        }
+        fn available(&self) -> u64 {
+            self.0.available()
+        }
+        fn render(&mut self, output: &mut [f32]) -> Option<usize> {
+            let real = self.0.render(output);
+            self.signals().set_asl_receive_fenced(true);
+            self.signals().set_asl_receive_fenced(false);
+            real
+        }
+    }
+
+    let signals = PeerSignals::new();
+    signals.prepare_asl_receive_fence();
+    signals.set_asl_watchdog(Some(1_000_000_000));
+    signals.publish_pcm();
+    let initial = signals.receive_epoch();
+    let input = Reopened(FiniteInput {
+        signals,
+        samples: vec![0.125; 13 * 960].into(),
+    });
+    let (writer, _reader) = LinkAudioQueue::new(960, 64).unwrap().into_endpoints();
+    let peer = AudioPeer::new("200", Mode::TRANSCEIVE, input, writer, 960, 0).unwrap();
+    let (mut graph, _dispatcher) = LinkAudio::new(vec![peer], 960).unwrap();
+    let (mut node, _control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    let source = SourcePosition {
+        born_ns: Some(0),
+        ..SourcePosition::default()
+    };
+    let mut output = [0.0; 960];
+    assert!(
+        !graph
+            .process(&mut node, false, &mut output, source)
+            .unwrap()
+    );
+    let reopened = graph.peers[0].input.signals().receive_epoch();
+    assert_ne!(reopened, initial);
+    assert_eq!(reopened & 1, 0);
+    assert!(graph.peers[0].asl_qualified_epoch.is_none());
+    assert_eq!(output, [0.0; 960]);
 }

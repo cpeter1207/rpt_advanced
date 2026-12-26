@@ -81,6 +81,11 @@ impl PreparedCommands {
                 owner,
                 public_key: registered.key.clone(),
                 route_generation,
+                echo_stations: registered
+                    .echolink
+                    .as_ref()
+                    .filter(|p| p.settings.enabled)
+                    .map_or(0, |p| p.settings.max_stations as usize),
                 network_node: registered
                     .allstarlink
                     .as_ref()

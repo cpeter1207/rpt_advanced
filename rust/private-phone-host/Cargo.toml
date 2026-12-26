@@ -5,17 +5,24 @@ license.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[features]
+native-fixtures = ["dep:rptadv-codec-client", "dep:rptadv-jitter-client", "dep:rtp", "dep:sdp", "dep:webrtc-util", "dep:libloading"]
+
 [dependencies]
-rptadv-codec-client = { git = "https://github.com/cpeter1207/rptadv-codec-adapters", rev = "8596809c3ff8493d705bc2f65371e9f0b6e4fef2" }
-rptadv-jitter-client = { path = "../jitter-client" }
-uuid = { version = "1", default-features = false }
+base64 = "0.22"
+rptadv-station-ipc = { path = "../station-ipc" }
+rptadv-gateway-pcm-sdk = { git = "https://github.com/cpeter1207/rpt-advanced-asl-gateway", rev = "dc3eb5f1a89211e07906b814879285bbb731de14" }
+serde_json = "1"
+rptadv-codec-client = { git = "https://github.com/cpeter1207/rptadv-codec-adapters", rev = "8596809c3ff8493d705bc2f65371e9f0b6e4fef2", optional = true }
+rptadv-jitter-client = { path = "../jitter-client", optional = true }
+uuid = { version = "1", default-features = false, features = ["v4"] }
 zeroize = "1.9.0"
 libc = "0.2"
-libloading = "0.8"
-rtp = "=0.13.0"
-sdp = "=0.8.0"
+libloading = { version = "0.8", optional = true }
+rtp = { version = "=0.13.0", optional = true }
+sdp = { version = "=0.8.0", optional = true }
 tokio = { version = "=1.54.1", features = ["net", "rt", "time", "sync", "macros"] }
-webrtc-util = { version = "=0.11.0", default-features = false, features = ["marshal"] }
+webrtc-util = { version = "=0.11.0", default-features = false, features = ["marshal"], optional = true }
 
 [build-dependencies]
 bindgen = "0.72.1"

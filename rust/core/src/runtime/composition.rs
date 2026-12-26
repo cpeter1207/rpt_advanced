@@ -13,7 +13,7 @@ use crate::{
     site::{Observation, ReadingQuality},
     time::TimeFormat,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ffi::OsStr};
 
 /// Immutable recipes and selectors retained with their controller/media generation.
 #[derive(Default)]
@@ -781,6 +781,33 @@ impl Composition {
         })
     }
 
+    /// Pair each expanded segment with its defining renderer, including nested messages.
+    fn segments_with_settings(&self) -> impl Iterator<Item = (&Segment, &ResolvedMessageSettings)> {
+        self.segments().iter().map(|segment| {
+            let owner = match segment {
+                Segment::Message(owner)
+                | Segment::Fluent { owner, .. }
+                | Segment::FluentMedia { owner, .. } => owner,
+            };
+            (segment, self.settings_for(owner.as_deref()))
+        })
+    }
+
+    /// Preserve the model of each potential speech source, even for live-only text.
+    pub(crate) fn speech_selectors(&self) -> impl Iterator<Item = &OsStr> {
+        self.segments_with_settings()
+            .filter_map(|(segment, settings)| match segment {
+                Segment::FluentMedia { .. } => settings
+                    .media
+                    .speech
+                    .as_ref()
+                    .map(|source| source.model.as_os_str()),
+                Segment::Message(_) | Segment::Fluent { .. } => {
+                    Some(OsStr::new(&settings.speech_defaults.voice))
+                }
+            })
+    }
+
     /// Resolve static text and configured bindings with the same renderer as playout.
     pub(crate) fn static_speech(
         &self,
@@ -794,13 +821,7 @@ impl Composition {
             callsign: &port.metadata.callsign,
             port: identity,
         };
-        for segment in self.segments() {
-            let owner = match segment {
-                Segment::Message(owner)
-                | Segment::Fluent { owner, .. }
-                | Segment::FluentMedia { owner, .. } => owner,
-            };
-            let settings = self.settings_for(owner.as_deref());
+        for (segment, settings) in self.segments_with_settings() {
             let defaults = &settings.speech_defaults;
             if defaults.voice.is_empty() {
                 continue;

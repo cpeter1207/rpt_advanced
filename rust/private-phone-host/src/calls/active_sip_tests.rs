@@ -1052,6 +1052,8 @@ fn changed_final_sip_media_retires_only_the_outgoing_dialog() {
         ),
         (320, 320, 160)
     );
+    assert_eq!(call.send(&encoded, 319, 0, 0), Ok(-1));
+    assert_eq!(call.send(&encoded[..159], 320, 0, 0), Ok(-1));
     assert_eq!(call.answer_permit().answer(), Err(Error::Retired));
     let bye = receive(&mut wire, "BYE ");
     assert_eq!(header(&bye, "Call-ID"), dialog);
@@ -1577,4 +1579,35 @@ fn nine_dialog_callbacks_survive_full_handoff_and_quiesce() {
     eprintln!(
         "SIP_HOST_CAPACITY_CLOSED full=true established=9 callbacks=9 every_callback_repeated=true byes_200=9 detached_quiet=true withdrew=true joined=true"
     );
+}
+
+#[test]
+fn a_positive_product_refusal_returns_the_offer_to_the_frontend() {
+    use crate::{calls::Admission, gateway_pcm::tests};
+
+    let (mut worker, input, _peer, _output) = tests::pair();
+    let gate = Arc::new(Admission::default());
+    let call = PrivateCall::gateway(
+        &tests::account(1, Protocol::Sip),
+        1,
+        "127.0.0.1:5060".parse().unwrap(),
+        input,
+        &mut worker,
+        0,
+        Some(Arc::clone(&gate)),
+    )
+    .unwrap();
+    let mut offered = false;
+    crate::frontend::incoming::<SipFixtureFrontend<true>>(
+        call,
+        |_, _| 0,
+        |_, peer| {
+            assert!(!peer.is_null());
+            offered = true;
+            1
+        },
+    );
+    assert!(offered);
+    assert!(!gate.requested());
+    assert_eq!(Arc::strong_count(&gate), 1);
 }

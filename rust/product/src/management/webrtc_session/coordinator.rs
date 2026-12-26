@@ -1,6 +1,6 @@
 //! Exact browser authorization, boot-local session state and private HAL dispatch.
 use super::{Access, Approval, Book, Direction, OfferWork, Receipt, Transport, WorkKey, hal};
-use crate::management::access::{Access as AccountAccess, Permission};
+use crate::management::access::Access as AccountAccess;
 use crate::management::{
     AdmittedRequest, Api, Fault, Id, Method, Observed, Parameters, Response, Route, StatusCode,
     Target, json_response,
@@ -35,23 +35,6 @@ impl Signaling {
     ) -> Self {
         self.accounts = accounts;
         self
-    }
-
-    fn authorize(
-        accounts: &AccountAccess,
-        principal: &rptadv_peer_support::https::BrowserPrincipal,
-        port: Id,
-        direction: Direction,
-    ) -> Result<(), Fault> {
-        let authority = accounts.browser_authority(principal)?;
-        if authority.permits(Permission::RadioListen, Some(port))
-            && (direction == Direction::ReceiveOnly
-                || authority.permits(Permission::RadioPtt, Some(port)))
-        {
-            Ok(())
-        } else {
-            Err(Fault::Forbidden)
-        }
     }
 
     /// Advance provider receipts without holding up the next management request.
@@ -102,7 +85,7 @@ impl Signaling {
                 .values_mut()
                 .filter(|row| !matches!(row.state, super::State::Closed))
             {
-                if Self::authorize(accounts, &row.principal, row.key.port, row.direction).is_err() {
+                if hal::authorize(accounts, &row.principal, row.key.port, row.direction).is_err() {
                     row.close();
                 }
             }
@@ -142,7 +125,7 @@ impl Signaling {
                 )),
                 Method::POST => (|| {
                     let input = hal::offer(req.body.as_bytes())?;
-                    let (revision, station) = active_owner(live, port)?;
+                    let (revision, station) = hal::active_owner(live, port)?;
                     let approval =
                         self.approve(access, port, input.direction, revision, station)?;
                     let work =
@@ -228,7 +211,7 @@ impl Signaling {
         station: u64,
     ) -> Result<Approval, Fault> {
         if let Some(accounts) = &self.accounts {
-            Self::authorize(accounts, access.principal, port, direction)?;
+            hal::authorize(accounts, access.principal, port, direction)?;
         }
         self.transport.approve(
             access.principal,
@@ -273,7 +256,7 @@ impl Signaling {
             ..current
         };
         let direction = self.book.direction(access, key)?;
-        let (revision, station) = active_owner(access.active, key.port)?;
+        let (revision, station) = hal::active_owner(access.active, key.port)?;
         let approval = self
             .approve(access, key.port, direction, revision, station)
             .inspect_err(|_| {
@@ -319,21 +302,7 @@ impl Signaling {
         key: WorkKey,
     ) -> Result<Response<Vec<u8>>, Fault> {
         let contents = self.book.local_candidates(access, key)?;
-        let mut candidates = Vec::new();
-        candidates
-            .try_reserve_exact(contents.len())
-            .map_err(|_| Fault::Unavailable)?;
-        for (sequence, candidate) in contents.iter().enumerate() {
-            let candidate = candidate.as_ref().map(|value| {
-                std::str::from_utf8(value.expose_bytes()).expect("checked ICE candidate text")
-            });
-            candidates.push(hal::LocalCandidate {
-                sequence,
-                candidate,
-            });
-        }
-        let document = hal::candidate_document(api, self.boot, key, &candidates);
-        Ok(json_response(StatusCode::OK, &document, Some(route), HAL))
+        hal::candidates_reply(api, self.boot, route, key, contents)
     }
 }
 
@@ -343,14 +312,4 @@ impl Drop for Signaling {
             self.transport.close(session.key);
         }
     }
-}
-
-fn active_owner(live: &Observed, port: Id) -> Result<(&str, u64), Fault> {
-    if !live.status_ready {
-        return Err(Fault::Unavailable);
-    }
-    Ok((
-        live.active_revision.as_deref().ok_or(Fault::Unavailable)?,
-        *live.owners.get(&port).ok_or(Fault::Unavailable)?,
-    ))
 }

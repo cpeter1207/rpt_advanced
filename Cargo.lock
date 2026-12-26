@@ -140,6 +140,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bumpalo"
+version = "3.20.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
 name = "byteorder"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -416,41 +422,6 @@ dependencies = [
  "crc32fast",
  "miniz_oxide",
  "zlib-rs",
-]
-
-[[package]]
-name = "fluent-bundle"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01203cb8918f5711e73891b347816d932046f95f54207710bda99beaeb423bf4"
-dependencies = [
- "fluent-langneg",
- "fluent-syntax",
- "intl-memoizer",
- "intl_pluralrules",
- "rustc-hash",
- "self_cell",
- "smallvec",
- "unic-langid",
-]
-
-[[package]]
-name = "fluent-langneg"
-version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7eebbe59450baee8282d71676f3bfed5689aeab00b27545e83e5f14b1195e8b0"
-dependencies = [
- "unic-langid",
-]
-
-[[package]]
-name = "fluent-syntax"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54f0d287c53ffd184d04d8677f590f4ac5379785529e5e08b1c8083acdd5c198"
-dependencies = [
- "memchr",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -773,25 +744,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "intl-memoizer"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "310da2e345f5eb861e7a07ee182262e94975051db9e4223e909ba90f392f163f"
-dependencies = [
- "type-map",
- "unic-langid",
-]
-
-[[package]]
-name = "intl_pluralrules"
-version = "7.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "078ea7b7c29a2b4df841a7f6ac8775ff6074020c6776d48491ce2268e068f972"
-dependencies = [
- "unic-langid",
-]
-
-[[package]]
 name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -824,6 +776,17 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "js-sys"
+version = "0.3.105"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce57d20d1ea864ce2ac172ab472d409214f4fd359f0b2a2775abdf522e2af99e"
+dependencies = [
+ "cfg-if",
+ "futures-util",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "json-patch"
@@ -1299,8 +1262,8 @@ dependencies = [
 name = "rpt-advanced-cli"
 version = "0.1.0-alpha25"
 dependencies = [
- "rptadv-json",
- "rptadv-station-ipc",
+ "rptadv-json 0.1.0-alpha25",
+ "rptadv-station-ipc 0.1.0-alpha25",
  "rustls",
  "serde_json",
  "tokio",
@@ -1316,13 +1279,13 @@ version = "0.1.0-alpha25"
 dependencies = [
  "argon2",
  "base64",
- "fluent-bundle",
- "fluent-syntax",
+ "bindgen",
  "json-patch",
  "jsonptr",
  "libloading",
  "rptadv-controller-routes",
- "rptadv-json",
+ "rptadv-crosspoint-client",
+ "rptadv-json 0.1.0-alpha25",
  "rtrb",
  "serde",
  "serde_json",
@@ -1336,33 +1299,22 @@ dependencies = [
 name = "rpt-advanced-standalone"
 version = "0.1.0-alpha25"
 dependencies = [
+ "base64",
  "bindgen",
  "crossbeam-queue",
  "libc",
  "libloading",
  "rptadv-control-standalone-adapter",
- "rptadv-json",
+ "rptadv-echo-ipc",
+ "rptadv-gateway-pcm-sdk",
+ "rptadv-json 0.1.0-alpha25",
  "rptadv-peer-support",
  "rptadv-private-phone-host",
+ "rptadv-station-ipc 0.1.0-alpha25",
+ "serde",
  "serde_json",
- "ureq",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "rptadv-asterisk-adapter"
-version = "0.1.0-alpha25"
-dependencies = [
- "bindgen",
- "crossbeam-queue",
- "libloading",
- "rptadv-control-standalone-adapter",
- "rptadv-json",
- "rptadv-peer-support",
- "rptadv-private-phone-host",
- "serde_json",
- "ureq",
- "webpki-roots 0.26.11",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1372,13 +1324,6 @@ source = "git+https://github.com/cpeter1207/rptadv-codec-adapters?rev=8596809c3f
 dependencies = [
  "bindgen",
  "libloading",
-]
-
-[[package]]
-name = "rptadv-control-asterisk-adapter"
-version = "0.1.0-alpha25"
-dependencies = [
- "bindgen",
 ]
 
 [[package]]
@@ -1395,7 +1340,7 @@ dependencies = [
  "bindgen",
  "rpt-advanced-core",
  "rptadv-controller-routes",
- "rptadv-json",
+ "rptadv-json 0.1.0-alpha25",
  "rptadv-peer-support",
  "serde",
  "serde_json",
@@ -1413,11 +1358,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "rptadv-crosspoint-client"
+version = "0.1.0-alpha25"
+
+[[package]]
+name = "rptadv-echo-ipc"
+version = "0.1.0-alpha2"
+source = "git+https://github.com/cpeter1207/rpt-advanced-echolink-gateway?rev=2a3c0743eb83f0ba7b5061501a42ff049108f971#2a3c0743eb83f0ba7b5061501a42ff049108f971"
+dependencies = [
+ "base64",
+ "rtrb",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "rptadv-file-adapter"
 version = "0.1.0-alpha25"
 dependencies = [
  "libc",
  "rpt-advanced-core",
+]
+
+[[package]]
+name = "rptadv-gateway-pcm-sdk"
+version = "0.1.0-alpha4"
+source = "git+https://github.com/cpeter1207/rpt-advanced-asl-gateway?rev=dc3eb5f1a89211e07906b814879285bbb731de14#dc3eb5f1a89211e07906b814879285bbb731de14"
+dependencies = [
+ "bindgen",
+ "libloading",
 ]
 
 [[package]]
@@ -1458,6 +1429,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rptadv-json"
+version = "0.1.0-alpha25"
+source = "git+https://github.com/cpeter1207/rpt_advanced?rev=99c1867b09d128dabc4f537d0800fa6df7381622#99c1867b09d128dabc4f537d0800fa6df7381622"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "rptadv-media-ipc"
+version = "0.1.0-alpha1"
+source = "git+https://github.com/cpeter1207/rpt-advanced-media?rev=fbed68c70ab11b8ef5a604ef5e5cd6c340c1e550#fbed68c70ab11b8ef5a604ef5e5cd6c340c1e550"
+dependencies = [
+ "libc",
+ "rptadv-station-ipc 0.1.0-alpha25 (git+https://github.com/cpeter1207/rpt_advanced?rev=99c1867b09d128dabc4f537d0800fa6df7381622)",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "rptadv-peer-support"
 version = "0.1.0-alpha25"
 dependencies = [
@@ -1473,8 +1469,8 @@ dependencies = [
  "ring",
  "rptadv-codec-client",
  "rptadv-control-standalone-adapter",
- "rptadv-json",
- "rptadv-station-ipc",
+ "rptadv-json 0.1.0-alpha25",
+ "rptadv-station-ipc 0.1.0-alpha25",
  "rustix",
  "rustls",
  "serde",
@@ -1493,13 +1489,17 @@ dependencies = [
 name = "rptadv-private-phone-host"
 version = "0.1.0-alpha25"
 dependencies = [
+ "base64",
  "bindgen",
  "libc",
  "libloading",
  "rptadv-codec-client",
+ "rptadv-gateway-pcm-sdk",
  "rptadv-jitter-client",
+ "rptadv-station-ipc 0.1.0-alpha25",
  "rtp",
  "sdp",
+ "serde_json",
  "tokio",
  "uuid",
  "webrtc-util",
@@ -1521,12 +1521,14 @@ dependencies = [
  "rptadv-controller-api-client",
  "rptadv-controller-routes",
  "rptadv-file-adapter",
+ "rptadv-gateway-pcm-sdk",
  "rptadv-jitter-client",
- "rptadv-json",
+ "rptadv-json 0.1.0-alpha25",
+ "rptadv-media-ipc",
  "rptadv-peer-support",
  "rptadv-private-phone-host",
  "rptadv-speech-adapter",
- "rptadv-station-ipc",
+ "rptadv-station-ipc 0.1.0-alpha25",
  "rtrb",
  "serde",
  "serde_json",
@@ -1534,6 +1536,7 @@ dependencies = [
  "tokio",
  "ureq",
  "url",
+ "uuid",
  "zeroize",
 ]
 
@@ -1545,20 +1548,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rptadv-sip-adapter"
-version = "0.1.0-alpha25"
-dependencies = [
- "bindgen",
- "cc",
-]
-
-[[package]]
 name = "rptadv-speech-adapter"
 version = "0.1.0-alpha25"
 dependencies = [
  "libc",
  "rpt-advanced-core",
- "rptadv-json",
+ "rptadv-json 0.1.0-alpha25",
  "serde_json",
 ]
 
@@ -1566,7 +1561,20 @@ dependencies = [
 name = "rptadv-station-ipc"
 version = "0.1.0-alpha25"
 dependencies = [
- "rptadv-json",
+ "rptadv-json 0.1.0-alpha25",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "rptadv-station-ipc"
+version = "0.1.0-alpha25"
+source = "git+https://github.com/cpeter1207/rpt_advanced?rev=99c1867b09d128dabc4f537d0800fa6df7381622#99c1867b09d128dabc4f537d0800fa6df7381622"
+dependencies = [
+ "rptadv-json 0.1.0-alpha25 (git+https://github.com/cpeter1207/rpt_advanced?rev=99c1867b09d128dabc4f537d0800fa6df7381622)",
  "rustix",
  "serde",
  "serde_json",
@@ -1650,6 +1658,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
 name = "sans-io-time"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1687,12 +1701,6 @@ dependencies = [
  "thiserror 1.0.69",
  "url",
 ]
-
-[[package]]
-name = "self_cell"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
 name = "serde"
@@ -2165,15 +2173,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "type-map"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb30dbbd9036155e74adad6812e9898d03ec374946234fbcebd5dfc7b9187b90"
-dependencies = [
- "rustc-hash",
-]
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2258,7 +2257,10 @@ version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
+ "getrandom 0.4.3",
+ "js-sys",
  "serde_core",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2286,6 +2288,51 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "wasm-bindgen"
+version = "0.2.128"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aecb87a33d3b0c5e3b7aa46336eaf486cffafbd281b195e4c8b80d50df2351bf"
+dependencies = [
+ "cfg-if",
+ "once_cell",
+ "rustversion",
+ "wasm-bindgen-macro",
+ "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-macro"
+version = "0.2.128"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a690d511e3c1a8b3a55e33511e3c2c00c78415cd23650f32b808627f5696b9ed"
+dependencies = [
+ "quote",
+ "wasm-bindgen-macro-support",
+]
+
+[[package]]
+name = "wasm-bindgen-macro-support"
+version = "0.2.128"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "411e4887f0071ef2d2164a9d5fdf2d20efbef78fccd3a78b0c10a1dc5295e48a"
+dependencies = [
+ "bumpalo",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+ "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-shared"
+version = "0.2.128"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81941cd78d0c92026c33e5e01312845a4cb1e9af3407f9134b100dd03144103e"
+dependencies = [
+ "unicode-ident",
 ]
 
 [[package]]

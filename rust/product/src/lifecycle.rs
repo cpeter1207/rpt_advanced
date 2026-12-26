@@ -230,10 +230,11 @@ impl Engine {
         speech_cache: Option<std::path::PathBuf>,
     ) -> Result<Arc<Self>, RuntimeError> {
         // SAFETY: the caller supplies process-lifetime descriptor storage for all four owners.
-        let (services, executor, media) = unsafe { host_components(host, control, file, speech) }?;
-        if let Some(directory) = speech_cache {
-            media.use_speech_cache_directory(directory);
-        }
+        let (services, executor, mut media) =
+            unsafe { host_components(host, control, file, speech) }?;
+        // Only the checked control connection can transfer this leaf. The station
+        // must never keep a second persistent cache writer.
+        media.speech_selection.set_cache(speech_cache);
         let origin = Instant::now();
         let runtime = rpt_advanced_core::runtime::Runtime::idle();
         let gate = runtime.configuration_gate();
@@ -461,7 +462,18 @@ impl Engine {
         attempt: Dial,
         revision: u64,
     ) -> Result<(), RuntimeError> {
-        let operator_wait = if matches!(&attempt, Dial::Connect(work) if work.local_receiver())
+        self.run_dial(local, attempt, revision, true)
+    }
+
+    fn run_dial(
+        self: &Arc<Self>,
+        local: String,
+        attempt: Dial,
+        revision: u64,
+        originate: bool,
+    ) -> Result<(), RuntimeError> {
+        let operator_wait = if originate
+            && matches!(&attempt, Dial::Connect(work) if work.local_receiver())
             && self.current(revision)
             && attempt.current(self.elapsed_ms())
         {
@@ -479,32 +491,33 @@ impl Engine {
         let name = local.clone();
         let remote = attempt.remote().to_owned();
         let destination_remote = remote.clone();
-        let destination = if self.current(revision) && attempt.current(self.elapsed_ms()) {
-            self.run(move |host| {
-                #[cfg(target_os = "linux")]
-                if rpt_advanced_core::link::PeerIdentity::from_operator(&destination_remote)
-                    .map_err(|_| RuntimeError::Rejected)?
-                    .protocol()
-                    == rpt_advanced_core::link::ProtocolId::AllStarLink
-                {
-                    let account =
-                        host.asl_account(name.parse().map_err(|_| RuntimeError::Rejected)?)?;
-                    if !account.permits(&destination_remote) {
-                        return Err(RuntimeError::Rejected);
+        let destination =
+            if originate && self.current(revision) && attempt.current(self.elapsed_ms()) {
+                self.run(move |host| {
+                    #[cfg(target_os = "linux")]
+                    if rpt_advanced_core::link::PeerIdentity::from_operator(&destination_remote)
+                        .map_err(|_| RuntimeError::Rejected)?
+                        .protocol()
+                        == rpt_advanced_core::link::ProtocolId::AllStarLink
+                    {
+                        let account =
+                            host.asl_account(name.parse().map_err(|_| RuntimeError::Rejected)?)?;
+                        if !account.permits(&destination_remote) {
+                            return Err(RuntimeError::Rejected);
+                        }
+                        return Ok(DialTarget::Managed(
+                            Box::new(account),
+                            host.handoff_owner(&name),
+                        ));
                     }
-                    return Ok(DialTarget::Managed(
-                        Box::new(account),
-                        host.handoff_owner(&name),
-                    ));
-                }
-                Ok(DialTarget::Host {
-                    destination: host.lookup(&name, &destination_remote, None)?,
-                    wire_local: name,
+                    Ok(DialTarget::Host {
+                        destination: host.lookup(&name, &destination_remote, None)?,
+                        wire_local: name,
+                    })
                 })
-            })
-        } else {
-            Err(RuntimeError::Rejected)
-        };
+            } else {
+                Err(RuntimeError::Rejected)
+            };
         #[cfg(target_os = "linux")]
         let mut managed = None;
         #[cfg(target_os = "linux")]
@@ -673,7 +686,7 @@ impl Engine {
                 .unwrap_or_else(|error| error.into_inner())
                 .take()
                 .expect("accepted dial owns its job");
-            let _ = engine.complete_dial(job, revision);
+            let _ = engine.complete_dial(job, revision, true);
         };
         let thread = spawn_dial(operation);
         let thread = match thread {
@@ -684,7 +697,11 @@ impl Engine {
                     .unwrap_or_else(|error| error.into_inner())
                     .take()
                     .ok_or(RuntimeError::Preparation)?;
-                return self.complete_dial(job, revision);
+                // Waiting for an EchoLink answer here would stall the station ticker.
+                // Settle the reservation normally so permanent retry intent survives.
+                let originate =
+                    rpt_advanced_core::link::EchoAlias::parse(job.attempt.remote()).is_err();
+                return self.complete_dial(job, revision, originate);
             }
         };
         self.jobs
@@ -693,8 +710,13 @@ impl Engine {
             .push(thread);
         Ok(())
     }
-    fn complete_dial(self: &Arc<Self>, job: DialJob, revision: u64) -> Result<(), RuntimeError> {
-        let result = self.dial(job.local.clone(), job.attempt, revision);
+    fn complete_dial(
+        self: &Arc<Self>,
+        job: DialJob,
+        revision: u64,
+        originate: bool,
+    ) -> Result<(), RuntimeError> {
+        let result = self.run_dial(job.local.clone(), job.attempt, revision, originate);
         if job.report {
             self.services.command_notice(&job.local, result.is_ok());
         }

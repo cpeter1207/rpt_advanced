@@ -1,7 +1,10 @@
 //! Bounded messages on the negotiated controller data channels.
 
-use super::{MediaAnchor, ReceiveLease};
+use super::MediaAnchor;
+#[cfg(feature = "webrtc")]
+use super::ReceiveLease;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+#[cfg(feature = "webrtc")]
 use std::{ops::Range, time::Instant};
 
 const MAX_CONTROL_BYTES: usize = 4096;
@@ -128,6 +131,7 @@ impl Lease {
         encode(self, MAX_TIMING_BYTES)
     }
 
+    #[cfg(feature = "webrtc")]
     pub fn with_local_expiry(self, expires_at: Instant) -> Option<ReceiveLease> {
         let samples: Range<u64> = self.start.0..self.end.0;
         (!samples.is_empty()).then_some(ReceiveLease {
@@ -179,19 +183,22 @@ mod tests {
             assert!(Lease::decode(malformed.as_bytes()).is_none(), "{invalid:?}");
         }
         assert!(Lease::decode(b"").is_none());
-        let expired = Instant::now();
-        assert_eq!(
-            lease.with_local_expiry(expired).unwrap().expires_at,
-            expired
-        );
-        assert!(
-            Lease {
-                start: lease.end,
-                ..lease
-            }
-            .with_local_expiry(expired)
-            .is_none()
-        );
+        #[cfg(feature = "webrtc")]
+        {
+            let expired = Instant::now();
+            assert_eq!(
+                lease.with_local_expiry(expired).unwrap().expires_at,
+                expired
+            );
+            assert!(
+                Lease {
+                    start: lease.end,
+                    ..lease
+                }
+                .with_local_expiry(expired)
+                .is_none()
+            );
+        }
 
         let request = Control::RequestTalk {
             ice_generation: Coordinate(2),

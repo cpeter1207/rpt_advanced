@@ -148,6 +148,7 @@ struct ControlState<C: Send> {
     adapter_exposed: bool,
     telemetry: ControllerControl,
     media_session: Option<Box<dyn crate::media::StationMediaSession>>,
+    ordinary_media: Option<super::OrdinaryMediaAuthority>,
     digits: DtmfDispatcher,
     activity: ActivitySnapshot,
     started_ms: u64,
@@ -179,6 +180,12 @@ fn announce_unavailable_group(
 }
 
 impl<C: Send> ControlState<C> {
+    fn revoke_ordinary_media(&self) {
+        if let Some(owner) = &self.ordinary_media {
+            owner.retire();
+        }
+    }
+
     fn activity_ms(&self) -> Option<u64> {
         self.activity
             .last_sample()
@@ -188,6 +195,7 @@ impl<C: Send> ControlState<C> {
 }
 impl<C: Send> Drop for ControlState<C> {
     fn drop(&mut self) {
+        self.revoke_ordinary_media();
         // Sessions join their station producer here, after generation quiescence on control.
         drop(self.media_session.take());
     }
@@ -640,6 +648,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
             adapter_exposed: false,
             telemetry,
             media_session: None,
+            ordinary_media: None,
             digits,
             activity,
             started_ms: now_ms,
@@ -649,6 +658,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
         };
         std::mem::swap(&mut next.telemetry, &mut node.control.telemetry);
         std::mem::swap(&mut next.media_session, &mut node.control.media_session);
+        std::mem::swap(&mut next.ordinary_media, &mut node.control.ordinary_media);
         std::mem::swap(&mut next.messages, &mut node.control.messages);
         std::mem::swap(&mut next.digits, &mut node.control.digits);
         std::mem::swap(&mut next.activity, &mut node.control.activity);
@@ -856,6 +866,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 candidate.control.telemetry.set_site_inhibit(
                     old.failed_station_replacement || old.site.transmit_inhibited(),
                 );
+                old.control.revoke_ordinary_media();
                 old.host
                     .control()
                     .publish_prepared(candidate.generation, clock.now_ms)
@@ -929,6 +940,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
             command_owner.install(node, clock, activity);
         }
         for mut removed in self.nodes.drain(..) {
+            removed.control.revoke_ordinary_media();
             stop_node(&mut removed, clock.now_ms, &mut self.effects);
             self.retired.push(removed);
         }
@@ -937,7 +949,11 @@ impl<A: Send, C: Send> Runtime<A, C> {
         self.modular = Some(configuration);
         self.revision = revision;
         self.generation = generation_id;
+        // Candidate workers may be running, but they have no ordinary admission until
+        // the exact checked configuration and its selected controls are published.
+        self.publish_media_selection();
         self.tick_links(clock);
+
         self.reclaim();
         Ok(())
     }
@@ -1070,13 +1086,39 @@ impl<A: Send, C: Send> Runtime<A, C> {
     /// Forecast clock-bearing speech against a captured wall minute without admitting an event.
     pub fn forecast_clock_speech(&self, clock: RuntimeClock) -> Vec<crate::media::SpeechSource> {
         let mut speech = Vec::new();
+        self.visit_clock_speech(clock, |_, source| speech.push(source));
+        speech
+    }
+
+    /// Forecast without losing the active port media authority that supplied each request.
+    pub fn forecast_selected_clock_speech(
+        &self,
+        clock: RuntimeClock,
+    ) -> Vec<(super::OrdinaryMediaAuthority, crate::media::SpeechSource)> {
+        let mut speech = Vec::new();
+        self.visit_clock_speech(clock, |origin, source| {
+            if let Some(origin) = origin.filter(|origin| origin.admits_new_work()) {
+                speech.push((origin.clone(), source));
+            }
+        });
+        speech
+    }
+
+    fn visit_clock_speech(
+        &self,
+        clock: RuntimeClock,
+        mut emit: impl FnMut(Option<&super::OrdinaryMediaAuthority>, crate::media::SpeechSource),
+    ) {
         for node in &self.nodes {
-            speech.extend(node.forecast_event_speech(clock));
+            let origin = node.control.ordinary_media.as_ref();
+            for source in node.forecast_event_speech(clock) {
+                emit(origin, source);
+            }
             if let Ok(forms) = self.status_forms(&node.name, LinkAction::Time, None, clock)
                 && let Some(source) =
                     prepare::status_source(&node.status, &forms.morse, &forms.tts).speech
             {
-                speech.push(source);
+                emit(origin, source);
             }
             let Ok(values) = node.message_values(clock, &node.control.catalog) else {
                 continue;
@@ -1089,16 +1131,16 @@ impl<A: Send, C: Send> Runtime<A, C> {
                     continue;
                 }
                 if let Ok(program) = recipe.prepare(&node.control.catalog, &values) {
-                    speech.extend(
-                        program
-                            .primary
-                            .into_iter()
-                            .filter_map(|source| source.speech),
-                    );
+                    for source in program
+                        .primary
+                        .into_iter()
+                        .filter_map(|source| source.speech)
+                    {
+                        emit(origin, source);
+                    }
                 }
             }
         }
-        speech
     }
 
     /// Prepare pending status, ID, and tail media using the current control snapshot.
@@ -2657,10 +2699,27 @@ impl<A: Send, C: Send> Runtime<A, C> {
             .find(|node| node.name == local)
             .is_some_and(|node| node.detached(generation))
     }
+    /// Publish the complete selection on the serialized commit and stop paths.
+    fn publish_media_selection(&self) {
+        for owner in self
+            .nodes
+            .iter()
+            .filter_map(|node| node.control.ordinary_media.as_ref())
+        {
+            if self.stopping {
+                owner.retire();
+            } else {
+                owner.select();
+            }
+        }
+    }
+
     /// Gate all new work, stop devices and emit peer teardown effects; return true only when reclaimed.
     pub fn stop(&mut self, now_ms: u64) -> bool {
         self.stopping = true;
+        self.publish_media_selection();
         self.shared_site = None;
+
         if self.pending_reload.is_some() {
             for node in &mut self.nodes {
                 node.host.control().stop(now_ms).ok();

@@ -578,6 +578,28 @@ fn activation_reload_poll_stays_admitted_until_commit_or_safe_rollback() {
             0
         );
         let (engine, call) = selected().unwrap();
+        #[cfg(target_os = "linux")]
+        let (selection, original) = {
+            // This fixture starts directly from the incumbent. Publish its
+            // confirmed owners without staging an extra radio replacement.
+            let selection = engine
+                .run(|host| {
+                    let configuration = Arc::clone(host.runtime.modular_configuration().unwrap());
+                    let owners = host
+                        .runtime
+                        .confirm_station_replacements_with_media(&configuration)?;
+                    let voices = crate::media::speech_control::ConfirmedSet::capture(
+                        owners,
+                        Arc::clone(&configuration),
+                    )
+                    .unwrap();
+                    host.publish_speech_selection(Some(voices));
+                    Ok(host.media.speech_selection.clone())
+                })
+                .unwrap();
+            let original = selection.selected_for_test().expect("confirmed voice set");
+            (selection, original)
+        };
         let incumbent = engine.modular_observed().active_revision.unwrap();
         clear_scheduler_notices();
         ACTIVATION.store(1, Ordering::Release);
@@ -618,6 +640,18 @@ fn activation_reload_poll_stays_admitted_until_commit_or_safe_rollback() {
             })
             .unwrap();
         assert_eq!(retained, if terminal == 0 { device } else { "old" });
+        #[cfg(target_os = "linux")]
+        {
+            let current = selection.selected_for_test();
+            if loses_storage {
+                assert!(
+                    current.is_none(),
+                    "unconfirmed replacement kept a voice set"
+                );
+            } else {
+                assert_eq!(Arc::ptr_eq(&original, &current.unwrap()), terminal < 0);
+            }
+        }
         if terminal < 0 {
             let observed = engine.modular_observed();
             assert_eq!(
@@ -4387,4 +4421,283 @@ fn outgoing_progress_reader_observes_reload_before_core_publication() {
     drop(call);
     assert_eq!(crate::lifecycle::tests::fixture_stop(), 0);
     assert_eq!(observed.unwrap(), (true, true, false, false));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unanswered_echo_dial_leaves_station_control_available() {
+    use crate::management::{Effect, native::AccountCredentials};
+    use rpt_advanced_core::{
+        command_language::{CommandSource, InvocationContext, prepare_runtime_action},
+        config::resources::{candidate::ResourceScope, profiles::credentials::CredentialSlot},
+    };
+
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+    static REVOKED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn unanswered(
+        _: *mut c_void,
+        _: *const std::ffi::c_char,
+        _: usize,
+        _: *const std::ffi::c_char,
+        _: usize,
+        _: usize,
+        current: abi::rptadv_current_v1,
+        context: *mut c_void,
+        _: *mut *mut c_void,
+    ) -> i32 {
+        STARTED.fetch_add(1, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            // SAFETY: the caller lends this exact context through the dial callback.
+            if current.is_some_and(|check| unsafe { check(context) } == 0) {
+                REVOKED.store(true, Ordering::Release);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        -1
+    }
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    let mut table = crate::link::session::tests::peer_table(true, true, true);
+    table.managed_echo_provider = &crate::fixture::echo::PROVIDER;
+    table.peer_dial = Some(unanswered);
+    assert_eq!(unsafe { start_table(active_configuration(&[]), &table) }, 0);
+    let (engine, call) = selected().unwrap();
+    let port = LOCAL.parse().unwrap();
+    let config = active_configuration(&[(
+        LOCAL,
+        Kind::Echolink,
+        "",
+        json!({"enabled":true,"callsign":"N0CALL-R","node_number":123456,"max_stations":1}),
+    )]);
+    let owner = config
+        .runtime()
+        .registry
+        .binding(ResourceScope::Port(port), Kind::Echolink)
+        .unwrap()
+        .id;
+    let version = "dddddddd-dddd-4ddd-8ddd-dddddddddddd".parse().unwrap();
+    let credentials =
+        AccountCredentials::fixture(&[(owner, CredentialSlot::Directory, version, b"fixture")]);
+    let clock = engine.clock();
+    let observed = engine
+        .run(move |host| {
+            let inputs = config.inputs().clone();
+            host.fixture_reload_with_credentials(config, clock, None, credentials)?;
+            host.observed_configuration(&format!("fixture-{}", host.runtime.revision()), &inputs)
+        })
+        .unwrap();
+    engine.management_state.fixture_observed(observed);
+    let revision = engine.modular_observed().active_revision.unwrap();
+    let submit = |body| {
+        let action = prepare_runtime_action(&body).unwrap();
+        let owner = engine.command_owner(port, &revision, &action).unwrap();
+        let invocation = action
+            .admit(
+                &InvocationContext {
+                    owner: owner.scope,
+                    generation: owner.generation,
+                    requires_grant: owner.requires_grant,
+                    source: CommandSource::Management("operator".into()),
+                    authorization: None,
+                },
+                false,
+            )
+            .unwrap();
+        engine.dispatch_registered(&revision, invocation)
+    };
+    let connect =
+        |remote: &str| submit(json!({"action":"connect","mode":"transceive","parameter":remote}));
+    let result = connect("3009999");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while STARTED.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(STARTED.load(Ordering::Acquire), 1);
+    assert!(
+        matches!(result, Effect::Admitted),
+        "admission cannot wait for the answer"
+    );
+    assert!(!fixture_jobs_finished(&engine));
+    assert!(matches!(connect("3009999"), Effect::Rejected));
+    assert!(matches!(connect("3009998"), Effect::Rejected));
+    assert!(matches!(
+        submit(json!({"action":"rx_mute_toggle","target":"port"})),
+        Effect::Admitted
+    ));
+    assert!(
+        engine
+            .run(|host| Ok(host
+                .runtime
+                .node(LOCAL)
+                .unwrap()
+                .radio_receive_status()
+                .muted))
+            .unwrap()
+    );
+    engine.pump(engine.clock(), false).unwrap();
+    assert!(matches!(
+        submit(json!({"action":"disconnect","parameter":"3009999"})),
+        Effect::Admitted
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fixture_jobs_finished(&engine) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(REVOKED.load(Ordering::Acquire));
+    assert_eq!(STARTED.load(Ordering::Acquire), 1);
+
+    FAIL_DIAL_THREAD.store(true, Ordering::Release);
+    assert!(matches!(connect("3009999"), Effect::Indeterminate));
+    assert_eq!(STARTED.load(Ordering::Acquire), 1);
+
+    // The scheduling thread may settle a failed reservation, but must never dial inline.
+    let LinkEffect::Connect(attempt) = engine
+        .operation(LOCAL, operation(LinkAction::PermanentTransceive, "3009998"))
+        .unwrap()
+    else {
+        panic!("the disconnected attempt must free capacity");
+    };
+    FAIL_DIAL_THREAD.store(true, Ordering::Release);
+    let epoch = engine.revision.load(Ordering::Acquire);
+    assert_eq!(
+        engine.spawn_dial(LOCAL.into(), Dial::Connect(attempt), epoch, false),
+        Err(RuntimeError::Rejected)
+    );
+    assert_eq!(
+        STARTED.load(Ordering::Acquire),
+        1,
+        "spawn failure must not call the gateway"
+    );
+    let retry = engine
+        .run(|host| {
+            let node = host.runtime.node(LOCAL).unwrap();
+            let work = node.work().unwrap();
+            node.links()
+                .take_retry(u64::MAX, work)
+                .ok_or(RuntimeError::Rejected)
+        })
+        .unwrap();
+    assert_eq!(retry.remote(), "3009998");
+    FAIL_DIAL_THREAD.store(true, Ordering::Release);
+    assert_eq!(
+        engine.spawn_dial(LOCAL.into(), Dial::Retry(retry), epoch, false),
+        Err(RuntimeError::Rejected)
+    );
+    assert_eq!(STARTED.load(Ordering::Acquire), 1);
+    drop(call);
+    assert_eq!(fixture_stop(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_gap86_engine_pump_dispatches_deferred_receiver_link_effect() {
+    use rpt_advanced_core::runtime::dtmf::{DigitEvent, DigitOutcome};
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    // The real Host collector and mapped-command admission defer an actual
+    // link attempt; the Engine must transfer it to its off-control dial owner.
+    let configuration = station::prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[
+            (
+                LOCAL,
+                Kind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            ),
+            (LOCAL, Kind::Radio, "", json!({"duplex_mode":"full"})),
+            (
+                LOCAL,
+                Kind::Allstarlink,
+                "",
+                json!({
+                    "enabled":true,"node_number":1000,
+                    "static_nodes":{
+                        "3":{"host":"127.0.0.1","port":4569,"source":"127.0.0.1"},
+                        "2000":{"host":"127.0.0.1","port":4569,"source":"127.0.0.1"}
+                    }
+                }),
+            ),
+            (
+                LOCAL,
+                Kind::Command,
+                "",
+                json!({"inactivity_timeout_ms":10,"mappings":{
+                    "dial":{"command":"B","action":"connect","protected":false}
+                }}),
+            ),
+        ],
+    );
+    let mut table = unsafe { crate::fixture::host_descriptor().read() };
+    table.context = ptr::without_provenance_mut(1);
+    table.asl_provider = &crate::fixture::asl::PROVIDER;
+    let engine = unsafe {
+        fixture_engine(
+            configuration,
+            Box::leak(Box::new(table)),
+            crate::fixture::control_descriptor(),
+        )
+    }
+    .unwrap();
+    let origin = engine.clock();
+    let at = move |ms| RuntimeClock {
+        now_ms: origin.now_ms + ms,
+        ..origin
+    };
+    engine
+        .run(move |host| {
+            let mut mapped = None;
+            for (digit, offset) in [('B', 10), ('6', 11), ('#', 12)] {
+                if let Some(outcome) = host.runtime.digit(
+                    LOCAL,
+                    DigitEvent::Digit {
+                        digit,
+                        now_ms: at(offset).now_ms,
+                    },
+                ) {
+                    assert!(mapped.is_none());
+                    assert!(
+                        matches!(&outcome, DigitOutcome::Mapped(_)),
+                        "expected registered receiver action"
+                    );
+                    mapped = Some(outcome);
+                }
+            }
+            host.immediate(
+                LOCAL,
+                LinkEffect::Digit(mapped.expect("actual mapped receiver command")),
+                at(12),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(engine.jobs.lock().unwrap().is_empty());
+    engine.pump(at(13), false).unwrap();
+    assert!(
+        !engine.jobs.lock().unwrap().is_empty(),
+        "deferred receiver link was not dispatched"
+    );
+    engine
+        .run(|host| {
+            assert!(host.take_site_links().is_empty());
+            Ok(())
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fixture_jobs_finished(&engine) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(fixture_stop(), 0);
+    eprintln!("ACTUAL_ENGINE_DISPATCHED_DEFERRED_SITE_LINK");
 }

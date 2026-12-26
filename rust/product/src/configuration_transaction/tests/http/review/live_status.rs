@@ -680,6 +680,14 @@ pub(super) fn snapshot_contention(scenario: &mut Scenario<'_>) {
 }
 
 pub(super) fn snapshot_shutdown(scenario: &mut Scenario<'_>) {
+    snapshot_shutdown_at(scenario, false);
+}
+
+pub(super) fn snapshot_shutdown_after_projection(scenario: &mut Scenario<'_>) {
+    snapshot_shutdown_at(scenario, true);
+}
+
+fn snapshot_shutdown_at(scenario: &mut Scenario<'_>, after: bool) {
     const SNAPSHOT: &str = "/api/v1/status/snapshot/";
     let store = scenario.fixture.managed_store().unwrap();
     let runtime = Arc::new(RuntimeFixture::default());
@@ -693,6 +701,9 @@ pub(super) fn snapshot_shutdown(scenario: &mut Scenario<'_>) {
     .unwrap();
     scenario.listener.poll(&app, scenario.inbox);
     let (arrival, waiting) = std::sync::mpsc::channel();
+    runtime
+        .status_projection_after
+        .store(after, Ordering::Release);
     *runtime.status_projection_arrival.lock().unwrap() = Some(arrival);
     let client = scenario.client;
     thread::scope(|scope| {
@@ -902,4 +913,64 @@ pub(super) fn wait_for(client: &Client<'_>, path: &str, matches: impl Fn(&Value)
         }
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+pub(super) fn snapshot_abandoned(scenario: &mut Scenario<'_>) {
+    snapshot_abandoned_at(scenario, false);
+}
+
+pub(super) fn snapshot_abandoned_after_projection(scenario: &mut Scenario<'_>) {
+    snapshot_abandoned_at(scenario, true);
+}
+
+fn snapshot_abandoned_at(scenario: &mut Scenario<'_>, after: bool) {
+    const SNAPSHOT: &str = "/api/v1/status/snapshot/";
+    let store = scenario.fixture.managed_store().unwrap();
+    let runtime = Arc::new(RuntimeFixture::default());
+    let app = Coordinator::with_profile_inputs(
+        store,
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        runtime.clone(),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    scenario.listener.poll(&app, scenario.inbox);
+    let (arrival, waiting) = std::sync::mpsc::channel();
+    runtime
+        .status_projection_after
+        .store(after, Ordering::Release);
+    *runtime.status_projection_disconnect_arrival.lock().unwrap() = Some(arrival);
+    let client = scenario.client;
+    thread::scope(|scope| {
+        let abandoned = scope.spawn(|| {
+            client.try_send_raw_with_identity("GET", SNAPSHOT, None, None, false, |curl| {
+                curl.args(["--max-time", "2"]);
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            scenario.listener.poll(&app, scenario.inbox);
+            if waiting.try_recv().is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "status reader was not admitted");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let failure = match abandoned.join().unwrap() {
+            Err(output) => output,
+            Ok(_) => panic!("abandoned request unexpectedly returned a response"),
+        };
+        assert_eq!(failure.status.code(), Some(28), "client must time out");
+        let fresh = scope.spawn(|| client.get(SNAPSHOT));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fresh.is_finished() {
+            scenario.listener.poll(&app, scenario.inbox);
+            assert!(Instant::now() < deadline, "status worker did not recover");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let reply = fresh.join().unwrap();
+        assert_eq!(reply.code, 200);
+        assert_eq!(reply.body["complete"], true);
+    });
 }

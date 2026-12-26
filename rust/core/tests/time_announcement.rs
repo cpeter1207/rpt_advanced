@@ -1,9 +1,11 @@
 use rpt_advanced_core::messages::MessageCatalog;
 use rpt_advanced_core::time::{TimeAnnouncement, TimeAnnouncementError, TimeFormat};
 
+#[path = "../../test-support/english.rs"]
+mod english;
+
 fn catalog() -> MessageCatalog {
-    MessageCatalog::from_sources("en-US", include_str!("../../../messages/en-US.ftl"), None)
-        .unwrap()
+    MessageCatalog::from_sources("en-US", english::ENGLISH, None).unwrap()
 }
 
 #[test]

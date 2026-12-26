@@ -1,12 +1,16 @@
 //! Relative sender clock evidence from authenticated RTCP sender reports.
 
 use serde::Serialize;
+#[cfg(feature = "webrtc")]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "webrtc")]
 use str0m::media::{Frequency, SenderFeedback};
+#[cfg(feature = "webrtc")]
 use str0m::rtp::Ssrc;
 
 use super::channel::Coordinate;
 
+#[cfg(feature = "webrtc")]
 #[derive(Clone, Copy)]
 struct Report {
     rtp: u64,
@@ -25,11 +29,13 @@ pub struct SenderRate {
 
 /// Reconcile each sender report with RTP observed on the active media source.
 /// No estimate from this owner supplies TAI, a capture age or a transmit grant.
+#[cfg(feature = "webrtc")]
 #[derive(Default)]
 pub struct SenderReports {
     previous: Option<(Ssrc, Report)>,
 }
 
+#[cfg(feature = "webrtc")]
 impl SenderReports {
     pub fn record(
         &mut self,
@@ -91,6 +97,7 @@ impl SenderReports {
     }
 }
 
+#[cfg(feature = "webrtc")]
 fn extend_near(extended: u64, wire: u32) -> Option<u64> {
     let offset = wire.wrapping_sub(extended as u32) as i32;
     if offset == i32::MIN {
@@ -99,7 +106,7 @@ fn extend_near(extended: u64, wire: u32) -> Option<u64> {
     extended.checked_add_signed(i64::from(offset))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "webrtc"))]
 mod tests {
     use super::*;
     use std::time::Duration;

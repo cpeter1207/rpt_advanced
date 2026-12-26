@@ -1,6 +1,9 @@
 //! Final private transport rows copied during host preparation. DNS, registrar
 //! and call I/O belong to the bounded off-control provider owner.
-use crate::sip_provider::{Account, Error, Provider, Settings};
+use crate::Error;
+#[cfg(feature = "native-fixtures")]
+use crate::sip_provider::{Account, Error as SipError, Provider, Settings};
+#[cfg(feature = "native-fixtures")]
 use std::{
     fmt::Write,
     net::{IpAddr, SocketAddr},
@@ -64,6 +67,7 @@ impl PreparedAccount {
         (&self.server, self.port)
     }
     /// Check a resolved address against the prepared account's nonzero port.
+    #[cfg(feature = "native-fixtures")]
     pub(crate) fn accepts_remote(&self, remote: SocketAddr) -> bool {
         remote.port() == self.port && !remote.ip().is_unspecified() && !remote.ip().is_multicast()
     }
@@ -80,7 +84,7 @@ impl PreparedAccount {
         let port_id = Uuid::from_bytes(row.port_id);
         let account_id = Uuid::from_bytes(row.account_id);
         let [min, initial, max] = row.jitter_ms;
-        let credential = std::str::from_utf8(row.credential).map_err(|_| Error::Contract)?;
+        let credential = std::str::from_utf8(row.credential).map_err(|_| Error::Input)?;
         if port_id.is_nil()
             || account_id.is_nil()
             || port_id == account_id
@@ -101,14 +105,14 @@ impl PreparedAccount {
             || min > initial
             || initial > max
         {
-            return Err(Error::Contract);
+            return Err(Error::Input);
         }
         if row.protocol == Protocol::Sip
             && (credential.contains(':')
                 || row.username.contains([':', '"', '\\'])
                 || row.username.chars().any(char::is_whitespace))
         {
-            return Err(Error::Contract);
+            return Err(Error::Input);
         }
         Ok(Self {
             port_id,
@@ -139,6 +143,7 @@ impl PreparedAccount {
     }
     /// Build the URI for this account's configured registrar, optionally with
     /// one encoded user component. The native next hop stays pinned by open_sip.
+    #[cfg(feature = "native-fixtures")]
     pub(crate) fn sip_uri(&self, user: Option<&str>) -> String {
         let host = self
             .server
@@ -166,9 +171,14 @@ impl PreparedAccount {
 
     /// Native allocation is allowed only on the reactor's apply turn, after
     /// bounded resolution. Registrar authority stays distinct from a numeric next hop.
-    pub fn open_sip(&self, provider: &Arc<Provider>, remote: SocketAddr) -> Result<Account, Error> {
+    #[cfg(feature = "native-fixtures")]
+    pub fn open_sip(
+        &self,
+        provider: &Arc<Provider>,
+        remote: SocketAddr,
+    ) -> Result<Account, SipError> {
         if self.protocol != Protocol::Sip || !self.accepts_remote(remote) {
-            return Err(Error::Contract);
+            return Err(SipError::Contract);
         }
         provider.prepare(&Settings {
             generation: self.generation,

@@ -208,7 +208,7 @@ fn mapped_host(mappings: Value) -> Host {
     )
     .unwrap()
 }
-pub(super) fn host() -> Host {
+pub(crate) fn host() -> Host {
     Host::fixture_start(
         configuration("usb", &[]),
         media(),
@@ -1893,6 +1893,7 @@ fn an_echolink_only_port_uses_its_callsign_for_locally_addressed_text() {
         LOCAL,
         crate::media::text::tests::preparer(Arc::clone(&speech)),
     );
+    confirmed_voice_tests::attach_text_fixture(&mut host);
     let (echo, state) = crate::link::session::tests::source_peer_on(LOCAL);
     state.lock().unwrap().continuous_async = true;
     host.incoming_peer(echo, "127.0.0.1", clock()).unwrap();
@@ -1944,6 +1945,7 @@ fn text_lifecycle_host_admits_local_speech_and_fences_same_device_reload() {
         clock(),
     )
     .unwrap();
+    confirmed_voice_tests::attach_text_fixture(&mut host);
     let ingress = attach(&mut host, "2000", LinkAction::Transceive, Mode::TRANSCEIVE);
     let egress = attach(&mut host, "3000", LinkAction::Transceive, Mode::TRANSCEIVE);
     let old = host
@@ -2037,6 +2039,7 @@ fn text_lifecycle_speech_failure_keeps_forwarding_and_logs_no_human_body() {
         clock(),
     )
     .unwrap();
+    confirmed_voice_tests::attach_text_fixture(&mut host);
     let ingress = attach(&mut host, "2000", LinkAction::Transceive, Mode::TRANSCEIVE);
     let egress = attach(&mut host, "3000", LinkAction::Transceive, Mode::TRANSCEIVE);
     crate::fixture::ERROR_LOGS.with_borrow_mut(Vec::clear);
@@ -2105,6 +2108,7 @@ fn text_lifecycle_host_stream_reaches_local_callback_before_telemetry_is_ready()
         clock(),
     )
     .unwrap();
+    confirmed_voice_tests::attach_text_fixture(&mut host);
     let ingress = attach(&mut host, "2000", LinkAction::Transceive, Mode::TRANSCEIVE);
     let lease = Arc::clone(&host.leases[0].1);
     assert!(lease.lock().unwrap().quiesce());
@@ -5324,23 +5328,23 @@ fn host_reloads_static_speech_and_retires_its_inflight_provider_on_shutdown() {
     )
     .unwrap();
     let baseline_owners = Arc::strong_count(&provider);
-    let await_open = |text: &str| {
+    let (worker, jobs) = Prewarm::recording(host.media.clone());
+    let receive = |expected: &str| {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !provider
-            .opened
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|entry| entry == text)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "static clip {text:?} did not begin synthesis"
-            );
-            std::thread::sleep(Duration::from_millis(1));
+        loop {
+            let offer = jobs
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("selected static speech request");
+            assert!(offer.request.prewarm && !offer.request.literal);
+            assert_eq!(offer.request.valid_from, None);
+            if offer.request.text.as_str() == expected {
+                break offer;
+            }
+            offer.done.send(()).unwrap();
         }
     };
     let publish = |host: &mut Host, expected: &str| {
+        use crate::media::speech_control::ConfirmedSet;
         let accepted = Arc::clone(host.runtime.modular_configuration().unwrap());
         assert!(
             accepted
@@ -5348,7 +5352,20 @@ fn host_reloads_static_speech_and_retires_its_inflight_provider_on_shutdown() {
                 .iter()
                 .any(|clip| clip.text == expected)
         );
+        let set = ConfirmedSet::capture(
+            host.runtime
+                .confirm_station_replacements_with_media(&accepted)
+                .unwrap(),
+            Arc::clone(&accepted),
+        )
+        .unwrap();
+        set.bindings().unwrap();
+        host.media.speech_selection.publish(Some(Arc::clone(&set)));
         host.prewarm_speech(accepted);
+        host.media
+            .speech_selection
+            .acknowledge_for_test(Some(Arc::clone(&set)));
+        set
     };
 
     let revision = host.radio_preparation.revision.clone().unwrap();
@@ -5358,30 +5375,35 @@ fn host_reloads_static_speech_and_retires_its_inflight_provider_on_shutdown() {
     assert!(host.modular_revision_matches(&revision));
     assert_eq!(Arc::strong_count(&provider), baseline_owners);
 
-    publish(&mut host, first);
-    await_open(first);
-    assert_eq!(Arc::strong_count(&provider), baseline_owners + 1);
+    host.speech_prewarm = Some(worker);
+    let selection = publish(&mut host, first);
+    let initial = receive(first);
+    assert_eq!(initial.scope.port, LOCAL.parse::<uuid::Uuid>().unwrap());
+    assert!(selection.bindings().unwrap().iter().any(|binding| {
+        binding.model == initial.model && binding.selector.as_os_str() == "voice.onnx"
+    }));
 
-    // Keep speculative work paused until the new configuration is accepted.
+    // The same Arc and voice cannot keep an outstanding attempt alive after withdrawal.
+    host.media.speech_selection.acknowledge_for_test(None);
+    host.media
+        .speech_selection
+        .acknowledge_for_test(Some(selection));
+    let resumed = receive(first);
+    assert!(initial.done.is_closed());
+    assert_eq!(initial.model, resumed.model);
+
     let foreground = host.media.activity.begin();
     host.fixture_reload(profile(second), clock()).unwrap();
     publish(&mut host, second);
     drop(foreground);
-
-    await_open(second);
-    assert_eq!(Arc::strong_count(&provider), baseline_owners + 1);
-    assert_eq!(
-        provider
-            .opened
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|text| text.as_str() == first)
-            .count(),
-        1
-    );
+    let replacement = receive(second);
+    assert!(resumed.done.is_closed());
+    assert_ne!(initial.scope.catalog, replacement.scope.catalog);
+    assert_eq!(initial.scope.port, replacement.scope.port);
+    assert!(provider.opened.lock().unwrap().is_empty());
 
     assert!(host.fixture_stop(20));
+    assert!(replacement.done.is_closed());
     assert!(host.speech_prewarm.is_none());
     assert_eq!(Arc::strong_count(&provider), baseline_owners);
 }
@@ -5457,18 +5479,20 @@ fn clock_speech_forecast_uses_distinct_notice_windows_when_local_time_is_availab
     let requests = host.forecast_speech_requests(start, 60);
     let clock_speech: Vec<_> = requests
         .iter()
-        .filter(|(source, _)| source.text.starts_with("Station clock "))
+        .filter(|(_, source, _)| source.text.starts_with("Station clock "))
         .collect();
     let [next, current] = clock_speech.as_slice() else {
         panic!("one local clock message per minute");
     };
-    assert_eq!(next.1, (120, 180));
-    assert_eq!(current.1, (60, 120));
-    assert_ne!(next.0.text, current.0.text);
+    assert_eq!(next.2, (120, 180));
+    assert_eq!(current.2, (60, 120));
+    assert_ne!(next.1.text, current.1.text);
+    assert_eq!(next.0.port(), LOCAL.parse().unwrap());
+    assert!(next.0.admits_new_work());
 
-    let (countdown, validity) = requests
+    let (_, countdown, validity) = requests
         .iter()
-        .find(|(source, _)| source.text.contains("Connecting"))
+        .find(|(_, source, _)| source.text.contains("Connecting"))
         .expect("scheduled link warning");
     assert!(countdown.text.contains("2 minutes"));
     assert_eq!(*validity, (120, 121));
@@ -5480,10 +5504,20 @@ fn clock_speech_forecast_uses_distinct_notice_windows_when_local_time_is_availab
     let with_unavailable_next = host.forecast_speech_requests(later, 120);
     let valid_current: Vec<_> = requests
         .into_iter()
-        .filter(|(_, (from, _))| *from == 120)
+        .filter(|(_, _, (from, _))| *from == 120)
         .collect();
-    assert_eq!(with_unavailable_next, valid_current);
+    let project = |(owner, source, validity): crate::media::prewarm::TimedSpeech| {
+        (owner.port(), owner.generation(), source, validity)
+    };
+    let held = valid_current[0].0.clone();
+    assert!(
+        with_unavailable_next
+            .into_iter()
+            .map(project)
+            .eq(valid_current.into_iter().map(project))
+    );
     assert!(host.fixture_stop(20));
+    assert!(!held.admits_new_work());
 }
 
 #[cfg(target_os = "linux")]
@@ -6427,4 +6461,108 @@ fn webrtc_status_retains_busy_observations_and_reports_overflow_on_the_live_rout
     assert!(keys.pending());
     drop(routes);
     assert!(host.fixture_stop(170));
+}
+
+#[cfg(target_os = "linux")]
+#[path = "host_ordinary_file_route_tests.rs"]
+mod ordinary_file_route_red;
+
+#[cfg(target_os = "linux")]
+#[path = "host_ordinary_actual_worker_tests.rs"]
+mod ordinary_actual_worker_tests;
+
+#[cfg(target_os = "linux")]
+#[path = "host_confirmed_voice_tests.rs"]
+mod confirmed_voice_tests;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prewarm_station(profile: PreparedConfiguration) -> Host {
+    Host::fixture_start(profile, media(), services(), Instant::now(), clock()).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn host_stop_waits_for_the_real_speech_control_owner_to_finish() {
+    use crate::media::speech_control::Publisher;
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let (entered, resume) = Publisher::pause_next_start_for_test();
+    host.speech_selection = Some(
+        host.media
+            .speech_selection
+            .start(Duration::from_millis(100))
+            .unwrap(),
+    );
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match host.poll_stop(20) {
+            Err("speech control has not stopped") => break,
+            Err(other) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "earlier shutdown barrier: {other}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(()) => panic!("host released the still-running speech control owner"),
+        }
+    }
+    assert!(
+        host.speech_selection
+            .as_ref()
+            .is_some_and(|owner| !owner.finished())
+    );
+    resume.send(()).unwrap();
+    assert!(host.fixture_stop(20));
+    assert!(host.speech_selection.is_none());
+}
+
+#[test]
+fn native_gap86_host_pumps_retiring_only_radio_generation() {
+    thread_local! { static PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    unsafe extern "C" fn quiesce(_: *mut c_void, _: *mut c_void) -> i32 {
+        i32::from(PENDING.get())
+    }
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut table = service_table();
+    table.radio_quiesce = Some(quiesce);
+    let services = unsafe { HostServices::open(Box::leak(Box::new(table))) }.unwrap();
+    let mut host = Host::fixture_start(
+        configuration("usb", &[]),
+        media(),
+        services,
+        Instant::now(),
+        clock(),
+    )
+    .unwrap();
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            PENDING.set(false);
+        }
+    }
+    let release = Release;
+    PENDING.set(true);
+    // Stop the real runtime while the physical device's actual fixture
+    // quiescence receipt remains pending. Only a retiring owner is visible.
+    assert_eq!(host.site_shutdown(10), Ok(true));
+    assert!(!host.runtime.stop(10));
+    let statuses = host.runtime.status(10);
+    assert!(statuses.iter().any(|(name, status)| name == LOCAL
+        && status.active.is_none()
+        && status.retiring.is_some()));
+    let now = RuntimeClock {
+        now_ms: 11,
+        ..clock()
+    };
+    host.pump(now).unwrap();
+    assert!(host.leases.iter().any(|(name, _)| name == LOCAL));
+    drop(release);
+    assert!(host.fixture_stop(20));
+    eprintln!("ACTUAL_RETIRING_ONLY_RADIO_GENERATION_PUMPED");
 }

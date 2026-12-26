@@ -1,7 +1,5 @@
 usr/bin/rpt-advanced
-usr/lib/*/rpt_advanced/librptadv_sip_adapter.so.2
 usr/share/doc/rpt-advanced/**
-usr/share/rpt-advanced/messages/en-US.ftl
 debian/nginx/* usr/share/rpt-advanced/nginx/
 debian/accounts/no-ssh.conf etc/ssh/sshd_config.d/
 debian/accounts/service.py usr/libexec/rpt-advanced/

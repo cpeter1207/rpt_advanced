@@ -459,7 +459,7 @@ impl InboundProducer {
         if matches!(self.0.policy, InboundPolicy::Local { .. }) {
             self.0.local_capture_epoch.load(Ordering::Relaxed)
         } else {
-            self.0.signals.receive_epoch()
+            self.0.signals.pcm_receive_epoch()
         }
     }
     /// Publish once and return the accepted leading count. Phone writes offer at
@@ -715,14 +715,15 @@ impl InboundProducer {
     pub fn output_delay_samples(&self) -> Result<u64, RingError> {
         self.0.output_delay_samples()
     }
-    /// Publish EchoLink's accepted finite prefix, retaining one exact ring token.
+    /// Seal the accepted peer prefix and retain the exact playout token.
     pub fn finish(&mut self) -> Result<u64, RingError> {
-        if !matches!(self.0.policy, InboundPolicy::Echo) {
+        if matches!(self.0.policy, InboundPolicy::Phone) {
             return Err(RingError);
         }
+        let finish = self.0.api.ring_producer_finish.ok_or(RingError)?;
+        self.0.api.ring_finish_status.ok_or(RingError)?;
         let mut token = 0;
-        let code =
-            unsafe { self.0.api.ring_producer_finish.unwrap()(self.0.handle.as_ptr(), &mut token) };
+        let code = unsafe { finish(self.0.handle.as_ptr(), &mut token) };
         if code != 0 || token == 0 {
             return Err(RingError);
         }
@@ -780,6 +781,10 @@ impl PeerInput for InboundConsumer {
     fn render(&mut self, output: &mut [f32]) -> Option<usize> {
         InboundConsumer::render(self, output).ok()
     }
+
+    fn render_admitted_tail(&mut self, output: &mut [f32]) -> Option<usize> {
+        self.render_timed_block(output, self.epoch(), true).ok()
+    }
     fn render_sample(&mut self) -> Option<f32> {
         InboundConsumer::render_sample(self).ok().flatten()
     }
@@ -809,7 +814,7 @@ impl InboundConsumer {
         if matches!(self.0.policy, InboundPolicy::Local { .. }) {
             self.0.local_playout_epoch.load(Ordering::Relaxed)
         } else {
-            self.0.signals.receive_epoch()
+            self.0.signals.pcm_receive_epoch()
         }
     }
 
@@ -927,21 +932,7 @@ impl InboundConsumer {
         // Only the transition into a new unmuted source interval needs
         // individual coordinates. Stable blocks use the single native bulk call.
         if self.1.is_some() || (epoch & 1 == 0 && !self.fresh() && self.timing_available()) {
-            let mut real = 0;
-            let mut native = 0;
-            for output in samples.iter_mut() {
-                let (sample, provenance) = self.read_timed()?;
-                *output = sample;
-                native += self.0.native_real.load(Ordering::Relaxed);
-                real += usize::from(provenance.real);
-            }
-            self.0.native_real.store(native, Ordering::Relaxed);
-            if self.epoch() != epoch {
-                samples.fill(0.);
-                return Ok(0);
-            }
-            self.finish_output(samples);
-            return Ok(real);
+            return self.render_timed_block(samples, epoch, false);
         }
         let mut real = 0;
         // SAFETY: the unique consumer owns conversion state and this output slice.
@@ -970,6 +961,45 @@ impl InboundConsumer {
             Err(RingError)
         }
     }
+    fn render_timed_block(
+        &mut self,
+        samples: &mut [f32],
+        epoch: u64,
+        admitted_only: bool,
+    ) -> Result<usize, RingError> {
+        let mut real = 0;
+        let mut native = 0;
+        for output in samples.iter_mut() {
+            let (sample, provenance) = self.read_timed()?;
+            let original = provenance.real
+                && (!admitted_only
+                    || (!provenance.plc
+                        && !provenance.gap
+                        && !provenance.muted
+                        && !provenance.zero_extension
+                        && provenance.position.is_some_and(|p| !p.negative)));
+            *output = if !admitted_only || original {
+                sample
+            } else {
+                0.0
+            };
+            native += self.0.native_real.load(Ordering::Relaxed);
+            real += usize::from(original);
+        }
+        self.0.native_real.store(native, Ordering::Relaxed);
+        if self.epoch() != epoch {
+            samples.fill(0.0);
+            return Ok(0);
+        }
+        self.finish_output(samples);
+        Ok(real)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_timed_native_real_count(&self) -> usize {
+        self.0.native_real.load(Ordering::Relaxed) as usize
+    }
+
     /// Render one native sample without creating a synthetic media sample on shortfall.
     pub fn render_sample(&mut self) -> Result<Option<f32>, RingError> {
         let epoch = self.epoch();

@@ -11,33 +11,29 @@ import re
 import stat
 import subprocess
 import tempfile
+from email import message_from_string
 from itertools import pairwise
 from pathlib import Path
 from unittest.mock import patch
 
-from export_rust_coverage import branch_records
+from export_rust_coverage import branch_records, read_report
 
-LOADER = Path("module/app_rpt_advanced_loader.c")
 FORBIDDEN_MAKE_TOKENS = (
     "librpt_advanced.a",
     "$(wildcard src/*.c)",
     "rpt-advanced-store",
     "rptadv-store-maintenance",
 )
-ASTERISK = "librptadv_asterisk_adapter.so.2"
-ASTERISK_CONTROL = "librptadv_control_asterisk_adapter.so.1"
 FILE = "librptadv_file_adapter.so.2"
 SPEECH = "librptadv_speech_adapter.so.2"
 STANDALONE_CONTROL = "librptadv_control_standalone_adapter.so.1"
 RESOLVER = "librptadv_resolver_adapter.so.1"
 JITTER = "librptadv_jitter_adapter.so.1"
-SIP = "librptadv_sip_adapter.so.2"
 GPIOD = "librptadv_gpiod_adapter.so.1"
 HWMON = "librptadv_hwmon_adapter.so.1"
 STANDALONE_BINARY = "rpt-advanced"
 OPERATOR_BINARY = "rpt-advanced-cli"
 PRODUCT = "librptadv_product.so.3"
-SIP_HEADER = "rptadv_sip_adapter.h"
 SHERPA_LIBRARIES = (
     "libonnxruntime.so",
     "libpiper_phonemize_core.so",
@@ -58,14 +54,13 @@ TEMPLATE_MINIMUM_VERSION = "0.1.0~alpha1-1"
 SCHEDULE_MINIMUM_VERSION = "0.1.0~alpha3-1"
 STATUS_MINIMUM_VERSION = "0.1.0~alpha1-1"
 CONTROLLER_API_MINIMUM_VERSION = "0.1.0~alpha2-1"
-USBRADIO_MINIMUM_VERSION = "0.1.0~alpha40-1"
-RADIO_MINIMUM_VERSION = "0.1.0~alpha16"
-LIBRARIES = {PRODUCT, ASTERISK, ASTERISK_CONTROL, FILE, SPEECH}
+MEDIA_MINIMUM_VERSION = "0.1.0~alpha3-1"
+USBRADIO_MINIMUM_VERSION = "0.1.0~alpha41-1"
+RADIO_MINIMUM_VERSION = "0.1.0~alpha17"
+LIBRARIES = {PRODUCT, FILE, SPEECH}
 ELF_DEPENDENCIES = {
-    "app_rpt_advanced.so": LIBRARIES,
-    ASTERISK: {"libcrypto.so.3", "libssl.so.3"},
     PRODUCT: {
-        "libcrypto.so.3",
+        "librptadv_audio_crosspoint.so.1",
         "librate_adjusting_pcm_ring3.so.3",
         "librptadv_samplerate_adapter.so.2",
         "librptadvtone.so.1",
@@ -74,24 +69,20 @@ ELF_DEPENDENCIES = {
         "librptadvschedule.so.1",
         "librptadvstatus.so.1",
         "librptadvcontrollerapi.so.1",
+        "librptadvmedia.so.1",
+        "libsystemd.so.0",
         "librptadvradio.so.5",
         "librptadvtemplate.so.1",
-        "libssl.so.3",
     },
-    ASTERISK_CONTROL: set(),
     FILE: set(),
     SPEECH: set(),
     STANDALONE_CONTROL: set(),
     RESOLVER: {"libresolv.so.2"},
     JITTER: {"libspeexdsp.so.1"},
-    SIP: {"libsofia-sip-ua.so.0"},
     GPIOD: {"libgpiod.so.3"},
     HWMON: {"libsensors.so.5"},
 }
 EXPORTS = {
-    ASTERISK: {
-        "rptadv_asterisk_descriptor_v2",
-    },
     PRODUCT: {
         "rptadv_product_descriptor_v1",
         "rptadv_product_management_descriptor_v1",
@@ -99,13 +90,14 @@ EXPORTS = {
         "rptadv_product_store_maintenance_descriptor_v1",
         "rptadv_product_take_service_request_v1",
     },
-    ASTERISK_CONTROL: {"rptadv_control_descriptor_v1"},
-    FILE: {"rptadv_file_adapter_descriptor"},
+    FILE: {
+        "rptadv_file_adapter_descriptor",
+        "rptadv_file_adapter_open_readonly_fd_v1",
+    },
     SPEECH: {"rptadv_speech_adapter_descriptor"},
     STANDALONE_CONTROL: {"rptadv_control_standalone_descriptor_v1"},
     RESOLVER: {"rptadv_resolver_adapter_descriptor_v1"},
     JITTER: {"rptadv_jitter_adapter_descriptor_v1"},
-    SIP: {"rptadv_sip_adapter_descriptor_v2"},
     GPIOD: {"rptadv_gpiod_adapter_descriptor_v1"},
     HWMON: {"rptadv_hwmon_adapter_descriptor_v1"},
 }
@@ -139,7 +131,7 @@ def dynamic(path: Path, tag: str) -> set[str]:
     )
 
 
-def artifacts(directory: Path, runpath: str = "$ORIGIN/../../rpt_advanced") -> None:
+def artifacts(directory: Path) -> None:
     """Check versioned dynamic composition and reject duplicated implementations."""
     system = {
         "libc.so.6",
@@ -162,13 +154,9 @@ def artifacts(directory: Path, runpath: str = "$ORIGIN/../../rpt_advanced") -> N
             assert exports == EXPORTS[name], f"incorrect exports for {name}: {exports}"
         needed = dynamic(path, "NEEDED")
         assert needed - system == dependencies, f"incorrect NEEDED for {name}: {needed}"
-        if name == "app_rpt_advanced.so":
-            assert "libc.so.6" in needed, (
-                "Asterisk loader must link its libc comparison"
-            )
         symbols = command("nm", "--defined-only", "--demangle", str(path))
         assert not re.search(
-            r"\b(rpcr3_descriptor|rptadv_samplerate_adapter_descriptor|rptadv_tone_descriptor|rptadv_morse_descriptor|rptadv_dtmf_descriptor|rptadv_template_descriptor|rptadv_schedule_descriptor|rptadv_status_descriptor_v1|rptadv_controller_api_descriptor_v1)$",
+            r"\b(rpcr3_descriptor|rptadv_samplerate_adapter_descriptor|rptadv_tone_descriptor|rptadv_morse_descriptor|rptadv_dtmf_descriptor|rptadv_template_descriptor|rptadv_schedule_descriptor|rptadv_status_descriptor_v1|rptadv_controller_api_descriptor_v1|rptadv_audio_crosspoint_v1|rptadv_media_(?:catalog_|projection_)?descriptor_v1)$",
             symbols,
             re.MULTILINE,
         ), f"static external adapter in {name}"
@@ -177,9 +165,6 @@ def artifacts(directory: Path, runpath: str = "$ORIGIN/../../rpt_advanced") -> N
         assert not re.search(r"\busbradioplus_\w+::", symbols), (
             f"duplicated radio product in {name}"
         )
-    assert dynamic(directory / "app_rpt_advanced.so", "RUNPATH") == {runpath}, (
-        "loader must resolve the configured private-library directory"
-    )
     standalone = directory / STANDALONE_BINARY
     assert standalone.is_file(), f"missing artifact: {standalone}"
     needed = dynamic(standalone, "NEEDED")
@@ -187,6 +172,7 @@ def artifacts(directory: Path, runpath: str = "$ORIGIN/../../rpt_advanced") -> N
         "asterisk" in name.lower() or "asl3" in name.lower() for name in needed
     ), f"standalone executable has an Asterisk/ASL3 dependency: {needed}"
     assert "libresolv.so.2" not in needed, "standalone must not link system DNS"
+    assert "libsystemd.so.0" not in needed, "Product owns the speech peer check"
     dns_symbols = r"\b(?:res_query|ns_initparse|ns_parserr|dn_expand)(?:@\S+)?$"
     imports = command("nm", "-D", "--undefined-only", str(standalone))
     assert not re.search(dns_symbols, imports, re.MULTILINE), (
@@ -222,25 +208,16 @@ def speech_assets(root: Path, library: Path) -> dict[Path, Path]:
     }
 
 
-def staged(
-    root: Path, stage: Path, multiarch: str, module_directory: Path | None = None
-) -> None:
+def staged(root: Path, stage: Path, multiarch: str) -> None:
     """Require an exact runtime/development manifest and source-identical documents."""
     library = Path(f"usr/lib/{multiarch}/rpt_advanced")
-    module = (
-        module_directory.relative_to("/")
-        if module_directory is not None
-        else Path(f"usr/lib/{multiarch}/asterisk/modules")
-    ) / "app_rpt_advanced.so"
     expected = {
-        module,
         Path("usr/bin") / STANDALONE_BINARY,
         Path("usr/bin") / OPERATOR_BINARY,
         *(library / name for name in LIBRARIES),
         library / STANDALONE_CONTROL,
         library / RESOLVER,
         library / JITTER,
-        library / SIP,
         library / GPIOD,
         library / HWMON,
     }
@@ -272,11 +249,6 @@ def staged(
     assert (stage / header).read_bytes() == (
         root / "rust/jitter-adapter/include/rptadv_jitter_adapter.h"
     ).read_bytes()
-    header = Path("usr/include/rpt_advanced/sip") / SIP_HEADER
-    expected.add(header)
-    assert (stage / header).read_bytes() == (
-        root / "rust/sip-adapter/include" / SIP_HEADER
-    ).read_bytes()
     pkgconfig = Path(f"usr/lib/{multiarch}/pkgconfig/rptadv_jitter_adapter.pc")
     expected.add(pkgconfig)
     metadata = (stage / pkgconfig).read_text(encoding="utf-8")
@@ -307,16 +279,6 @@ def staged(
         root
         / "rust/control-standalone-adapter/include/rptadv_control_standalone_adapter.h"
     ).read_bytes()
-    for name, crate in (("control_asterisk", "control-asterisk-adapter"),):
-        link = library / f"librptadv_{name}_adapter.so"
-        expected.add(link)
-        assert (stage / link).is_symlink(), f"missing developer link: {link}"
-        assert (stage / link).readlink() == Path(f"librptadv_{name}_adapter.so.1")
-        header = Path(f"usr/include/rptadv_{name}_adapter.h")
-        expected.add(header)
-        assert (stage / header).read_bytes() == (
-            root / "rust" / crate / "include" / header.name
-        ).read_bytes()
     for name, crate, soname in (
         ("file", "file-adapter", FILE),
         ("speech", "speech-adapter", SPEECH),
@@ -351,14 +313,6 @@ def staged(
         assert (stage / destination).read_bytes() == source.read_bytes(), str(
             destination
         )
-    catalog = Path("usr/share/asterisk/rpt_advanced/messages/en-US.ftl")
-    expected.add(catalog)
-    assert (stage / catalog).read_bytes() == (root / "messages/en-US.ftl").read_bytes()
-    standalone_catalog = Path("usr/share/rpt-advanced/messages/en-US.ftl")
-    expected.add(standalone_catalog)
-    assert (stage / standalone_catalog).read_bytes() == (
-        root / "messages/en-US.ftl"
-    ).read_bytes()
     for destination, source in speech_assets(root, library).items():
         expected.add(destination)
         installed = stage / destination
@@ -386,18 +340,6 @@ def staged(
     assert installed.read_bytes() == (
         standalone_binary(root).with_name(OPERATOR_BINARY).read_bytes()
     )
-    assert (stage / module).read_bytes() == (
-        root / "build/app_rpt_advanced.so"
-    ).read_bytes()
-    resolved = command(
-        "env", "-u", "LD_LIBRARY_PATH", "ldd", str((stage / module).resolve())
-    )
-    assert "not found" not in resolved, f"unresolved staged dependency: {resolved}"
-    paths = dict(re.findall(r"(\S+) => (\S+)", resolved))
-    for name in LIBRARIES:
-        assert Path(paths[name]).resolve() == (stage / library / name).resolve(), (
-            f"loader resolved {name} outside the staged private directory"
-        )
 
 
 def standalone_binary(root: Path) -> Path:
@@ -411,13 +353,17 @@ def standalone_binary(root: Path) -> Path:
 def package(control: Path) -> None:
     """Require runtime dependencies that provide this product's complete ABI table."""
     contents = control.read_text(encoding="utf-8")
+    source = message_from_string(contents.split("\n\n", 1)[0])
+    fields = source.get_all("Build-Depends")
+    assert fields and len(fields) == 1
+    clauses = [item.strip() for item in fields[0].split(",")]
+    assert "libsystemd-dev" in clauses, "speech peer checks also link in nocheck builds"
     for token in (
         "Package: rpt-advanced",
         "cargo",
         "rustc",
         "debhelper",
         "pkg-config",
-        "dh-sequence-asterisk",
         "librate-adjusting-pcm-ring3-dev",
         "librptadv-samplerate-adapter-dev",
         "librptadvtone-dev",
@@ -427,10 +373,10 @@ def package(control: Path) -> None:
         "librptadvschedule-dev",
         "librptadvstatus-dev",
         "librptadvcontrollerapi-dev",
+        "librptadvmedia-dev",
         "libusbradioplus-product-dev",
         "${shlibs:Depends}",
         "${misc:Depends}",
-        "${asterisk:Depends}",
     ):
         assert token in contents, f"missing package dependency: {token}"
     for token in (
@@ -452,8 +398,10 @@ def package(control: Path) -> None:
         f"librptadvschedule1 (>= {SCHEDULE_MINIMUM_VERSION})",
         f"librptadvstatus-dev (>= {STATUS_MINIMUM_VERSION})",
         f"librptadvcontrollerapi-dev (>= {CONTROLLER_API_MINIMUM_VERSION})",
+        f"librptadvmedia-dev (>= {MEDIA_MINIMUM_VERSION})",
         f"librptadvstatus1 (>= {STATUS_MINIMUM_VERSION})",
         f"librptadvcontrollerapi1 (>= {CONTROLLER_API_MINIMUM_VERSION})",
+        f"librptadvmedia1 (>= {MEDIA_MINIMUM_VERSION})",
     ):
         assert token in contents, f"missing compatible shared provider: {token}"
     stanzas = {
@@ -462,15 +410,14 @@ def package(control: Path) -> None:
         if stanza.startswith("Package: ")
     }
     standalone = stanzas["rpt-advanced"].split("Description:", 1)[0]
-    adapter = stanzas["app-rpt-advanced"].split("Description:", 1)[0]
     product = stanzas["librptadv-product3"].split("Description:", 1)[0]
-    assert "rpt-advanced-management (>= 0.1.0~alpha1-1)" in standalone, (
-        "standalone upgrade must retain the installed store helper"
+    assert "${shlibs:Depends}" in product, "Product needs its ELF dependencies"
+    assert "rpt-advanced-management (>= 0.1.0~alpha4-1)" in standalone, (
+        "standalone requires management with API-independent station recovery"
     )
     assert "${asterisk:Depends}" not in standalone, (
         "standalone package depends on Asterisk"
     )
-    assert "${asterisk:Depends}" in adapter, "Asterisk adapter lost its dependency"
     assert "libusbradioplus-product1" in standalone, "missing dynamic radio product"
     assert f"libusbradioplus-product1 (>= {USBRADIO_MINIMUM_VERSION})" in product, (
         "product must depend on the runtime-loaded USBRadioPlus provider"
@@ -499,10 +446,14 @@ def package(control: Path) -> None:
     assert (
         f"librptadvcontrollerapi1 (>= {CONTROLLER_API_MINIMUM_VERSION})" in product
     ), "product must depend directly on the released authoring runtime"
+    assert f"librptadvmedia1 (>= {MEDIA_MINIMUM_VERSION})" in product, (
+        "product must depend directly on the released Fluent runtime"
+    )
     assert "asl3-asterisk" not in contents, "ASL3-specific package dependency"
 
 
 NAMED_RUST_FUNCTION = re.compile(r"(?<![\w#])fn\s+(?:r#)?[^\W\d]")
+RUST_RAW_STRING = re.compile(r"(?:b|c)?r(#+)?\"")
 
 
 def _cfg_item_end(source: str) -> int:
@@ -543,7 +494,7 @@ def _cfg_item_end(source: str) -> int:
                 index += len(raw_end) - 1
                 state = "code"
         else:
-            raw = re.match(r"(?:b|c)?r(#+)?\"", source[index:])
+            raw = RUST_RAW_STRING.match(source, index)
             if raw:
                 raw_end = '"' + (raw.group(1) or "")
                 index += len(raw.group(0)) - 1
@@ -669,7 +620,7 @@ def is_test_source(filename: str) -> bool:
 
 def coverage(report: Path) -> None:
     """Require every executable source line/branch, unioning duplicate LLVM instances."""
-    data = json.loads(report.read_text(encoding="utf-8"))
+    data = read_report(report)
     lines = {}
     branches = {}
     test_ranges_by_source = {}
@@ -685,8 +636,10 @@ def coverage(report: Path) -> None:
             if is_test_source(source["filename"]):
                 continue
             segments = source.get("segments", [])
-            test_ranges = get_test_only_ranges(source["filename"])
-            test_ranges_by_source[source["filename"]] = test_ranges
+            name = source["filename"]
+            if name not in test_ranges_by_source:
+                test_ranges_by_source[name] = get_test_only_ranges(name)
+            test_ranges = test_ranges_by_source[name]
             if segments:
                 assert not segments[-1][3] or segments[-1][5], (
                     "unterminated executable coverage segment"
@@ -763,9 +716,9 @@ def violations(root: Path) -> list[str]:
     """Return deterministic Rust-product-surface violations."""
     errors: list[str] = []
     found = production_c(root)
-    if found != {LOADER}:
+    if found:
         rendered = ", ".join(str(path) for path in sorted(found)) or "none"
-        errors.append(f"production C surface must be only {LOADER}: {rendered}")
+        errors.append(f"production C surface must be empty: {rendered}")
 
     if (root / "rust/store-maintenance").exists():
         errors.append("the management package owns the store helper")
@@ -775,8 +728,11 @@ def violations(root: Path) -> list[str]:
             errors.append(f"Makefile retains obsolete product token: {token}")
 
     doxyfile = (root / "Doxyfile").read_text(encoding="utf-8")
-    if "INPUT = module/app_rpt_advanced_loader.c" not in doxyfile:
-        errors.append("Doxygen input is not limited to the C loader")
+    if (
+        not doxyfile.startswith("PROJECT_NAME = rpt_advanced")
+        or "INPUT = rust/" not in doxyfile
+    ):
+        errors.append("Doxygen input must use the Rust SDK headers")
     return errors
 
 
@@ -797,9 +753,8 @@ def verify_policy() -> None:
     """Exercise the accepted surface and each rejected legacy category."""
     with tempfile.TemporaryDirectory(prefix="rpt-advanced-rust-surface-") as temporary:
         root = Path(temporary)
-        write(root, str(LOADER))
         write(root, "Makefile", "all:\n\t@true\n")
-        write(root, "Doxyfile", f"INPUT = {LOADER.as_posix()}\n")
+        write(root, "Doxyfile", "PROJECT_NAME = rpt_advanced\nINPUT = rust/test.h\n")
         check(root)
 
         write(root, "src/controller.c")
@@ -831,8 +786,6 @@ def verify_artifact_policy() -> None:
                 tables[name]["SONAME"] = {name}
         write(root, STANDALONE_BINARY)
         tables[STANDALONE_BINARY] = {"NEEDED": set()}
-        tables["app_rpt_advanced.so"]["NEEDED"].add("libc.so.6")
-        tables["app_rpt_advanced.so"]["RUNPATH"] = {"$ORIGIN/../../rpt_advanced"}
 
         def read_table(path: Path, tag: str) -> set[str]:
             return tables[path.name].get(tag, set())
@@ -871,15 +824,13 @@ def verify_artifact_policy() -> None:
                 public_symbols[name] = expected | {"unexpected_export"}
                 rejected()
                 public_symbols[name] = expected
-            tables["app_rpt_advanced.so"]["RUNPATH"] = {
-                "$ORIGIN/../../test-linux-gnu/rpt_advanced"
-            }
-            artifacts(root, "$ORIGIN/../../test-linux-gnu/rpt_advanced")
+            tables[PRODUCT]["NEEDED"].remove("libsystemd.so.0")
             rejected()
-            tables["app_rpt_advanced.so"]["RUNPATH"] = {"$ORIGIN/../../rpt_advanced"}
-            tables["app_rpt_advanced.so"]["NEEDED"].remove("libc.so.6")
-            rejected()
-            tables["app_rpt_advanced.so"]["NEEDED"].add("libc.so.6")
+            tables[PRODUCT]["NEEDED"].add("libsystemd.so.0")
+            for name in (STANDALONE_BINARY, SPEECH):
+                tables[name]["NEEDED"].add("libsystemd.so.0")
+                rejected()
+                tables[name]["NEEDED"].remove("libsystemd.so.0")
             tables[STANDALONE_BINARY]["NEEDED"].add("libresolv.so.2")
             rejected()
             tables[STANDALONE_BINARY]["NEEDED"].remove("libresolv.so.2")
@@ -912,6 +863,9 @@ def verify_artifact_policy() -> None:
                 "0000 T rptadv_schedule_descriptor\n",
                 "0000 T rptadv_status_descriptor_v1\n",
                 "0000 T rptadv_controller_api_descriptor_v1\n",
+                "0000 T rptadv_media_descriptor_v1\n",
+                "0000 T rptadv_media_catalog_descriptor_v1\n",
+                "0000 T rptadv_media_projection_descriptor_v1\n",
                 "rpt_advanced_core::controller",
             ):
                 symbols.side_effect = lambda *arguments, value=duplicate: (
@@ -1227,16 +1181,12 @@ def verify_stage_policy() -> None:
             write(root, f"{target_directory}/release/{name}")
             write(stage, f"usr/bin/{name}")
         (stage / "usr/bin" / OPERATOR_BINARY).chmod(0o755)
-        write(root, "build/app_rpt_advanced.so")
-        write(stage, "usr/lib/test-linux-gnu/asterisk/modules/app_rpt_advanced.so")
         write(root, "rust/resolver-adapter/include/rptadv_resolver_adapter.h")
         write(stage, "usr/include/rpt_advanced/resolver/rptadv_resolver_adapter.h")
         (stage / library / "librptadv_resolver_adapter.so").symlink_to(RESOLVER)
         write(root, "rust/jitter-adapter/include/rptadv_jitter_adapter.h")
         write(stage, "usr/include/rpt_advanced/jitter/rptadv_jitter_adapter.h")
         (stage / library / "librptadv_jitter_adapter.so").symlink_to(JITTER)
-        write(root, f"rust/sip-adapter/include/{SIP_HEADER}")
-        write(stage, f"usr/include/rpt_advanced/sip/{SIP_HEADER}")
         write(root, "build/sherpa-speech")
         for name in ("phondata", "phonindex", "phontab", "lang/test"):
             write(root, f"build/espeak-ng-data/{name}")
@@ -1268,13 +1218,6 @@ def verify_stage_policy() -> None:
         (stage / library / "librptadv_control_standalone_adapter.so").symlink_to(
             STANDALONE_CONTROL
         )
-        for name, crate in (("control_asterisk", "control-asterisk-adapter"),):
-            header = f"rptadv_{name}_adapter.h"
-            write(root, f"rust/{crate}/include/{header}")
-            write(stage, f"usr/include/{header}")
-            (stage / library / f"librptadv_{name}_adapter.so").symlink_to(
-                f"librptadv_{name}_adapter.so.1"
-            )
         for name, crate, soname in (
             ("file", "file-adapter", FILE),
             ("speech", "speech-adapter", SPEECH),
@@ -1295,16 +1238,7 @@ def verify_stage_policy() -> None:
         ):
             write(root, source)
             write(stage, f"usr/share/doc/rpt-advanced/{destination}")
-        write(root, "messages/en-US.ftl")
-        write(stage, "usr/share/asterisk/rpt_advanced/messages/en-US.ftl")
-        write(stage, "usr/share/rpt-advanced/messages/en-US.ftl")
-        resolved = "\n".join(
-            f"{name} => {stage / library / name}" for name in LIBRARIES
-        )
-        with (
-            patch.dict(os.environ, {"CARGO_TARGET_DIR": target_directory}),
-            patch(f"{__name__}.command", return_value=resolved),
-        ):
+        with patch.dict(os.environ, {"CARGO_TARGET_DIR": target_directory}):
             staged(root, stage, "test-linux-gnu")
             for document in (
                 "doc/allstarlink-status.md",
@@ -1320,6 +1254,8 @@ def verify_stage_policy() -> None:
                     raise AssertionError(f"missing user document accepted: {document}")
                 write(stage, str(installed.relative_to(stage)))
             for obsolete in (
+                "usr/share/rpt-advanced/messages/en-US.ftl",
+                "usr/share/rpt-advanced/messages/v1/en-US.ftl",
                 "usr/include/rpt_advanced/controller.h",
                 "usr/lib/librpt_advanced.a",
             ):
@@ -1333,12 +1269,6 @@ def verify_stage_policy() -> None:
                         f"obsolete installed file accepted: {obsolete}"
                     )
                 (stage / obsolete).unlink()
-            alternate = stage / "usr/lib/asterisk/modules/app_rpt_advanced.so"
-            alternate.parent.mkdir(parents=True)
-            (
-                stage / "usr/lib/test-linux-gnu/asterisk/modules/app_rpt_advanced.so"
-            ).rename(alternate)
-            staged(root, stage, "test-linux-gnu", Path("/usr/lib/asterisk/modules"))
 
 
 def main() -> None:
@@ -1347,8 +1277,6 @@ def main() -> None:
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--stage", type=Path)
     parser.add_argument("--multiarch")
-    parser.add_argument("--asteriskmoddir", type=Path)
-    parser.add_argument("--libdir", type=Path)
     parser.add_argument("--rustdoc", type=Path)
     parser.add_argument("--package", type=Path)
     parser.add_argument("--coverage", type=Path)
@@ -1358,24 +1286,14 @@ def main() -> None:
     verify_stage_policy()
     root = Path(__file__).resolve().parents[1]
     if args.artifacts:
-        if args.asteriskmoddir is not None:
-            assert args.libdir is not None, "configured artifacts require --libdir"
-            artifacts(
-                args.artifacts,
-                "$ORIGIN/"
-                + os.path.relpath(args.libdir.resolve(), args.asteriskmoddir.resolve()),
-            )
-        else:
-            artifacts(args.artifacts)
+        artifacts(args.artifacts)
     elif args.stage:
         assert args.multiarch, "staged manifest requires --multiarch"
-        staged(root, args.stage, args.multiarch, args.asteriskmoddir)
+        staged(root, args.stage, args.multiarch)
     elif args.rustdoc:
         for crate in (
             "rpt_advanced_core",
             "rptadv_product",
-            "rptadv_asterisk_adapter",
-            "rptadv_control_asterisk_adapter",
             "rptadv_control_standalone_adapter",
             "rptadv_file_adapter",
             "rptadv_speech_adapter",

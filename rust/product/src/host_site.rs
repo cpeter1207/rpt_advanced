@@ -373,8 +373,7 @@ impl Host {
         Ok(())
     }
 
-    /// Drive station policy on the existing control owner, without waiting for I/O or media.
-    pub(super) fn advance_sites(&mut self, clock: RuntimeClock) {
+    fn sync_site_delivery_revision(&mut self) {
         if self.site_delivery.revision != self.runtime.revision() {
             for (scope, name, kind) in self.site_delivery.faults.keys() {
                 if let Some(kind) = kind
@@ -388,6 +387,11 @@ impl Host {
                 ..Default::default()
             };
         }
+    }
+
+    /// Drive station policy on the existing control owner, without waiting for I/O or media.
+    pub(super) fn advance_sites(&mut self, clock: RuntimeClock) {
+        self.sync_site_delivery_revision();
         // Reload fences physical owners individually; unrelated protection and
         // elapsed-time policy must continue while a changed owner acknowledges.
         if self
@@ -557,6 +561,8 @@ impl Host {
     }
 
     pub(super) fn defer_link(&mut self, local: &str, effect: LinkEffect) {
+        // Fence stale work before enqueuing a command owned by the new revision.
+        self.sync_site_delivery_revision();
         self.site_delivery.links.push((local.to_owned(), effect));
     }
     /// Transfer generation-protected dials to the existing off-control dispatcher.

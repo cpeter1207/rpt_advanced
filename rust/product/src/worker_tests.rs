@@ -621,7 +621,8 @@ fn rx(worker: &RadioWorker, receiving: bool, samples: &mut [f32]) -> i32 {
                 receiving,
                 (*worker.receive.state.get()).elapsed_samples,
                 samples.len() as u32,
-            ),
+            )
+            .v1,
             samples.as_mut_ptr(),
             samples.len() as u32,
         )
@@ -777,7 +778,7 @@ fn malformed_callback_pointers_fail_without_publishing_audio_or_keying() {
         assert_eq!(
             receive_callback(
                 receive,
-                &crate::fixture::receive_metadata(true, 0, 8),
+                &crate::fixture::receive_metadata(true, 0, 8).v1,
                 null,
                 8
             ),
@@ -786,7 +787,7 @@ fn malformed_callback_pointers_fail_without_publishing_audio_or_keying() {
         assert_eq!(
             receive_callback(
                 null.cast(),
-                &crate::fixture::receive_metadata(true, 0, 8),
+                &crate::fixture::receive_metadata(true, 0, 8).v1,
                 output.as_mut_ptr(),
                 8
             ),
@@ -925,6 +926,29 @@ fn provider_failures_remain_silent_and_observable_without_losing_control() {
     drop(worker.stop());
     assert!(runtime.stop(0));
 }
+#[test]
+fn physical_receive_route_failure_returns_the_unactivated_reservation() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let services = unsafe { HostServices::open(crate::fixture::host_descriptor()) }.unwrap();
+    let before = crate::fixture::RADIO_DROPS.load(Ordering::Relaxed);
+    let radio = station::radio(services, 8);
+    assert!(radio.has_physical_input());
+    RadioWorker::fail_next_for_test(TestFailure::InputRoute);
+    let Err(PrepareFailure::Reservation(Error::Allocation, reservation)) =
+        RadioWorker::prepare(radio, Instant::now(), RadioStatus::default(), 0, 50)
+    else {
+        panic!("expected physical receive route reservation failure");
+    };
+    assert_eq!(crate::fixture::RADIO_DROPS.load(Ordering::Relaxed), before);
+    drop(reservation);
+    assert_eq!(
+        crate::fixture::RADIO_DROPS.load(Ordering::Relaxed),
+        before + 1
+    );
+}
+
 #[test]
 fn prepare_failure_returns_reservation_and_quiesce_destroys_before_owner_release() {
     let _serial = crate::fixture::LIFECYCLE
@@ -1240,8 +1264,15 @@ fn reload_applies_snapshot_interval_at_each_callback_boundary() {
         assert_eq!(rx(&worker, false, &mut [0.0; 8]), 0);
         assert_eq!(tx(&worker, &mut [0.0; 8]).0, 0);
     }
+    assert_eq!(worker.latest_receive_source_signals(), None);
     worker.collect_snapshots();
     assert_eq!(worker.latest_receive.map(|value| value.samples), Some(48));
+    let signals = worker.latest_receive_source_signals().unwrap();
+    assert_eq!(signals.source.stream, 1);
+    // Six blocks before reload and six after it put the last eight-frame block at 88.
+    assert_eq!(signals.source.sample, 88);
+    assert_eq!(signals.frames, 8);
+    assert_eq!(signals.levels.cos, Some(false));
     assert_eq!(worker.latest_transmit.map(|value| value.samples), Some(48));
     drop(worker.stop());
     assert!(runtime.stop(2));
@@ -1639,7 +1670,7 @@ fn activation_installs_both_inactive_endpoints_and_destroy_still_sees_live_owner
             unsafe {
                 receive.unwrap()(
                     receive_context,
-                    &crate::fixture::receive_metadata(true, 0, 8),
+                    &crate::fixture::receive_metadata(true, 0, 8).v1,
                     samples.as_mut_ptr(),
                     8,
                 )
@@ -1681,7 +1712,8 @@ fn activation_installs_both_inactive_endpoints_and_destroy_still_sees_live_owner
                             (*(*probe.receive.get().cast::<ReceiveContext>()).state.get())
                                 .elapsed_samples,
                             8,
-                        ),
+                        )
+                        .v1,
                         samples.as_mut_ptr(),
                         8,
                     )
@@ -1761,16 +1793,16 @@ fn vad_pending_speech_retains_pcm_in_existing_delay_ring() {
     worker.receive.state.get_mut().ring.current = update.receive;
     worker.transmit.ring.get_mut().current = update.transmit;
     let mut metadata = crate::fixture::receive_metadata(false, 0, 8);
-    metadata.raw_receiver_keyed = 1;
-    metadata.vad_mode = 1;
-    metadata.rf_burst_id = 1;
-    metadata.vad_preroll_frames = 7680;
+    metadata.v1.raw_receiver_keyed = 1;
+    metadata.v1.vad_mode = 1;
+    metadata.v1.rf_burst_id = 1;
+    metadata.v1.vad_preroll_frames = 7680;
     let mut samples = [0.25; 8];
     assert_eq!(
         unsafe {
             receive_callback(
                 std::ptr::from_ref(&*worker.receive).cast_mut().cast(),
-                &metadata,
+                &metadata.v1,
                 samples.as_mut_ptr(),
                 8,
             )
@@ -1803,13 +1835,13 @@ fn source_failure_cancels_admission_without_requiring_pcm_or_identity() {
     let mut output = [0.0; 8];
     assert_eq!(tx(&worker, &mut output).1, 1);
     let mut cancellation = crate::fixture::receive_metadata(false, 0, 0);
-    cancellation.status = -1;
-    cancellation.generation_id = 0;
+    cancellation.v1.status = -1;
+    cancellation.v1.generation_id = 0;
     assert_eq!(
         unsafe {
             receive_callback(
                 std::ptr::from_ref(&*worker.receive).cast_mut().cast(),
-                &cancellation,
+                &cancellation.v1,
                 std::ptr::null_mut(),
                 0,
             )
@@ -1862,15 +1894,15 @@ fn vad_rapid_rekey_retains_first_pcm_without_waiting_for_transmit_reset() {
     worker.transmit.ring.get_mut().current = update.transmit;
     for (first, raw, burst) in [(0, true, 1), (8, false, 1), (16, true, 2)] {
         let mut metadata = crate::fixture::receive_metadata(false, first, 8);
-        metadata.raw_receiver_keyed = u32::from(raw);
-        metadata.vad_mode = 1;
-        metadata.rf_burst_id = burst;
-        metadata.vad_preroll_frames = 7680;
+        metadata.v1.raw_receiver_keyed = u32::from(raw);
+        metadata.v1.vad_mode = 1;
+        metadata.v1.rf_burst_id = burst;
+        metadata.v1.vad_preroll_frames = 7680;
         assert_eq!(
             unsafe {
                 receive_callback(
                     std::ptr::from_ref(&*worker.receive).cast_mut().cast(),
-                    &metadata,
+                    &metadata.v1,
                     [0.25; 8].as_mut_ptr(),
                     8,
                 )
@@ -1929,4 +1961,71 @@ fn registered_local_rf_delay_fences_queued_audio_and_key_before_tx_callback() {
     }));
     drop(worker.stop());
     assert!(runtime.stop(30));
+}
+
+#[test]
+fn native_source_levels_reject_invalid_qualifiers_independently() {
+    let mut source = crate::fixture::receive_metadata(false, 0, 8);
+    source.subaudible_active = 2;
+    assert!(native_source_levels(&source).is_none());
+    source.subaudible_active = 0;
+    source.dcs_valid = 2;
+    assert!(native_source_levels(&source).is_none());
+    source.dcs_valid = 0;
+    for index in [-2, 38] {
+        source.ctcss_decode_index = index;
+        assert!(native_source_levels(&source).is_none());
+    }
+    source.ctcss_decode_index = 37;
+    assert_eq!(native_source_levels(&source).unwrap().ctcss, Some(true));
+}
+
+#[test]
+fn worker_routes_same_source_native_cos_and_ctcss_without_granting_ptt() {
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (_runtime, owners) = audio_owners();
+    let mut worker = worker();
+    assert!(worker.attach(owners).is_ok());
+    let mut pcm = [0.25; 8];
+    let mut metadata = crate::fixture::receive_metadata(false, 123, 8);
+    metadata.v1.generation_id = 43;
+    metadata.carrier_active = 1;
+    metadata.subaudible_active = 1;
+    metadata.ctcss_decode_index = 17;
+    assert_eq!(
+        // SAFETY: fixture owns these serial callbacks and the exact native block.
+        unsafe {
+            receive_callback(
+                std::ptr::from_ref(&*worker.receive).cast_mut().cast(),
+                &metadata.v1,
+                pcm.as_mut_ptr(),
+                8,
+            )
+        },
+        0
+    );
+    // SAFETY: controlled fixture has no competing callback.
+    let observed = unsafe { &*worker.receive.state.get() }
+        .source_signals
+        .unwrap();
+    assert_eq!(
+        (
+            observed.source.stream,
+            observed.source.sample,
+            observed.frames
+        ),
+        (43, 123, 8)
+    );
+    assert_eq!(
+        (
+            observed.levels.cos,
+            observed.levels.ctcss,
+            observed.levels.vad
+        ),
+        (Some(true), Some(true), None)
+    );
+    assert_eq!(observed.source.born_ns, None);
+    assert_eq!(tx(&worker, &mut pcm), (0, 0));
 }

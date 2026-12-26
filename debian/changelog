@@ -1,3 +1,20 @@
+rpt-advanced (0.1.0~alpha37-1) unstable; urgency=medium
+
+  * Ship new controller releases for the Standalone host only. Keep older
+    controller releases and the independent USBRadioPlus ASL3 packages intact.
+  * Move AllStarLink, EchoLink, WebRTC, and phonepatch to independently
+    supervised gateways without retaining in-process alternatives.
+  * Route existing audio and signaling through the shared versioned
+    crosspoint, preserving station admission and explicit PTT ownership.
+  * Prepare files and speech in separate media workers. Keep playback,
+    station timing and transmitter control in the controller.
+  * Load US English messages from rpt-advanced-lang-en-us so catalog
+    updates can ship independently of controller builds.
+  * Use the external SIP adapter and the native USBRadioPlus v8 signaling
+    interface while retaining the vendor's published Asterisk v7 contract.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 17 Dec 2026 18:40:00 +0000
+
 rpt-advanced (0.1.0~alpha36-1) unstable; urgency=medium
 
   * Make the independently supervised API service the only HTTPS listener.

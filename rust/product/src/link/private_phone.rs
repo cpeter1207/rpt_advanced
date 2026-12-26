@@ -341,7 +341,7 @@ impl Session {
         let public_media = self.reply.phone_media_allowed();
         if self.public_media && !public_media {
             // Retire any pending station packet before starting caller-private PCM.
-            self.outbound.private_stream(None)?;
+            self.outbound.private_stream(None, None)?;
             self.outbound.cancel_private_prompt(&mut self.io)?;
         }
         self.public_media = public_media;
@@ -451,7 +451,7 @@ impl Session {
             && let Some(item) = &mut self.current
             && item.outcome() == PlaybackOutcome::Active
         {
-            self.outbound.private_stream(None)?;
+            self.outbound.private_stream(None, None)?;
             if item.tracks_login_prompt() {
                 self.prompt_losses
                     .get_or_insert_with(|| self.outbound.private_losses());
@@ -478,7 +478,8 @@ impl Session {
                         .filter(|clock| clock.stream() == item.span.stream)
                     {
                         if self.reply.phone_media_allowed() && item.span.born_ns.is_some() {
-                            self.outbound.private_stream(Some(clock))?;
+                            self.outbound
+                                .private_stream(Some(clock), radio.station_owner.as_ref())?;
                             self.queue_audio(item.span, item.frames)?;
                             station_queued = true;
                         }
@@ -486,7 +487,7 @@ impl Session {
                 }
             }
             if outgoing && !station_queued && now >= self.next_ns && self.outbound.private_idle() {
-                self.outbound.private_stream(None)?;
+                self.outbound.private_stream(None, None)?;
                 self.samples.fill(0.0);
                 self.queue_generated(now, GENERATED_FRAMES)?;
             }

@@ -12,6 +12,9 @@ use serde_json::json;
 #[path = "support/capture.rs"]
 mod capture;
 
+#[path = "../../test-support/english.rs"]
+mod english;
+
 #[test]
 fn echo_aliases_are_canonical_before_configuration_and_access_comparisons() {
     use rpt_advanced_core::access::AccessPolicy;
@@ -70,7 +73,7 @@ fn echo_aliases_are_canonical_before_configuration_and_access_comparisons() {
         let fixture = capture::Fixture::new(&[(port, "radio")], &rows);
         let catalog = rpt_advanced_core::messages::MessageCatalog::from_sources(
             "en-US",
-            include_str!("../../../messages/en-US.ftl"),
+            english::ENGLISH,
             None,
         )
         .unwrap();
@@ -169,9 +172,7 @@ fn echo_announcements_use_configured_identity_and_localized_connection_wording()
         config::EchoLinkAnnouncement as Mode,
         messages::{Message, MessageCatalog},
     };
-    let catalog =
-        MessageCatalog::from_sources("en-US", include_str!("../../../messages/en-US.ftl"), None)
-            .unwrap();
+    let catalog = MessageCatalog::from_sources("en-US", english::ENGLISH, None).unwrap();
     for (mode, raw, spoken) in [
         (Mode::Node, "node 123456", "node 1,2,3,4,5,6"),
         (Mode::Callsign, "W1XYZ-R", "W,1,X,Y,Z,-,R"),
@@ -256,9 +257,7 @@ fn echo_announcements_use_configured_identity_and_localized_connection_wording()
 #[test]
 fn unsupported_remote_command_catalog_validates_and_renders_every_form() {
     use rpt_advanced_core::messages::{Message, MessageCatalog};
-    let catalog =
-        MessageCatalog::from_sources("en-US", include_str!("../../../messages/en-US.ftl"), None)
-            .unwrap();
+    let catalog = MessageCatalog::from_sources("en-US", english::ENGLISH, None).unwrap();
     let forms = catalog
         .format(&Message::RemoteCommandUnsupported { node: "3123456" })
         .unwrap();

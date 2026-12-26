@@ -3,6 +3,7 @@
 """Check standalone service isolation and package boundaries."""
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -21,7 +22,12 @@ def test_standalone_service_runs_as_dedicated_unprivileged_user() -> None:
     service = (ROOT / "debian/rpt-advanced.service").read_text(encoding="utf-8")
     assert "User=rpt-advanced" in service
     assert "Group=rpt-advanced" in service
-    assert "SupplementaryGroups=audio dialout" in service
+    (groups,) = (
+        line.partition("=")[2]
+        for line in service.splitlines()
+        if line.startswith("SupplementaryGroups=")
+    )
+    assert set(groups.split()) == {"audio", "dialout", "rpt-advanced-media-socket"}
     assert (
         "ExecStart=/usr/bin/rpt-advanced --foreground /etc/rpt_advanced/rpt_advanced.service.json"
         in service
@@ -35,6 +41,36 @@ def test_standalone_service_runs_as_dedicated_unprivileged_user() -> None:
     assert "RuntimeDirectoryMode=0700" in service
     assert "UMask=0077" in service
     assert "RPT_ADVANCED_API_URL" not in service
+    passive_sockets = {
+        "rpt-advanced-asl-gateway.socket",
+        "rpt-advanced-asl-dial.socket",
+        "rpt-advanced-asl-register.socket",
+        "rpt-advanced-echolink-gateway.socket",
+        "rpt-advanced-phone-gateway.socket",
+        "rpt-advanced-webrtc-gateway.socket",
+    }
+    preparers = {"rpt-advanced-media.service", "rpt-advanced-speech.service"}
+    for property_name in ("Wants", "After"):
+        socket_property = next(
+            line.split("=", 1)[1]
+            for line in service.splitlines()
+            if line.startswith(property_name + "=")
+        )
+        assert passive_sockets | preparers <= set(socket_property.split())
+    for line in service.splitlines():
+        name, _, units = line.partition("=")
+        if name in {"Requires", "Requisite", "BindsTo", "PartOf"}:
+            assert preparers.isdisjoint(units.split())
+    controller_package = package_stanza("rpt-advanced")
+    for package in (
+        "rpt-advanced-asl-gateway",
+        "rpt-advanced-echolink-gateway",
+        "rpt-advanced-phone-gateway",
+        "rpt-advanced-webrtc-gateway",
+    ):
+        assert f"{package} (>=" in controller_package
+    assert "rpt-advanced-webrtc-gateway@.service" not in service
+    assert "RPT_ADVANCED_WEBRTC_GATEWAY" not in service
     assert "rpt-advanced.cli." not in service
     assert "ExecReload=/bin/kill" not in service
     assert "rpt-advanced-cli (= ${binary:Version})" in package_stanza("rpt-advanced")
@@ -128,8 +164,127 @@ def test_only_confirmed_reboot_exit_queues_power_action() -> None:
         assert run.stdout.strip() == expected
 
 
+def test_package_transition_preserves_service_ownership() -> None:
+    debian = ROOT / "debian"
+    rules = (debian / "rules").read_text()
+    assert "--define PAIRED_TRANSITION=@debian/paired-transition" in rules
+    assert "dh_installsystemd -Xrpt-advanced.service" in rules
+    assert "--no-start --no-stop-on-upgrade rpt-advanced.service" in rules
+    for phase in ("preinst", "prerm", "postinst"):
+        hook = (debian / f"rpt-advanced.{phase}").read_text()
+        assert hook.count("#PAIRED_TRANSITION#") == hook.count("#DEBHELPER#") == 1
+        assert (hook.index("#DEBHELPER#") < hook.index("#PAIRED_TRANSITION#")) == (
+            phase == "postinst"
+        )
+
+    # As with the reboot guard, replace both service tools before running the shell.
+    fake = r"""
+set -e
+exec 3>&1
+ctl() {
+    [ "$1" = show ] || exit 72
+    case "$4" in
+        rpt-advanced.service|rpt-advanced-speech.service|rpt-advanced-media.service) ;;
+        *) exit 73 ;;
+    esac
+    load=loaded active=inactive pid=0 control=0 job=0 result=success rc=0
+    if [ "$4" = "$unit_under_test" ]; then
+        case "$state" in
+            unknown) exit 1 ;;
+            absent) load=not-found ;;
+            absent4) load=not-found; rc=4 ;;
+            absent4-minimal) load=not-found; rc=4; pid=; control=; result=; job= ;;
+            absent-busy) load=not-found; rc=4; active=activating ;;
+            absent-queued) load=not-found; rc=4; job=42 ;;
+            absent-pid) load=not-found; rc=4; pid=31 ;;
+            absent-control) load=not-found; rc=4; control=31 ;;
+            absent-failed) load=not-found; rc=4; result=timeout ;;
+            absent-failed-zero) load=not-found; result=timeout ;;
+            masked-failed) load=masked; result=exit-code ;;
+            absent-no-job)
+                printf '%s\n' 'LoadState=not-found' 'ActiveState=inactive'
+                return 4 ;;
+            absent-error) load=not-found; rc=1 ;;
+            empty-error) return 4 ;;
+            loaded-error) rc=4 ;;
+            masked-error) load=masked; rc=4 ;;
+            masked) load=masked ;;
+            running) active=active; pid=31 ;;
+            queued) job=42 ;;
+            crashed) active=failed ;;
+            recovering) active=activating ;;
+            timeout) result=timeout ;;
+            main) pid=31 ;;
+            control) control=32 ;;
+        esac
+    fi
+    printf '%s\n' "LoadState=$load" "ActiveState=$active" "Result=$result" \
+        "MainPID=$pid" "ControlPID=$control" "Job=$job"
+    return "$rc"
+}
+invoke() { echo "$*" >&3; }
+"""
+    script = (debian / "paired-transition").read_text()
+    script = script.replace("/run/systemd/system", ".")
+    script = script.replace("systemctl --system", "ctl")
+    script = script.replace("deb-systemd-invoke", "invoke")
+
+    def step(phase, action, prior="old", *, fails=False, **overrides):
+        run = subprocess.run(
+            ["/bin/sh", "-c", fake + script, phase, action, prior],
+            env={"PATH": "/nonexistent", "DPKG_MAINTSCRIPT_NAME": phase} | overrides,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert (run.returncode != 0) == fails, (phase, action, overrides, run.stderr)
+        return run.stdout.strip()
+
+    station = "rpt-advanced.service"
+    for unit in (station, "rpt-advanced-speech.service", "rpt-advanced-media.service"):
+        for state in ("inactive", "masked", "absent", "absent4", "absent4-minimal"):
+            observed = {"unit_under_test": unit, "state": state}
+            assert not step("preinst", "upgrade", **observed)
+            assert not step("prerm", "upgrade", **observed)
+            assert not step("prerm", "remove", **observed)
+            assert not step("prerm", "deconfigure", **observed)
+            assert not step("postinst", "configure", **observed)
+        for state in (
+            "absent-busy",
+            "absent-queued",
+            "absent-pid",
+            "absent-control",
+            "absent-failed",
+            "absent-failed-zero",
+            "masked-failed",
+            "absent-no-job",
+            "absent-error",
+            "empty-error",
+            "loaded-error",
+            "masked-error",
+            "running",
+            "crashed",
+            "recovering",
+            "queued",
+            "timeout",
+            "unknown",
+            "main",
+            "control",
+        ):
+            observed = {"unit_under_test": unit, "state": state, "fails": True}
+            assert not step("preinst", "upgrade", **observed)
+            assert not step("prerm", "upgrade", **observed)
+            assert not step("prerm", "remove", **observed)
+            assert not step("prerm", "deconfigure", **observed)
+    assert not step("prerm", "failed-upgrade", fails=True)
+    assert not step("postinst", "abort-upgrade")
+    assert not step("postinst", "abort-remove")
+    assert not step("postinst", "configure", "", DPKG_ROOT="/image")
+    assert step("postinst", "configure", "") == f"start {station}"
+
+
 def test_debian_install_manifests_are_not_executable_scripts() -> None:
-    for name in ("rpt-advanced.install", "app-rpt-advanced.install"):
+    for name in ("rpt-advanced.install",):
         mode = (ROOT / "debian" / name).stat().st_mode
         assert mode & 0o111 == 0, f"debian/{name} must be parsed as a manifest"
 
@@ -139,20 +294,22 @@ def test_standalone_package_does_not_depend_on_asterisk() -> None:
     depends = stanza.split("Depends:", 1)[1].split("Description:", 1)[0]
     assert "asterisk" not in depends.lower()
     assert "app-rpt-advanced" not in depends.lower()
-    assert "librptadv-iax2-client2 (>= 0.1.0~alpha16)" in depends
+    source = (ROOT / "debian/control").read_text().split("\n\n", 1)[0]
+    assert "librptadv-iax2-client-dev (>= 0.1.0~alpha17)" in source
+    assert "librptadv-iax2-client2 (>= 0.1.0~alpha17)" in depends
 
 
 def test_standalone_requires_current_radio_adapters() -> None:
     control = (ROOT / "debian/control").read_text(encoding="utf-8")
     standalone = package_stanza("rpt-advanced")
     for development, runtime, minimum in (
-        ("librptadvradio-dev", "librptadvradio5", "0.1.0~alpha16"),
+        ("librptadvradio-dev", "librptadvradio5", "0.1.0~alpha17"),
         (
             "librptadv-portaudio-alsa-adapter-dev",
             "librptadv-portaudio-alsa-adapter2",
             "0.2.0~alpha4",
         ),
-        ("librptadv-gpio-adapter-dev", "librptadv-gpio-adapter1", "0.1.0~alpha5"),
+        ("librptadv-gpio-adapter-dev", "librptadv-gpio-adapter1", "0.1.0~alpha6-1"),
     ):
         assert f"{development} (>= {minimum})" in control
         assert f"{runtime} (>= {minimum})" in standalone
@@ -177,41 +334,30 @@ def test_standalone_package_grants_service_user_cmedia_usb_access() -> None:
     assert "udevadm settle --timeout=10" in postinst
 
 
-def test_asterisk_adapter_is_separately_installable() -> None:
-    stanza = package_stanza("app-rpt-advanced")
-    assert "${asterisk:Depends}" in stanza
-    assert "usr/lib/*/asterisk/modules/app_rpt_advanced.so" in (
-        ROOT / "debian/app-rpt-advanced.install"
-    ).read_text(encoding="utf-8")
-
-
-def test_standalone_build_profile_omits_asterisk_build_and_adapter() -> None:
-    control = (ROOT / "debian/control").read_text(encoding="utf-8")
-    rules = (ROOT / "debian/rules").read_text(encoding="utf-8")
-    assert "dh-sequence-asterisk <!standalone>" in control
-    assert "filter standalone,$(DEB_BUILD_PROFILES)" in rules
-    assert "-Napp-rpt-advanced" in rules
-    assert "-Nlibrptadv-control-asterisk-adapter1" in rules
-    assert "standalone-build" in rules
-    assert "standalone-install" in rules
-
-
 def test_standalone_check_builds_the_product_before_loading_it() -> None:
     plan = subprocess.check_output(
         ["make", "--no-print-directory", "-n", "standalone-check"],
         cwd=ROOT,
         text=True,
     )
-    build = plan.find("build --locked --release -p rpt-advanced-standalone")
-    stage = plan.find('"build/librptadv_product.so.3"')
-    test = plan.find("test --locked -p rpt-advanced-standalone")
-    assert 0 <= build < stage < test, "standalone tests need the current shared product"
-    assert "-p rptadv-resolver-adapter" in plan[:test]
-    assert "-p rptadv-jitter-adapter" in plan[:test]
-    assert "-p rptadv-sip-adapter" in plan[:test]
-    assert "resolver" in plan[stage:test], (
-        "resolver must be staged before provider loading"
+    product_build = re.search(
+        r"(?m)^.*\bbuild --locked --release\b[^\n]* -p rptadv-product(?= |$)", plan
     )
+    assert product_build is not None, "the shipped build must include the Product"
+    build = product_build.start()
+    stage = plan.find('"build/librptadv_product.so.3"')
+    managed_test = re.search(
+        r'(?m)^.*python3 tests/run_phone_managed_suite\.py native "[^"\n]+" '
+        r"--locked -p rpt-advanced-standalone(?= |$)",
+        plan,
+    )
+    assert managed_test is not None, "standalone tests must use the managed suite"
+    test = managed_test.start()
+    assert 0 <= build < stage < test, "standalone tests need the current shared product"
+    assert "control_standalone resolver jitter" in plan[build:test], (
+        "resolver and jitter must be staged before provider loading"
+    )
+    assert "librptadv_sip_adapter.so.2" not in plan[build:test]
 
 
 def test_shlibdeps_searches_every_private_adapter_library_directory() -> None:
@@ -228,7 +374,6 @@ def test_shlibdeps_searches_every_private_adapter_library_directory() -> None:
         "librptadv-speech-adapter2",
         "librptadv-resolver-adapter1",
         "librptadv-jitter-adapter1",
-        "librptadv-control-asterisk-adapter1",
         "librptadv-control-standalone-adapter1",
     ):
         assert (
@@ -240,13 +385,12 @@ if __name__ == "__main__":
     for test in (
         test_standalone_service_runs_as_dedicated_unprivileged_user,
         test_only_confirmed_reboot_exit_queues_power_action,
+        test_package_transition_preserves_service_ownership,
         test_standalone_package_ships_service_example_for_explicit_provisioning,
         test_debian_install_manifests_are_not_executable_scripts,
         test_standalone_package_does_not_depend_on_asterisk,
         test_standalone_requires_current_radio_adapters,
         test_standalone_package_grants_service_user_cmedia_usb_access,
-        test_asterisk_adapter_is_separately_installable,
-        test_standalone_build_profile_omits_asterisk_build_and_adapter,
         test_standalone_check_builds_the_product_before_loading_it,
         test_shlibdeps_searches_every_private_adapter_library_directory,
     ):

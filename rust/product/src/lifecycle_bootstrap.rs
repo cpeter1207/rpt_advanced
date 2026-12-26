@@ -3,10 +3,7 @@ use super::*;
 use crate::management::{
     Coordinator, ManagedStore, ProfileInputs,
     native::NativeRuntime,
-    webrtc_session::{
-        Transport,
-        transport::{Sessions, TurnAccess},
-    },
+    webrtc_session::{Provider, gateway::Setup},
 };
 use rpt_advanced_core::config::resources::candidate::ResourceId;
 use rptadv_peer_support::{
@@ -90,12 +87,23 @@ impl Provisioning {
         Ok(input)
     }
 
-    fn webrtc_relay(&self) -> Result<Option<TurnAccess>, RuntimeError> {
-        self.webrtc_turn_credential
-            .as_deref()
-            .map(TurnAccess::load)
-            .transpose()
-            .map_err(|_| RuntimeError::Preparation)
+    fn validate_webrtc_credential_name(&self) -> Result<(), RuntimeError> {
+        if let Some(id) = &self.webrtc_turn_credential {
+            KeyId::new(id).map_err(|_| RuntimeError::Preparation)?;
+        }
+        Ok(())
+    }
+
+    fn webrtc_setup(
+        &self,
+        station: std::sync::Weak<Engine>,
+    ) -> Result<Option<Setup>, RuntimeError> {
+        self.validate_webrtc_credential_name()?;
+        Ok(self.webrtc_bind_address.map(|bind| Setup {
+            station,
+            bind,
+            turn: self.webrtc_turn_credential.clone(),
+        }))
     }
 
     fn listener(
@@ -157,7 +165,7 @@ fn check(bytes: &[u8]) -> Result<crate::management::PreparedConfiguration, Runti
         .tls
         .station_trust()
         .map_err(|_| RuntimeError::Preparation)?;
-    config.webrtc_relay()?;
+    config.validate_webrtc_credential_name()?;
     let expected: ResourceId = config
         .store_uuid
         .parse()
@@ -271,23 +279,17 @@ unsafe extern "C" fn start_management(
         let service: Result<(), RuntimeError> = (|| {
             let runtime_voice = Arc::clone(&voicemail);
             let runtime_access = access.clone();
-            engine.run(move |host| {
+            let promotions = engine.run(move |host| {
                 host.install_voice_services(runtime_voice, runtime_access);
-                Ok(())
+                Ok(host.media.speech_selection.promotions())
             })?;
             engine.start_ticker()?;
             engine.start_domain_observer();
-            let turn = config.webrtc_relay()?;
             let webrtc = config
-                .webrtc_bind_address
-                .map(|address| {
-                    Sessions::new(Arc::downgrade(&engine), address, turn)
-                        .map(|sessions| Box::new(sessions) as Box<dyn Transport>)
-                })
-                .transpose()
-                .map_err(|_| RuntimeError::Preparation)?;
+                .webrtc_setup(Arc::downgrade(&engine))?
+                .map(Provider::Gateway);
             let runtime = Arc::new(NativeRuntime::new(Arc::clone(&engine)));
-            let coordinator = if access.is_some() {
+            let coordinator = if access.is_some() || webrtc.is_some() {
                 Coordinator::for_service_with_access(
                     store,
                     key,
@@ -297,18 +299,11 @@ unsafe extern "C" fn start_management(
                     access,
                     Some(voicemail),
                 )
-            } else if let Some(webrtc) = webrtc {
-                Coordinator::for_service_with_webrtc(
-                    store,
-                    key,
-                    runtime,
-                    ProfileInputs::installed(),
-                    Some(webrtc),
-                )
             } else {
                 Coordinator::for_service(store, key, runtime, ProfileInputs::installed())
             }
             .map_err(|_| RuntimeError::Preparation)?;
+            coordinator.install_voice_promotions(promotions);
             engine.start_station_channels(coordinator.station_writer());
             let recorded_announcements = coordinator.announcement_publisher();
             engine.run(move |host| {
@@ -551,7 +546,20 @@ mod tests {
         configured["authorities"] = json!(&authorities[..32]);
         configured["webrtc_bind_address"] = json!("192.0.2.10");
         configured["webrtc_turn_credential"] = json!("turn-service");
-        assert!(decode(&configured).is_ok());
+        let defaults = decode(&baseline).unwrap();
+        assert!(
+            defaults
+                .webrtc_setup(std::sync::Weak::new())
+                .unwrap()
+                .is_none()
+        );
+        let configured = decode(&configured).unwrap();
+        let rtc = configured
+            .webrtc_setup(std::sync::Weak::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(rtc.bind, "192.0.2.10".parse::<IpAddr>().unwrap());
+        assert_eq!(rtc.turn.as_deref(), Some("turn-service"));
 
         for (field, value) in [
             ("store_path", json!("relative/configuration")),

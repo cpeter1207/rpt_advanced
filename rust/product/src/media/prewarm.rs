@@ -1,21 +1,25 @@
 //! Keep speculative speech preparation outside the station and control owners.
 use super::NativeMediaPreparer;
+#[cfg(target_os = "linux")]
+use super::speech_control::{Client, ConfirmedSet, ENDPOINT};
 use rpt_advanced_core::{
-    config::resources::generation::RuntimeConfiguration,
+    config::resources::generation::{RuntimeConfiguration, ScopedSpeechPrewarm},
     media::{MediaError, SpeechSource},
+    runtime::OrdinaryMediaAuthority,
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-type TimedSpeech = (SpeechSource, super::speech::Validity);
+type Validity = (i64, i64);
+pub(crate) type TimedSpeech = (OrdinaryMediaAuthority, SpeechSource, Validity);
 
 const QUIET_MS: u64 = 250;
 const POLL: Duration = Duration::from_millis(50);
@@ -85,19 +89,26 @@ impl Drop for ActivityGuard {
 }
 
 #[derive(Default)]
+struct Pending {
+    configuration: Option<(u64, Arc<RuntimeConfiguration>)>,
+    timed: Option<Vec<TimedSpeech>>,
+}
+
+#[derive(Default)]
 struct Selection {
-    pending: Mutex<Option<(u64, Arc<RuntimeConfiguration>)>>,
+    pending: Mutex<Pending>,
     revision: AtomicU64,
-    timed: Mutex<Option<Vec<TimedSpeech>>>,
+    wall: AtomicI64,
     stopping: AtomicBool,
 }
 
-/// One process-wide idle worker. The control owner sends only an already accepted configuration.
+/// One process-wide idle worker. Only the adopted configuration crosses this boundary.
 pub(crate) struct Prewarm {
     selection: Arc<Selection>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
 impl Prewarm {
     #[cfg(test)]
     pub(crate) fn fail_next_start_for_test() {
@@ -116,13 +127,31 @@ impl Prewarm {
         media: NativeMediaPreparer,
         idle_priority: impl FnOnce() -> bool + Send + 'static,
     ) -> std::io::Result<Self> {
+        let budget = Duration::from_millis(u64::from(media.timeout_ms));
+        Self::start_using(media, idle_priority, move |scope, model, request| {
+            rptadv_media_ipc::prepare_on_air(Path::new(ENDPOINT), scope, model, request, budget)
+        })
+    }
+
+    fn start_using<F>(
+        media: NativeMediaPreparer,
+        idle_priority: impl FnOnce() -> bool + Send + 'static,
+        prepare: impl Fn(rptadv_media_ipc::OnAirScope, uuid::Uuid, rptadv_media_ipc::Speech) -> F
+        + Send
+        + 'static,
+    ) -> std::io::Result<Self>
+    where
+        F: Future<Output = std::io::Result<Option<rptadv_media_ipc::Audio>>>,
+    {
+        let client = media.speech_selection.client();
+        let activity = Arc::clone(&media.activity);
         let selection = Arc::new(Selection::default());
         let shared = Arc::clone(&selection);
         let thread = thread::Builder::new()
             .name("rpt-speech-warm".into())
             .spawn(move || {
                 if idle_priority() {
-                    run(&shared, &media);
+                    run(&shared, &activity, client, prepare);
                 }
             })?;
         Ok(Self {
@@ -138,17 +167,24 @@ impl Prewarm {
             .lock()
             .expect("speech warm selection");
         let revision = self.selection.revision.fetch_add(1, Ordering::AcqRel) + 1;
-        let superseded = slot.replace((revision, configuration));
+        let superseded = slot.configuration.replace((revision, configuration));
+        let old_forecast = slot.timed.take();
         drop(slot);
         self.thread.as_ref().expect("warm worker").thread().unpark();
-        drop(superseded);
+        drop((superseded, old_forecast));
+    }
+
+    pub(crate) fn observe_clock(&self, now: i64) {
+        self.selection.wall.store(now, Ordering::Release);
     }
 
     pub(crate) fn schedule(&self, requests: Vec<TimedSpeech>) {
-        *self.selection.timed.lock().unwrap() = Some(requests);
+        self.selection.pending.lock().unwrap().timed = Some(requests);
         self.thread.as_ref().expect("warm worker").thread().unpark();
     }
+}
 
+impl Prewarm {
     pub(crate) fn request_stop(&self) {
         self.selection.stopping.store(true, Ordering::Release);
         self.thread.as_ref().expect("warm worker").thread().unpark();
@@ -163,7 +199,10 @@ impl Prewarm {
 #[cfg(test)]
 thread_local! {
     static TEST_START_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_RUNTIME_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_DISPATCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+    static BEFORE_IDLE_PARK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -190,7 +229,7 @@ fn idle_priority_using(set_scheduler: impl FnOnce(&libc::sched_param) -> libc::c
         return false;
     }
     // Linux I/O priority scope PROCESS with ID zero selects the calling thread.
-    // Idle I/O priority is best effort and inherited by the Piper child.
+    // Idle I/O priority is best effort for this scheduler.
     const PROCESS: libc::c_int = 1;
     const IO_IDLE: libc::c_int = 3 << 13;
     // SAFETY: arguments are the documented scalar scope, thread ID, and priority.
@@ -205,13 +244,13 @@ fn idle_priority() -> bool {
 
 #[derive(Default)]
 struct Plan {
-    desired: Vec<SpeechSource>,
-    pending: VecDeque<SpeechSource>,
+    desired: Vec<ScopedSpeechPrewarm>,
+    pending: VecDeque<ScopedSpeechPrewarm>,
 }
 
-fn identity(source: &SpeechSource) -> (&Path, u32, i32, &str) {
+fn identity(source: &SpeechSource) -> (&std::ffi::OsStr, u32, i32, &str) {
     (
-        &source.model,
+        source.model.as_os_str(),
         source.speed_percent,
         source.level_db,
         &source.text,
@@ -219,18 +258,31 @@ fn identity(source: &SpeechSource) -> (&Path, u32, i32, &str) {
 }
 
 impl Plan {
-    fn replace(&mut self, mut desired: Vec<SpeechSource>) {
-        desired.retain(|source| !source.model.as_os_str().is_empty());
-        let mut previous: HashSet<_> = self.desired.iter().map(identity).collect();
-        let next: HashSet<_> = desired.iter().map(identity).collect();
+    fn replace(&mut self, mut desired: Vec<ScopedSpeechPrewarm>) {
+        desired.retain(|item| !item.source.model.as_os_str().is_empty());
+        let mut previous: HashSet<_> = self
+            .desired
+            .iter()
+            .map(|item| identity(&item.source))
+            .collect();
+        let next: HashMap<_, _> = desired
+            .iter()
+            .map(|item| (identity(&item.source), &item.origins))
+            .collect();
         // Warm new and changed content first. Preserve still-needed interrupted or queued jobs.
         let changed: Vec<_> = desired
             .iter()
-            .filter(|source| previous.insert(identity(source)))
+            .filter(|item| previous.insert(identity(&item.source)))
             .cloned()
             .collect();
-        self.pending
-            .retain(|source| next.contains(&identity(source)));
+        self.pending.retain_mut(|item| {
+            if let Some(origins) = next.get(&identity(&item.source)) {
+                item.origins.clone_from(origins);
+                true
+            } else {
+                false
+            }
+        });
         for source in changed.into_iter().rev() {
             self.pending.push_front(source);
         }
@@ -238,43 +290,95 @@ impl Plan {
     }
 }
 
-fn run(selection: &Selection, media: &NativeMediaPreparer) {
+#[cfg(target_os = "linux")]
+async fn warm(
+    request: impl Future<Output = std::io::Result<Option<rptadv_media_ipc::Audio>>>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    use std::{future::poll_fn, task::Poll};
+    let mut request = std::pin::pin!(request);
+    // A silent peer cannot postpone shutdown, foreground priority or expiry.
+    // Dropping the pending request also closes its one-use channel.
+    loop {
+        tokio::select! {
+            biased;
+            result = poll_fn(|cx| {
+                if cancelled() {
+                    return Poll::Ready(Err(MediaError::Cancelled));
+                }
+                match request.as_mut().poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(_) if cancelled() => Poll::Ready(Err(MediaError::Cancelled)),
+                    Poll::Ready(Ok(None)) => Poll::Ready(Ok(())),
+                    Poll::Ready(Ok(Some(_))) => Poll::Ready(Err(MediaError::InvalidOutput)),
+                    Poll::Ready(Err(_)) => Poll::Ready(Err(MediaError::Io)),
+                }
+            }) => return result,
+            _ = tokio::time::sleep(POLL) => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run<F>(
+    selection: &Selection,
+    activity: &Activity,
+    mut client: Client,
+    prepare: impl Fn(rptadv_media_ipc::OnAirScope, uuid::Uuid, rptadv_media_ipc::Speech) -> F,
+) where
+    F: Future<Output = std::io::Result<Option<rptadv_media_ipc::Audio>>>,
+{
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build();
+    #[cfg(test)]
+    let runtime = if TEST_RUNTIME_FAILURE.take() {
+        Err(std::io::Error::other("fixture runtime startup failure"))
+    } else {
+        runtime
+    };
+    let Ok(runtime) = runtime else {
+        return;
+    };
     let mut plan = Plan::default();
     let mut revision = 0;
-    let mut timed: VecDeque<TimedSpeech> = VecDeque::new();
+    let mut configuration = None;
+    let mut last: Option<Arc<ConfirmedSet>> = None;
+    let mut timed = Vec::new();
+    let mut cursor = 0;
     let mut static_first = false;
     while !selection.stopping.load(Ordering::Acquire) {
-        if let Some(requests) = selection.timed.lock().unwrap().take() {
-            timed = requests.into();
-        }
-        let wall = media.speech_wall_time();
-        timed.retain(|(_, (_, until))| wall < *until);
-        if plan.pending.is_empty()
-            && timed.is_empty()
-            && selection.revision.load(Ordering::Acquire) == revision
-        {
-            thread::park();
-            continue;
-        }
-        let epoch = media.activity.epoch.load(Ordering::Acquire);
-        if media.activity.interferes(epoch, media.activity.now()) {
+        let epoch = activity.epoch.load(Ordering::Acquire);
+        if activity.interferes(epoch, activity.now()) {
             thread::park_timeout(POLL);
             continue;
         }
-        let next = selection
-            .pending
-            .lock()
-            .expect("speech warm selection")
-            .take();
-        if let Some((selected, configuration)) = next {
+        let pending = std::mem::take(&mut *selection.pending.lock().unwrap());
+        if let Some((selected, next)) = pending.configuration {
             revision = selected;
-            plan.replace(configuration.speech_prewarm());
+            plan.replace(next.scoped_speech_prewarm());
+            configuration = Some(next);
             static_first = !plan.pending.is_empty();
+            timed.clear();
+            cursor = 0;
         }
+        if let Some(forecast) = pending.timed {
+            timed = forecast;
+            cursor = 0;
+        }
+        let Some(configuration) = &configuration else {
+            #[cfg(test)]
+            if let Some(observe) = BEFORE_IDLE_PARK.take() {
+                observe();
+            }
+            thread::park();
+            continue;
+        };
         let cancelled = || {
             selection.stopping.load(Ordering::Acquire)
                 || selection.revision.load(Ordering::Acquire) != revision
-                || media.activity.interferes(epoch, media.activity.now())
+                || activity.interferes(epoch, activity.now())
         };
         #[cfg(test)]
         if let Some(pause) = BEFORE_DISPATCH.take() {
@@ -283,26 +387,67 @@ fn run(selection: &Selection, media: &NativeMediaPreparer) {
         if cancelled() {
             continue;
         }
-        if !static_first && let Some((source, window)) = timed.pop_front() {
-            let expired = || media.speech_wall_time() >= window.1;
-            let stop = || expired() || cancelled();
-            if media.warm_timed_speech(&source, window, wall, &stop) == Err(MediaError::Cancelled)
-                && !expired()
+        let Some((set, changed)) = client.acknowledged(configuration) else {
+            thread::park_timeout(POLL);
+            continue;
+        };
+        if changed && last.as_ref().is_some_and(|prior| Arc::ptr_eq(prior, &set)) {
+            // A fresh companion may have no PCM, even for an unchanged profile.
+            plan.pending = plan.desired.iter().cloned().collect();
+            static_first = !plan.pending.is_empty();
+            cursor = 0;
+        }
+        last = Some(Arc::clone(&set));
+        let expired = |end| selection.wall.load(Ordering::Acquire) >= end;
+        while timed
+            .get(cursor)
+            .is_some_and(|(_, _, window)| expired(window.1))
+        {
+            cursor += 1;
+        }
+        let dispatch = |source: &SpeechSource, gain, window: Option<Validity>, offer| {
+            let (scope, model, permit): (_, _, super::speech_control::Permit) = offer;
+            let request = rptadv_media_ipc::Speech {
+                text: zeroize::Zeroizing::new(source.text.clone()),
+                speed_percent: source.speed_percent,
+                level_db: gain,
+                prewarm: true,
+                literal: false,
+                valid_from: window.map(|(start, _)| start),
+            };
+            runtime.block_on(warm(prepare(scope, model, request), || {
+                cancelled() || !permit.current() || window.is_some_and(|(_, end)| expired(end))
+            }))
+        };
+        if !static_first && let Some((owner, source, window)) = timed.get(cursor) {
+            if let Some(offer) = client.offer(owner, &source.model)
+                && dispatch(source, source.level_db, Some(*window), offer)
+                    == Err(MediaError::Cancelled)
             {
-                timed.push_front((source, window));
+                continue;
             }
-        } else if let Some(source) = plan.pending.pop_front() {
-            match media.warm_speech(&source, &cancelled) {
-                Err(error) if error == MediaError::Cancelled || cancelled() => {
-                    plan.pending.push_front(source);
-                }
-                _ => static_first = false,
+            cursor += 1;
+        } else if let Some(item) = plan.pending.front() {
+            let offer = item.origins.iter().find_map(|(port, gain)| {
+                let owner = set.origin(*port)?;
+                Some((*gain, client.offer(owner, &item.source.model)?))
+            });
+            if let Some((gain, offer)) = offer
+                && dispatch(&item.source, gain, None, offer) == Err(MediaError::Cancelled)
+            {
+                continue;
             }
+            plan.pending.pop_front();
+            static_first = false;
+        } else {
+            // Watch for a control reconnection even when the old plan was complete.
+            thread::park_timeout(POLL);
         }
     }
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     use super::*;
 
@@ -332,8 +477,9 @@ mod tests {
             })
         })
         .unwrap();
-        let now = media.speech_wall_time();
-        warm.schedule(vec![(source("priority denied"), (now, now + 60))]);
+        warm.select(Arc::clone(
+            crate::fixture::station::prepare(&[], &[]).runtime(),
+        ));
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !warm.is_finished() && Instant::now() < deadline {
@@ -361,6 +507,52 @@ mod tests {
     }
 
     #[test]
+    fn idle_speech_runtime_failure_retires_the_worker_without_opening_media() {
+        use crate::media::text::tests::{SpeechFixture, preparer};
+
+        let provider = Arc::new(SpeechFixture::default());
+        let media = preparer(Arc::clone(&provider));
+        let warm = Prewarm::start_with_priority(media, || {
+            TEST_RUNTIME_FAILURE.set(true);
+            true
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !warm.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(warm.is_finished());
+        drop(warm);
+        assert!(provider.opened.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unconfigured_prewarm_waits_and_wakes_for_the_first_selection() {
+        use crate::media::text::tests::{SpeechFixture, preparer};
+
+        let provider = Arc::new(SpeechFixture::default());
+        let media = preparer(Arc::clone(&provider));
+        media.activity.quiet_until.store(0, Ordering::Release);
+        let (idle, at_idle) = std::sync::mpsc::channel();
+        let (selected, at_dispatch) = std::sync::mpsc::channel();
+        let warm = Prewarm::start_with_priority(media, move || {
+            BEFORE_IDLE_PARK.set(Some(Box::new(move || idle.send(()).unwrap())));
+            BEFORE_DISPATCH.set(Some(Box::new(move || selected.send(()).unwrap())));
+            true
+        })
+        .unwrap();
+        at_idle.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(provider.opened.lock().unwrap().is_empty());
+        warm.select(Arc::clone(
+            crate::fixture::station::prepare(&[], &[]).runtime(),
+        ));
+        at_dispatch.recv_timeout(Duration::from_secs(5)).unwrap();
+        warm.request_stop();
+        drop(warm);
+        assert!(provider.opened.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn stopping_selected_prewarm_before_dispatch_leaves_speech_idle() {
         use crate::media::text::tests::{SpeechFixture, preparer};
 
@@ -377,8 +569,9 @@ mod tests {
         })
         .unwrap();
 
-        let now = media.speech_wall_time();
-        warm.schedule(vec![(source("scheduled speech"), (now, now + 60))]);
+        warm.select(Arc::clone(
+            crate::fixture::station::prepare(&[], &[]).runtime(),
+        ));
         at_dispatch.recv_timeout(Duration::from_secs(5)).unwrap();
         warm.request_stop();
         resume.send(()).unwrap();
@@ -388,27 +581,40 @@ mod tests {
 
     #[test]
     fn warms_changed_jobs_before_remaining_jobs_and_discards_obsolete_work() {
+        let port = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let other = "00000000-0000-4000-8000-000000000002".parse().unwrap();
+        let scoped = |source: SpeechSource, port| ScopedSpeechPrewarm {
+            origins: vec![(port, source.level_db)],
+            source,
+        };
         let mut plan = Plan::default();
         plan.replace(vec![
-            source("active"),
-            source("pending"),
-            source("obsolete"),
+            scoped(source("active"), port),
+            scoped(source("pending"), port),
+            scoped(source("obsolete"), port),
         ]);
-        assert_eq!(plan.pending.pop_front(), Some(source("active")));
+        assert_eq!(
+            plan.pending.pop_front(),
+            Some(scoped(source("active"), port))
+        );
         let mut changed = source("active");
         changed.speed_percent = 95;
         let mut uncached = source("speech from another engine");
         uncached.model = "rhvoice-en-US".into();
         plan.replace(vec![
-            source("active"),
-            source("pending"),
-            changed.clone(),
-            changed.clone(),
-            uncached.clone(),
+            scoped(source("active"), port),
+            scoped(source("pending"), other),
+            scoped(changed.clone(), port),
+            scoped(changed.clone(), port),
+            scoped(uncached.clone(), port),
         ]);
         assert_eq!(
             plan.pending.into_iter().collect::<Vec<_>>(),
-            [changed, uncached, source("pending")]
+            [
+                scoped(changed, port),
+                scoped(uncached, port),
+                scoped(source("pending"), other)
+            ]
         );
     }
 
@@ -435,3 +641,7 @@ mod tests {
         assert!(!activity.interferes(epoch, quiet_until));
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "prewarm_tests.rs"]
+pub(crate) mod authority_tests;

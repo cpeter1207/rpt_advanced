@@ -5,8 +5,8 @@ courtesy tones, announcements, and scheduled links. It supports half-duplex
 and full-duplex radio systems.
 It can read site meters, control GPIO outputs and cooling fans, and play alarms.
 
-Run it as a Linux service without Asterisk, or install the optional
-`app-rpt-advanced` package to run it in Asterisk with USBRadioPlus.
+Run it as a standalone Linux service. The experimental Asterisk module is
+retired. USBRadioPlus for Asterisk and ASL3 is a separate product.
 Debian 13 on 64-bit Raspberry Pi and Intel/AMD PCs is supported.
 
 Start with the [installation guide](doc/install.md). It covers package and

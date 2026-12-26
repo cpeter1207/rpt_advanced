@@ -46,6 +46,14 @@ fn parent(p: ScopeParent) -> Value {
     }
 }
 
+/// Keep the public availability fault and identify the required package locally.
+fn required_catalog_error(_: rpt_advanced_core::messages::CatalogError) -> Fault {
+    crate::log_error(
+        "rpt_advanced: missing or invalid required en-US catalog from rpt-advanced-lang-en-us",
+    );
+    Fault::Unavailable
+}
+
 /// Public views and native configuration obtained from one checked capture and installation.
 pub struct PreparedConfiguration {
     pub(super) public: Projections,
@@ -315,7 +323,7 @@ impl PreparedConfiguration {
             let installed = inputs
                 .messages
                 .catalog(&e.language)
-                .map_err(|_| Fault::Unavailable)?;
+                .map_err(required_catalog_error)?;
             let (telemetry, messages, media) = candidate
                 .prepare_telemetry(scope, installed, &language)
                 .map_err(|_| Fault::Conflict)?;
@@ -739,4 +747,26 @@ fn device_aliases_must_agree_before_configuration_is_prepared() {
     settings[1].3 = device("/dev/./null", 9_600);
     let accepted = try_prepare(&[], &settings).unwrap();
     assert_eq!(accepted.runtime().devices.len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn required_english_failure_identifies_the_package_without_exposing_catalog_bytes() {
+    use crate::fixture::ERROR_LOGS;
+    use rpt_advanced_core::messages::MessageCatalog;
+
+    ERROR_LOGS.with_borrow_mut(Vec::clear);
+    let result =
+        MessageCatalog::from_sources("en-US", "broken = {", None).map_err(required_catalog_error);
+    assert!(matches!(result, Err(Fault::Unavailable)));
+    ERROR_LOGS.with_borrow(|logs| {
+        assert_eq!(
+            logs.as_slice(),
+            &[(
+                libc::LOG_ERR,
+                "rpt_advanced: missing or invalid required en-US catalog from rpt-advanced-lang-en-us"
+                    .into()
+            )]
+        );
+    });
 }

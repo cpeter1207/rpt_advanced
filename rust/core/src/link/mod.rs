@@ -15,8 +15,8 @@ mod topology;
 
 pub use audio::{
     AudioPeer, DispatchProgress, GroupMemberSelection, GroupSelection, LinkAudio, LinkAudioStatus,
-    LinkDispatcher, LocalMedia, LocalTextInput, PeerInput, SampleProvenance, SourceCoordinate,
-    SourcePosition, TimedPeerSample,
+    LinkDispatcher, LocalMedia, LocalTextInput, PeerInput, RadioInputSignalRoute, SampleProvenance,
+    SourceCoordinate, SourcePosition, SourceSignalLevels, SourceSignalSpan, TimedPeerSample,
 };
 pub use echo_telemetry::EchoTelemetryPolicy;
 pub use hub::{AdmissionError, LinkManager, LinkStatus, Mode, RetryAttempt};

@@ -70,6 +70,54 @@ impl NativeMediaPreparer for Media {
         Ok(Box::new(TestStation(None)))
     }
 }
+#[derive(Default)]
+struct FenceMedia(Mutex<Vec<OrdinaryMediaAuthority>>);
+
+impl FenceMedia {
+    fn latest_for(&self, port: &str) -> OrdinaryMediaAuthority {
+        let port = port.parse().unwrap();
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|owner| owner.port() == port)
+            .unwrap()
+            .clone()
+    }
+}
+
+impl NativeFilePreparer for FenceMedia {
+    fn file(&self, request: &FileRequest<'_>) -> Result<PreparedAudio, MediaError> {
+        Media.file(request)
+    }
+}
+
+impl NativeSpeechPreparer for FenceMedia {
+    fn speech(&self, request: &SpeechRequest<'_>) -> Result<PreparedAudio, MediaError> {
+        Media.speech(request)
+    }
+}
+
+impl NativeMediaPreparer for FenceMedia {
+    fn station(
+        &self,
+        node: &str,
+        generation: u64,
+    ) -> Result<Box<dyn StationMediaSession>, MediaError> {
+        Media.station(node, generation)
+    }
+
+    fn station_for_scope(
+        &self,
+        authority: OrdinaryMediaAuthority,
+    ) -> Result<Box<dyn StationMediaSession>, MediaError> {
+        let session = self.station(&authority.port().to_string(), authority.generation())?;
+        self.0.lock().unwrap().push(authority);
+        Ok(session)
+    }
+}
+
 struct CapturingMedia(Arc<Mutex<Vec<String>>>);
 
 #[test]
@@ -2147,6 +2195,7 @@ fn reload_waits_for_activation_and_restores_old_generation_after_a_delayed_failu
         (Some(false), false),
         (Some(true), false),
     ] {
+        let media = FenceMedia::default();
         let ready = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -2176,9 +2225,20 @@ fn reload_waits_for_activation_and_restores_old_generation_after_a_delayed_failu
             ],
         );
         let mut runtime = devices
-            .start(initial, &Media, adapter, device, clock())
+            .start(initial, &media, adapter, device, clock())
             .unwrap();
         let revision = runtime.revision();
+        let incumbent = media.latest_for(PORT);
+        assert!(incumbent.admits_new_work());
+        let port = PORT.parse().unwrap();
+        let selected_scope = &runtime.modular_configuration().unwrap().scopes
+            [&crate::config::resources::candidate::ResourceScope::Port(port)];
+        assert_eq!(incumbent.port(), port);
+        assert!(std::ptr::eq(
+            incumbent.messages(),
+            selected_scope.messages.as_ref()
+        ));
+
         let candidate = station_fixture::configuration(
             &[(PORT, "1000"), (SECOND, "2000")],
             &[
@@ -2197,14 +2257,18 @@ fn reload_waits_for_activation_and_restores_old_generation_after_a_delayed_failu
             ],
         );
         devices
-            .reload(&mut runtime, candidate, &Media, adapter, device, clock())
+            .reload(&mut runtime, candidate, &media, adapter, device, clock())
             .unwrap();
         assert!(runtime.reload_pending());
+        let staged = media.latest_for(PORT);
+        assert_eq!(staged.generation(), incumbent.generation() + 1);
+        assert!(!staged.admits_new_work());
+        assert!(incumbent.admits_new_work());
         assert_eq!(
             devices.reload(
                 &mut runtime,
                 station_fixture::single_port(true),
-                &Media,
+                &media,
                 adapter,
                 device,
                 clock(),
@@ -2246,6 +2310,11 @@ fn reload_waits_for_activation_and_restores_old_generation_after_a_delayed_failu
         if success {
             assert_eq!(runtime.poll_reload(clock()), Ok(true));
             assert_eq!(runtime.revision(), revision + 1);
+            assert!(!incumbent.admits_new_work());
+            incumbent.select(); // An old callback cannot revive the revoked owner.
+            assert!(!incumbent.admits_new_work());
+            assert!(staged.admits_new_work());
+
             assert_eq!(
                 station_fixture::selected_device(runtime.modular_configuration().unwrap(), PORT),
                 "second"
@@ -2260,6 +2329,14 @@ fn reload_waits_for_activation_and_restores_old_generation_after_a_delayed_failu
             release.store(true, Ordering::Release);
             assert_eq!(runtime.poll_reload(clock()), Err(RuntimeError::Device));
             assert_eq!(runtime.revision(), revision);
+            assert!(
+                incumbent.admits_new_work(),
+                "failed commit kept its incumbent"
+            );
+            assert!(
+                !staged.admits_new_work(),
+                "failed candidate never became selected"
+            );
             assert_eq!(
                 station_fixture::selected_device(runtime.modular_configuration().unwrap(), PORT),
                 "first"
@@ -3916,6 +3993,7 @@ fn port_replacement_rechecks_adapter_generation_and_waits_for_every_removed_devi
             true
         }
     }
+    let media = FenceMedia::default();
     let ready = Arc::new(AtomicBool::new(false));
     let closes = Arc::new(AtomicUsize::new(0));
     let device = |name: &str, _: &ResolvedNodeSettings| {
@@ -3925,24 +4003,59 @@ fn port_replacement_rechecks_adapter_generation_and_waits_for_every_removed_devi
             closes: closes.clone(),
         }) as Box<dyn DeviceHandoff>)
     };
-    let mut runtime = station_fixture::start(
-        station_fixture::configuration(&[(PORT, "1000"), (THIRD, "3000")], &[]),
-        &Media,
-        adapter,
-        device,
-        clock(),
-    )
-    .unwrap();
+    let original = station_fixture::configuration(&[(PORT, "1000"), (THIRD, "3000")], &[]);
+    let mut runtime =
+        station_fixture::start(original.clone(), &media, adapter, device, clock()).unwrap();
+    let incumbent = media.latest_for(PORT);
+    let removed = media.latest_for(THIRD);
+    let catalog = uuid::Uuid::from_u128(0x11);
+    let removed_catalog = uuid::Uuid::from_u128(0x33);
+    assert_eq!(
+        incumbent.initialize_catalog_correlation(|| catalog),
+        catalog
+    );
+    assert_eq!(
+        removed.initialize_catalog_correlation(|| removed_catalog),
+        removed_catalog
+    );
+    let snapshot =
+        |runtime: &mut Runtime<()>,
+         config: &Arc<crate::config::resources::generation::RuntimeConfiguration>| {
+            runtime
+                .confirm_station_replacements_with_media(config)
+                .map(|origins| {
+                    origins
+                        .map(|origin| {
+                            (
+                                origin.port(),
+                                origin.generation(),
+                                origin.catalog_correlation(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+        };
+    let first = snapshot(&mut runtime, &original).unwrap();
+    assert_eq!(
+        first,
+        [
+            (incumbent.port(), incumbent.generation(), Some(catalog)),
+            (removed.port(), removed.generation(), Some(removed_catalog))
+        ]
+    );
+    assert!(incumbent.admits_new_work() && removed.admits_new_work());
     let replacement = station_fixture::configuration(&[(SECOND, "1000")], &[]);
     let staged = runtime
         .prepare_configuration(
             replacement.clone(),
-            &Media,
+            &media,
             |id, settings| Ok((adapter(&id.to_string(), settings)?, false)),
             |id, settings| device(&id.to_string(), settings),
             clock(),
         )
         .unwrap();
+    let rejected = media.latest_for(SECOND);
+    assert!(!rejected.admits_new_work());
     let revision = runtime.revision();
     let old_work = runtime.node(PORT).unwrap().work().unwrap();
     let fresh_adapter = adapter(PORT, runtime.settings(PORT).unwrap()).unwrap();
@@ -3956,14 +4069,25 @@ fn port_replacement_rechecks_adapter_generation_and_waits_for_every_removed_devi
         Err(RuntimeError::Rejected)
     );
     assert_eq!(closes.load(Ordering::SeqCst), 0);
+    assert!(!rejected.admits_new_work());
+    assert!(
+        incumbent.admits_new_work(),
+        "adapter-only changes retain the same media session"
+    );
+    assert_eq!(snapshot(&mut runtime, &original).unwrap(), first);
+    assert_eq!(
+        incumbent.initialize_catalog_correlation(|| panic!("retained scope reminted")),
+        catalog
+    );
     assert!(runtime.detached(PORT, 1));
+
     drop(old_work);
     runtime.reclaim();
 
     station_fixture::reload(
         &mut runtime,
         replacement.clone(),
-        &Media,
+        &media,
         adapter,
         device,
         clock(),
@@ -3974,10 +4098,31 @@ fn port_replacement_rechecks_adapter_generation_and_waits_for_every_removed_devi
     assert_eq!(closes.load(Ordering::SeqCst), 1);
     assert_eq!(runtime.poll_reload(clock()), Ok(false));
     assert_eq!(closes.load(Ordering::SeqCst), 1);
+    assert!(incumbent.admits_new_work() && removed.admits_new_work());
     ready.store(true, Ordering::SeqCst);
+
     assert_eq!(runtime.poll_reload(clock()), Ok(true));
-    runtime.confirm_station_replacements(&replacement).unwrap();
+    assert_eq!(
+        snapshot(&mut runtime, &original),
+        Err(RuntimeError::Rejected)
+    );
     assert_eq!(runtime.node_names(), [SECOND]);
+    assert!(!incumbent.admits_new_work() && !removed.admits_new_work());
+    let successor = media.latest_for(SECOND);
+    let next_catalog = uuid::Uuid::from_u128(0x22);
+    assert_eq!(successor.catalog_correlation(), None);
+    assert_eq!(
+        successor.initialize_catalog_correlation(|| next_catalog),
+        next_catalog
+    );
+    assert_eq!(
+        snapshot(&mut runtime, &replacement).unwrap(),
+        [(successor.port(), successor.generation(), Some(next_catalog))]
+    );
+    assert!(successor.admits_new_work());
+    assert!(successor.generation() > rejected.generation());
+    assert!(!rejected.admits_new_work());
+
     assert_eq!(closes.load(Ordering::SeqCst), 2);
     assert!(runtime.stop(clock().now_ms));
 }
@@ -4742,6 +4887,7 @@ fn failed_restore_keeps_current_document_but_gates_the_unavailable_node() {
     let device = |_: &str, _: &ResolvedNodeSettings| {
         Ok(Box::new(FailingRestore(false)) as Box<dyn DeviceHandoff>)
     };
+    let media = FenceMedia::default();
     let mut runtime = devices
         .start(
             station_fixture::configuration(
@@ -4753,12 +4899,14 @@ fn failed_restore_keeps_current_document_but_gates_the_unavailable_node() {
                     json!({"audio": {"device_identifier": "old"}}),
                 )],
             ),
-            &Media,
+            &media,
             adapter,
             device,
             clock(),
         )
         .unwrap();
+    let incumbent = media.latest_for(PORT);
+    assert!(incumbent.admits_new_work());
     let (mut rx, tx) = runtime.node(PORT).unwrap().register_audio().unwrap();
     assert_eq!(
         devices.reload(
@@ -4784,6 +4932,7 @@ fn failed_restore_keeps_current_document_but_gates_the_unavailable_node() {
         station_fixture::selected_device(runtime.modular_configuration().unwrap(), PORT),
         "old"
     );
+    assert!(!incumbent.admits_new_work());
     assert!(rx.acquire().is_none());
     assert!(runtime.next_link().is_none());
     drop((rx, tx));
@@ -4801,13 +4950,15 @@ fn failed_restore_keeps_current_document_but_gates_the_unavailable_node() {
                     json!({"audio": {"device_identifier": "old"}}),
                 )],
             ),
-            &Media,
+            &media,
             adapter,
             device,
             clock(),
         )
         .unwrap();
     assert_eq!(runtime.revision(), 2);
+    assert!(media.latest_for(PORT).admits_new_work());
+    assert!(!incumbent.admits_new_work());
     assert!(runtime.node(PORT).unwrap().work().is_some());
     assert!(runtime.stop(0));
 }
@@ -8497,6 +8648,65 @@ fn registered_permanent_connect_is_idempotent_only_for_the_owned_active_mode() {
     assert!(runtime.stop(clock().now_ms));
 }
 
+fn echo_dial_runtime(enabled: bool) -> Runtime<()> {
+    command_runtime(
+        json!({}),
+        &[(
+            "echolink",
+            "",
+            json!({"enabled":enabled,"node_number":555,"callsign":"N0CALL","max_stations":1}),
+        )],
+    )
+}
+
+fn manual_echo_call(
+    runtime: &mut Runtime<()>,
+    action: &str,
+) -> Result<crate::runtime::links::LinkEffect, RuntimeError> {
+    let action = crate::command_language::prepare_runtime_action(
+        &json!({"action":action,"parameter":"3000220"}),
+    )
+    .unwrap();
+    runtime
+        .management_action(PORT.parse().unwrap(), "operator", &action, clock())
+        .map(|(_, effect)| effect)
+}
+
+#[test]
+fn pending_echo_rejects_disabled_accounts_before_dispatch() {
+    let mut runtime = echo_dial_runtime(false);
+    for action in ["connect", "connect_permanent"] {
+        assert!(matches!(
+            manual_echo_call(&mut runtime, action),
+            Err(RuntimeError::Link(crate::link::AdmissionError::Denied))
+        ));
+    }
+    assert!(runtime.stop(clock().now_ms));
+}
+
+#[test]
+fn pending_echo_cancellation_keeps_capacity_until_work_returns() {
+    use crate::runtime::links::LinkEffect;
+
+    let mut runtime = echo_dial_runtime(true);
+    let LinkEffect::Connect(pending) = manual_echo_call(&mut runtime, "connect").unwrap() else {
+        panic!("expected manual EchoLink dial");
+    };
+    manual_echo_call(&mut runtime, "disconnect").unwrap();
+    assert!(!pending.current());
+    assert!(matches!(
+        manual_echo_call(&mut runtime, "connect"),
+        Err(RuntimeError::Link(crate::link::AdmissionError::Denied))
+    ));
+    drop(pending);
+    let LinkEffect::Connect(next) = manual_echo_call(&mut runtime, "connect").unwrap() else {
+        panic!("expected the released slot to be usable");
+    };
+    assert!(next.current());
+    drop(next);
+    assert!(runtime.stop(clock().now_ms));
+}
+
 #[test]
 fn registered_link_operations_only_affect_the_selected_protocol() {
     use crate::{command_language::prepare_runtime_action, runtime::links::LinkEffect};
@@ -8507,7 +8717,7 @@ fn registered_link_operations_only_affect_the_selected_protocol() {
         &[(
             "echolink",
             "",
-            json!({"node_number": 555, "callsign":"N0CALL"}),
+            json!({"enabled":true, "node_number": 555, "callsign":"N0CALL"}),
         )],
     );
     let port = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
@@ -10142,6 +10352,7 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
         };
         let original = configuration(0, false);
         let replacement = configuration(-6, false);
+        let media = FenceMedia::default();
         let mut runtime = devices
             .start(original.clone(), &Media, adapter, device, clock())
             .unwrap();
@@ -10150,7 +10361,7 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
             .reload(
                 &mut runtime,
                 replacement.clone(),
-                &Media,
+                &media,
                 adapter,
                 device,
                 clock(),
@@ -10199,6 +10410,7 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
         assert_eq!(runtime.confirm_station_replacements(&replacement), Ok(()));
         assert!(runtime.detached(PORT, previous));
         let incumbent = runtime.revision();
+        let owner = media.latest_for(PORT);
         {
             let mut steps = state.lock().unwrap();
             steps.finish = false;
@@ -10218,9 +10430,11 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
         assert_eq!(runtime.revision(), incumbent);
         assert!(runtime.reload_pending());
         assert!(state.lock().unwrap().attempts.contains(&"reverse"));
+        assert!(owner.admits_new_work());
         state.lock().unwrap().reverse_failed = true;
         assert_eq!(runtime.poll_reload(clock()), Ok(false));
         assert!(runtime.reload_pending());
+        assert!(!owner.admits_new_work());
         if matches!(shutdown, Shutdown::AfterReverseFailure) {
             assert!(!runtime.stop(0));
             assert_eq!(
@@ -10240,7 +10454,7 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
             .reload(
                 &mut runtime,
                 configuration(-6, false),
-                &Media,
+                &media,
                 adapter,
                 device,
                 clock(),
@@ -10248,6 +10462,8 @@ fn pending_device_staging_commit_and_uncertain_reverse_retain_the_transaction() 
             .unwrap();
         assert!(!runtime.reload_pending());
         assert!(state.lock().unwrap().attempts.contains(&"open"));
+        assert!(media.latest_for(PORT).admits_new_work());
+        assert!(!owner.admits_new_work());
         assert!(runtime.node(PORT).unwrap().work().is_some());
         assert!(runtime.stop(0));
     }
@@ -10917,7 +11133,7 @@ fn mapped_status_with_an_overlong_display_keeps_the_completed_command_receipt() 
     };
     // This complete English source fits the catalog's sample node "2000". A real six-digit
     // node makes the configured display 128 bytes; the other two forms are the stock ones.
-    let (head, status) = include_str!("../../../../messages/en-US.ftl")
+    let (head, status) = crate::messages::ENGLISH
         .split_once("link-status =\n")
         .unwrap();
     let (_, tail) = status.split_once("    .tts =").unwrap();
@@ -11626,6 +11842,23 @@ fn clock_forecast_uses_the_selected_port_message_and_captured_minute() {
     }
     assert_ne!(earlier, later);
     assert_eq!(forecast(first), earlier);
+    use crate::config::resources::candidate::ResourceScope;
+    let port = PORT.parse().unwrap();
+    let scoped = runtime.forecast_selected_clock_speech(first);
+    assert!(
+        scoped
+            .iter()
+            .map(|(_, source)| source.clone())
+            .eq(runtime.forecast_clock_speech(first))
+    );
+    assert!(!scoped.is_empty());
+    let active = runtime.modular_configuration().unwrap();
+    let expected = &active.scopes[&ResourceScope::Port(port)].messages;
+    for (origin, _) in &scoped {
+        assert_eq!(origin.port(), port);
+        assert!(origin.admits_new_work());
+        assert!(std::ptr::eq(origin.messages(), expected.as_ref()));
+    }
     assert!(
         runtime
             .forecast_clock_speech(RuntimeClock {
@@ -11644,6 +11877,9 @@ fn clock_forecast_uses_the_selected_port_message_and_captured_minute() {
         .management_action(PORT.parse().unwrap(), "operator", &action, next)
         .unwrap();
     assert_eq!(*played.lock().unwrap(), later);
+    scoped[0].0.retire();
+    assert!(runtime.forecast_selected_clock_speech(first).is_empty());
+    assert!(!runtime.forecast_clock_speech(first).is_empty());
     assert!(runtime.stop(next.now_ms));
 }
 

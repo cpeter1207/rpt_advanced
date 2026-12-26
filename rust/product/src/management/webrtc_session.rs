@@ -1,8 +1,9 @@
 //! Boot-local WebRTC signaling and media admission ownership.
 use super::{Fault, Id, Observed, fresh};
-use rptadv_peer_support::{
-    https::BrowserPrincipal, sealed_records::SecretBytes, working_files::immutable::artifact_sha256,
-};
+use rptadv_peer_support::sealed_records::SecretBytes;
+#[cfg(test)]
+use rptadv_peer_support::{https::BrowserPrincipal, working_files::immutable::artifact_sha256};
+#[cfg(test)]
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::AtomicU64},
@@ -13,7 +14,7 @@ const MAX_SDP_BYTES: usize = 64 * 1024;
 const MAX_CANDIDATE_BYTES: usize = 4 * 1024;
 const MAX_CANDIDATES: usize = 256;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Direction {
     ReceiveOnly,
@@ -22,6 +23,7 @@ pub(crate) enum Direction {
 
 /// Per-request identity and the active station view from the existing coordinator.
 #[derive(Clone, Copy)]
+#[cfg(test)]
 pub(crate) struct Access<'a> {
     pub(crate) principal: &'a BrowserPrincipal,
     pub(crate) active: &'a Observed,
@@ -30,11 +32,13 @@ pub(crate) struct Access<'a> {
 
 /// Fresh media authorization from the existing ingress and port policy.
 #[derive(Clone, Copy)]
+#[cfg(test)]
 pub(crate) struct Approval {
     pub(crate) direction: Direction,
     pub(crate) until: Instant,
 }
 
+#[cfg(test)]
 impl Approval {
     fn permits(self, direction: Direction, now: Instant) -> bool {
         now < self.until
@@ -50,6 +54,7 @@ pub(crate) struct WorkKey {
     pub(crate) ice_generation: u64,
 }
 
+#[cfg(test)]
 pub(crate) struct OfferWork {
     pub(crate) key: WorkKey,
     pub(crate) binding: Id,
@@ -59,17 +64,20 @@ pub(crate) struct OfferWork {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(test)]
 pub(crate) struct CandidateKey {
     pub(crate) offer: WorkKey,
     pub(crate) sequence: usize,
 }
 
+#[cfg(test)]
 pub(crate) struct CandidateWork {
     pub(crate) key: CandidateKey,
     pub(crate) contents: Option<SecretBytes>,
 }
 
 /// Nonblocking Product media owner called by the serialized management poll.
+#[cfg(test)]
 pub(crate) trait Transport: Send {
     fn approve(
         &mut self,
@@ -104,6 +112,7 @@ pub(crate) trait Transport: Send {
 }
 
 /// A provider result is fenced by the same port, session and ICE work identity.
+#[cfg(test)]
 pub(crate) enum Receipt {
     Answer {
         key: WorkKey,
@@ -125,6 +134,7 @@ pub(crate) enum State {
     Closed,
 }
 
+#[cfg(test)]
 struct Session {
     principal: BrowserPrincipal,
     key: WorkKey,
@@ -142,6 +152,7 @@ struct Session {
     retired: bool,
 }
 
+#[cfg(test)]
 impl Session {
     fn check_key(&self, key: WorkKey) -> Result<(), Fault> {
         if self.key.port != key.port {
@@ -189,8 +200,10 @@ impl Session {
 
 /// Runtime sessions use a fallible reservation for each new owner.
 #[derive(Default)]
+#[cfg(test)]
 pub(crate) struct Book(HashMap<Id, Session>);
 
+#[cfg(test)]
 impl Book {
     pub(crate) fn offer(
         &mut self,
@@ -527,11 +540,23 @@ fn signaling_text(bytes: &SecretBytes, maximum: usize) -> Result<&str, Fault> {
     std::str::from_utf8(bytes.expose_bytes()).map_err(|_| Fault::Invalid)
 }
 
+#[cfg(test)]
 mod coordinator;
+#[cfg(test)]
 pub(super) use coordinator::Signaling;
 mod hal;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 pub(super) use tests::principals as fixture_browser_principals;
+#[cfg(test)]
+#[path = "../fixture/webrtc_transport/mod.rs"]
 pub(crate) mod transport;
+
+pub(crate) mod gateway;
+
+pub(crate) enum Provider {
+    #[cfg(test)]
+    Embedded(Box<dyn Transport>),
+    Gateway(gateway::Setup),
+}

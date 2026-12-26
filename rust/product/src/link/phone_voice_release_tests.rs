@@ -97,6 +97,11 @@ fn native_phone_voice_releases_during_healthy_silence_before_station_hang_ends()
         };
         assert_eq!(radio.input(input, now, receipt), Ok(160));
         source_keyed = radio.incoming.signals().output_radio_keyed(receipt);
+        assert_eq!(radio.deadline(now).is_some(), source_keyed);
+        if let Some(until) = radio.deadline(now) {
+            assert!(until > now && until <= now + 500_000_000);
+            assert_eq!(radio.deadline(until), None);
+        }
         let mut rf = [0.0; 960];
         final_ptt = graph
             .process(&mut controller, false, &mut rf, SourcePosition::default())

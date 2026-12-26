@@ -2,6 +2,11 @@
 
 /// Actual source-clock packet-jitter counters, acquired on the serial owner.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(
+    all(feature = "echo-snapshots", target_os = "linux"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 #[repr(C)]
 pub struct JitterObservation {
     /// Packets retained for playout.
@@ -32,6 +37,11 @@ pub struct JitterObservation {
 
 /// Account-wide standard Proxy TCP output; fields are individually atomic.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(
+    all(feature = "echo-snapshots", target_os = "linux"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 #[repr(C)]
 pub struct ProxyObservation {
     /// Records admitted to the queue, not sent packets.
@@ -53,6 +63,11 @@ pub struct ProxyObservation {
 /// Account control snapshot. Unknown ages/deadlines use u64::MAX, never zero.
 /// Query off provider/audio executors; no QSO is required.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(
+    all(feature = "echo-snapshots", target_os = "linux"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 #[repr(C)]
 pub struct AccountObservation {
     /// Complete writable record size.
@@ -120,6 +135,11 @@ pub struct AccountObservation {
 
 /// Sole-serial-owner peer snapshot; never query from control/audio directly.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(
+    all(feature = "echo-snapshots", target_os = "linux"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 #[repr(C)]
 pub struct PeerObservation {
     /// Complete writable record size.

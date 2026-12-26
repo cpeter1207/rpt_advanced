@@ -1,7 +1,7 @@
 //! Owned, validated domain settings for one modular configuration generation.
 use super::{
     EffectiveMetadata,
-    candidate::{ResourceRegistry, ResourceScope},
+    candidate::{ResourceId, ResourceRegistry, ResourceScope},
     commands::ScopedCommands,
     events::ScopedEvents,
     profiles::{
@@ -20,10 +20,15 @@ use super::{
 use crate::{
     composition::Composition,
     config::ResolvedSiteSettings,
+    media::SpeechSource,
     messages::{Message, MessageArgument, MessageCatalog, MessageForms},
     runtime::{MessagePortIdentity, telemetry_speech},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    sync::Arc,
+};
 
 /// Resolvers selected together for the invoking site or one registered port.
 pub struct ScopeConfiguration {
@@ -53,6 +58,32 @@ pub struct ScopeConfiguration {
     pub events: ScopedEvents,
 }
 
+impl ScopeConfiguration {
+    /// Iterate the checked spoken messages in the same order as static prewarm.
+    fn message_recipes(&self) -> impl Iterator<Item = &Composition> {
+        self.messages
+            .recipes
+            .values()
+            .chain(self.command_messages.values())
+            .chain(self.equipment.alarm_messages.values())
+    }
+
+    /// Original voice selectors for built-in and configured speech on this port.
+    ///
+    /// Keep exact selector bytes, including relative path spelling. This inventory
+    /// requires separate confirmation of the matching live port and generation.
+    pub fn speech_selectors(&self) -> BTreeSet<&OsStr> {
+        if !self.metadata.enabled || !matches!(self.messages.scope, ResourceScope::Port(_)) {
+            return BTreeSet::new();
+        }
+        let recipes = self.message_recipes().chain(self.media.recipes.values());
+        std::iter::once(OsStr::new(&self.telemetry.speech.voice))
+            .chain(recipes.flat_map(Composition::speech_selectors))
+            .filter(|selector| !selector.is_empty())
+            .collect()
+    }
+}
+
 /// Prepared domain data independent of the capture buffers and filesystem edit guard.
 pub struct RuntimeConfiguration {
     /// Registry identities and exact port keys from this candidate.
@@ -69,12 +100,28 @@ pub struct RuntimeConfiguration {
     pub devices: super::profiles::devices::EquipmentDevices,
 }
 
+/// Stable speech request with all contributing port scopes in original order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedSpeechPrewarm {
+    /// First configured request for this cache identity, including its gain.
+    pub source: SpeechSource,
+    /// Registered port and its first authored gain for this identity.
+    pub origins: Vec<(ResourceId, i32)>,
+}
+
 impl RuntimeConfiguration {
     /// Speech for static text and confirmed active ports' stable configured values.
-    pub fn speech_prewarm(&self) -> Vec<crate::media::SpeechSource> {
-        use crate::media::SpeechSource;
-        use std::collections::BTreeSet;
+    pub fn speech_prewarm(&self) -> Vec<SpeechSource> {
+        self.scoped_speech_prewarm()
+            .into_iter()
+            .map(|item| item.source)
+            .collect()
+    }
 
+    /// Resolve the same ordered static plan without losing its port provenance.
+    ///
+    /// These are configuration origins, not selected-runtime grants.
+    pub fn scoped_speech_prewarm(&self) -> Vec<ScopedSpeechPrewarm> {
         let ports: Vec<_> = self
             .scopes
             .iter()
@@ -90,6 +137,7 @@ impl RuntimeConfiguration {
             })
             .collect();
         let mut speech = Vec::new();
+        let mut resolved = Vec::new();
         for family in [
             "identifiers",
             "messages",
@@ -97,49 +145,61 @@ impl RuntimeConfiguration {
             "announcements",
             "courtesies",
         ] {
-            for (_, scope, port, identity) in &ports {
+            for (id, scope, port, identity) in &ports {
                 let catalog = &scope.messages.catalog;
                 if family == "messages" {
-                    for recipe in scope
-                        .messages
-                        .recipes
-                        .values()
-                        .chain(scope.command_messages.values())
-                        .chain(scope.equipment.alarm_messages.values())
-                    {
-                        recipe.static_speech(catalog, port, identity, &mut speech);
+                    for recipe in scope.message_recipes() {
+                        recipe.static_speech(catalog, port, identity, &mut resolved);
                     }
                 } else {
                     for ((kind, _), recipe) in &scope.media.recipes {
                         if *kind == family {
-                            recipe.static_speech(catalog, port, identity, &mut speech);
+                            recipe.static_speech(catalog, port, identity, &mut resolved);
                         }
                     }
                 }
+                speech.extend(resolved.drain(..).map(|source| ScopedSpeechPrewarm {
+                    origins: vec![(*id, source.level_db)],
+                    source,
+                }));
             }
         }
         // Explicit recipe voices are already accounted for. Built-in speech needs a port default.
         let speaking_ports = ports
             .iter()
             .filter(|(_, scope, _, _)| !scope.telemetry.speech.voice.is_empty());
-        let voices: BTreeSet<_> = speech
-            .iter()
-            .map(|source| (source.model.clone(), source.speed_percent))
-            .chain(speaking_ports.clone().map(|(_, scope, _, _)| {
-                (
-                    scope.telemetry.speech.voice.clone().into(),
+        let mut voices = BTreeMap::<_, BTreeSet<ResourceId>>::new();
+        for item in &speech {
+            voices
+                .entry((
+                    item.source.model.as_os_str().to_owned(),
+                    item.source.speed_percent,
+                ))
+                .or_default()
+                .extend(item.origins.iter().map(|(port, _)| *port));
+        }
+        for (port, scope, _, _) in speaking_ports.clone() {
+            voices
+                .entry((
+                    std::ffi::OsString::from(scope.telemetry.speech.voice.as_str()),
                     scope.telemetry.speech.speed_percent as u32,
-                )
-            }))
-            .collect();
+                ))
+                .or_default()
+                .insert(*port);
+        }
         let add_atoms = |texts: &mut dyn Iterator<Item = String>,
-                         speech: &mut Vec<SpeechSource>| {
+                         speech: &mut Vec<ScopedSpeechPrewarm>| {
             for text in texts {
-                speech.extend(voices.iter().map(|(model, speed_percent)| SpeechSource {
-                    text: text.clone(),
-                    model: model.clone(),
-                    speed_percent: *speed_percent,
-                    level_db: 0,
+                speech.extend(voices.iter().map(|((model, speed_percent), ports)| {
+                    ScopedSpeechPrewarm {
+                        source: SpeechSource {
+                            text: text.clone(),
+                            model: model.as_os_str().into(),
+                            speed_percent: *speed_percent,
+                            level_db: 0,
+                        },
+                        origins: ports.iter().map(|port| (*port, 0)).collect(),
+                    }
                 }));
             }
         };
@@ -152,22 +212,30 @@ impl RuntimeConfiguration {
             &mut speech,
         );
         let mut add =
-            |scope: &ScopeConfiguration, texts: &mut dyn Iterator<Item = String>| {
+            |port, scope: &ScopeConfiguration, texts: &mut dyn Iterator<Item = String>| {
                 let defaults = &scope.telemetry.speech;
                 speech.extend(texts.filter(|text| !text.trim().is_empty()).map(|text| {
-                    SpeechSource {
-                        text,
-                        model: defaults.voice.clone().into(),
-                        speed_percent: defaults.speed_percent as u32,
-                        level_db: defaults.level_db as i32,
+                    ScopedSpeechPrewarm {
+                        source: SpeechSource {
+                            text,
+                            model: defaults.voice.clone().into(),
+                            speed_percent: defaults.speed_percent as u32,
+                            level_db: defaults.level_db as i32,
+                        },
+                        origins: vec![(port, defaults.level_db as i32)],
                     }
                 }));
             };
         for (id, scope, port, _) in speaking_ports {
             let catalog = &scope.messages.catalog;
-            add(scope, &mut configured_link_speech(scope, port).into_iter());
+            add(
+                *id,
+                scope,
+                &mut configured_link_speech(scope, port).into_iter(),
+            );
             if let Some(radio) = self.radio.port(*id) {
                 add(
+                    *id,
                     scope,
                     &mut configured_remote_speech(catalog, radio).into_iter(),
                 );
@@ -175,15 +243,17 @@ impl RuntimeConfiguration {
             let names = catalog
                 .named_ids()
                 .filter(|id| !scope.messages.recipes.contains_key(*id));
-            add(scope, &mut catalog.clock_warmup().into_iter());
+            add(*id, scope, &mut catalog.clock_warmup().into_iter());
             add(
+                *id,
                 scope,
                 &mut catalog
                     .voice_menu_warmup(scope.commands.language.voice_terminator())
                     .into_iter(),
             );
-            add(scope, &mut crate::time::clock_cardinals(catalog));
+            add(*id, scope, &mut crate::time::clock_cardinals(catalog));
             add(
+                *id,
                 scope,
                 &mut names.flat_map(|id| catalog.experimental_static_tts(id)),
             );
@@ -220,15 +290,27 @@ impl RuntimeConfiguration {
             ),
             &mut speech,
         );
-        let mut seen = BTreeSet::new();
-        speech.retain(|request| {
-            seen.insert((
-                request.model.clone(),
-                request.speed_percent,
-                request.text.clone(),
-            ))
-        });
-        speech
+        let mut seen = BTreeMap::new();
+        let mut ordered: Vec<ScopedSpeechPrewarm> = Vec::new();
+        for request in speech {
+            let source = &request.source;
+            let key = (
+                source.model.as_os_str().to_owned(),
+                source.speed_percent,
+                source.text.clone(),
+            );
+            let index = *seen.entry(key).or_insert(ordered.len());
+            if let Some(existing) = ordered.get_mut(index) {
+                for origin in request.origins {
+                    if !existing.origins.iter().any(|(port, _)| *port == origin.0) {
+                        existing.origins.push(origin);
+                    }
+                }
+            } else {
+                ordered.push(request);
+            }
+        }
+        ordered
     }
 }
 

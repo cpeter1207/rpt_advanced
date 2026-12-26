@@ -937,17 +937,20 @@ remote_node = 506315
 
 ## Localized built-in messages
 
-`[general] language` selects the shared message locale and a node's `language`
-overrides it. Standalone ships English at
-`/usr/share/rpt-advanced/messages/en-US.ftl`. Put local message files in
-`/etc/rpt_advanced/messages/<locale>.ftl`. For Asterisk, the paths are
-`/usr/share/asterisk/rpt_advanced/messages/en-US.ftl` and
-`/etc/asterisk/rpt_advanced/messages/<locale>.ftl`.
-An absent translation falls back to English independently for text, speech,
-and Morse. An invalid localized entry also falls back for that entry. Invalid
-required English content rejects a candidate reload, preserving the active
-configuration and catalog. Built-in wording is edited in the selected FTL
-bundle, not embedded in source or copied into each node section.
+The site `language` setting selects the default locale. A port may override
+it. Standalone requires the US English file supplied by
+`rpt-advanced-lang-en-us` at `/usr/share/rpt-advanced/messages/v1/en-US.ftl`.
+Keep local changes in `/etc/rpt_advanced/messages/<locale>.ftl`. This
+directory takes precedence over other local overrides.
+
+A missing or unusable optional translation falls back separately for text,
+speech and Morse. An administrator file can override individual forms but
+cannot replace a missing or invalid packaged English catalog. Such a
+candidate cannot activate. The controller logs the required package name.
+Restore a compatible English package and start the host again.
+The running host keeps its captured messages
+through a package change or configuration reload. To activate new files,
+restart the Standalone service.
 
 You may also add your own catalog entries. For example, add this entry to your
 local language file:

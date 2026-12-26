@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicI64, Ordering},
@@ -242,7 +242,8 @@ pub(super) struct SpeechCache {
 }
 
 impl SpeechCache {
-    pub(super) fn use_disk(&self, root: PathBuf) {
+    #[cfg(test)]
+    pub(super) fn use_disk(&self, root: std::path::PathBuf) {
         let _ = self.disk.set(DiskCache::new(root));
     }
 

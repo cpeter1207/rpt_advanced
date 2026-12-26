@@ -549,6 +549,7 @@ fn asl_peer_preparation_retains_the_optional_negotiated_codec() {
     for (read, expected) in cases {
         let provider = abi::rptadv_asl_provider_v2 {
             peer_codec: read,
+            peer_radio_ingress: None,
             ..fixture::asl::PROVIDER
         };
         // SAFETY: this process-lifetime fixture exposes the complete host table.

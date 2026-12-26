@@ -807,6 +807,45 @@ mod tests {
     }
 
     #[test]
+    fn port_removal_and_diagnostics_preserve_the_owning_generation() {
+        let port: Id = PORT.parse().unwrap();
+        let stamp = capture(port).stamp;
+        let record = |topic, path: &[&str], class| {
+            RecordKey::new(
+                Owner::Port(port),
+                topic,
+                path,
+                class,
+                port.to_string(),
+                Some(7),
+            )
+        };
+
+        let key = record(
+            Some(query::Topic::Diagnostics),
+            &["diagnostics", "summary"],
+            "diagnostics",
+        );
+        let summary = json!({"calendar": null, "last_dial": null, "last_disconnect": null});
+        let changed = key.event(1, &stamp, None, Some(&summary));
+        assert_eq!(changed["kind"], "diagnostics.changed");
+        assert_eq!(changed["operation"], "upsert");
+        assert_eq!(changed["data"], summary);
+
+        let identity = record(None, &["identity"], "port");
+        let old = json!({"id": PORT, "key": "1000", "generation": "7", "state": "active"});
+        let removed = identity.event(2, &stamp, Some(&old), None);
+        assert_eq!(removed["kind"], "port.removed");
+        assert_eq!(removed["operation"], "remove");
+        assert_eq!(removed["data"], json!({"id": PORT, "reason": "retired"}));
+        for event in [changed, removed] {
+            assert_eq!(event["scope"], json!({"port_id": PORT}));
+            assert_eq!(event["subject"]["id"], PORT);
+            assert_eq!(event["subject"]["generation"], "7");
+        }
+    }
+
+    #[test]
     fn terminal_playback_removes_the_active_record_without_losing_its_public_cause() {
         let port: Id = PORT.parse().unwrap();
         let owners = BTreeMap::from([(port, 7)]);

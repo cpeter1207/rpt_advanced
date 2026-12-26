@@ -5,7 +5,10 @@ use crate::{
     services::PeerIo,
     status_meter::{Quality, Reader, Span, Tap},
 };
-use rpt_advanced_core::audio::{AudioSpan, LinkAudioConsumer};
+use rpt_advanced_core::{
+    audio::{AudioSpan, LinkAudioConsumer},
+    runtime::GenerationWork,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -123,6 +126,8 @@ pub(super) struct Outbound {
     conversion: Option<Conversion>,
     anchor: Option<Anchor>,
     clock: Option<Arc<SourceClock>>,
+    station_owner: Option<Arc<GenerationWork>>,
+    awaiting_successor: bool,
     private_reply: Option<rpt_advanced_core::link::PeerReply>,
     media_isolation: Option<Arc<rpt_advanced_core::link::MediaIsolation>>,
     isolation_epoch: u64,
@@ -157,6 +162,8 @@ impl Outbound {
             conversion: None,
             anchor: None,
             clock: None,
+            station_owner: None,
+            awaiting_successor: false,
             private_reply: None,
             media_isolation: None,
             isolation_epoch: 0,
@@ -207,16 +214,28 @@ impl Outbound {
 
     /// Select the provenance of the next private segment before feeding the encoder.
     /// A prompt belongs to the call; station programme additionally belongs to its live RF stream.
-    pub(super) fn private_stream(&mut self, clock: Option<&Arc<SourceClock>>) -> Result<(), Error> {
-        let unchanged = match (self.clock.as_ref(), clock) {
+    pub(super) fn private_stream(
+        &mut self,
+        clock: Option<&Arc<SourceClock>>,
+        owner: Option<&Arc<GenerationWork>>,
+    ) -> Result<(), Error> {
+        let same_clock = match (self.clock.as_ref(), clock) {
             (Some(active), Some(next)) => Arc::ptr_eq(active, next),
             (None, None) => true,
             _ => false,
         };
-        if !unchanged {
+        let same_station = match (self.station_owner.as_ref(), owner) {
+            (Some(active), Some(next)) => Arc::ptr_eq(active, next),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_clock || !same_station {
             self.discard()?;
-            self.anchor = None;
+            if !same_clock {
+                self.anchor = None;
+            }
             self.clock = clock.cloned();
+            self.station_owner = owner.cloned();
         }
         Ok(())
     }
@@ -243,12 +262,38 @@ impl Outbound {
             .as_ref()
             .is_none_or(|gate| gate.epoch() == self.isolation_epoch)
     }
-    pub(super) fn redirect(&mut self, queue: LinkAudioConsumer) -> Result<(), Error> {
+    pub(super) fn redirect(
+        &mut self,
+        queue: LinkAudioConsumer,
+        owner: Option<Arc<GenerationWork>>,
+    ) -> Result<(), Error> {
         self.retired_rejections = self
             .retired_rejections
             .saturating_add(self.queue.dropped_samples());
+        // The old queue and any blocked packet always retire. Only the partial
+        // conversion on this connection may await a contiguous successor.
+        self.awaiting_successor = self
+            .station_owner
+            .as_ref()
+            .zip(owner.as_ref())
+            .is_some_and(|(old, next)| Arc::ptr_eq(old, next) && next.is_current())
+            && self.media_isolation.is_some()
+            && self.isolation_epoch & 1 == 0
+            && self.media_current()
+            && self.clock.is_some()
+            && self.pending.is_none()
+            && self.pcm_used == self.pcm_position
+            && self
+                .conversion
+                .as_ref()
+                .is_some_and(|c| !c.drained && self.current(c.span.stream))
+            && !self.converter.finishing();
         self.queue = queue;
-        self.discard()
+        self.station_owner = owner;
+        if !self.awaiting_successor {
+            self.discard()?;
+        }
+        Ok(())
     }
     pub(super) fn private_losses(&self) -> u64 {
         self.private_losses
@@ -287,6 +332,7 @@ impl Outbound {
         {
             self.private_losses = self.private_losses.saturating_add(1);
         }
+        self.awaiting_successor = false;
         self.pending = None;
         self.conversion = None;
         self.pcm_used = 0;
@@ -297,6 +343,10 @@ impl Outbound {
     }
     fn current(&self, stream: u64) -> bool {
         self.media_current()
+            && self
+                .station_owner
+                .as_ref()
+                .is_none_or(|owner| owner.is_current())
             && self.private_reply.as_ref().is_none_or(|reply| {
                 !reply.ended() && (self.clock.is_none() || reply.phone_media_allowed())
             })
@@ -378,6 +428,7 @@ impl Outbound {
                 self.discard()?;
             } else {
                 self.encode(io, read.span, read.frames, now)?;
+                self.awaiting_successor = false;
                 self.send(io, now)?;
             }
         }
@@ -402,6 +453,10 @@ impl Outbound {
                 && self.continues_at(queued.span, next)
             {
                 return Ok(Some(next));
+            }
+            // A replacement queue with no timely successor cannot flush old audio.
+            if self.awaiting_successor {
+                self.discard()?;
             }
             if self
                 .conversion
@@ -480,8 +535,15 @@ impl Outbound {
             !previous.drained
                 && !self.converter.finishing()
                 && previous.span.stream == span.stream
-                && previous.span.generation == span.generation
-                && previous.span.burst == span.burst
+                // A fresh Echo destination numbers its first talk from one.
+                // Within a graph every burst edge still breaks continuity.
+                && if previous.span.generation == span.generation {
+                    previous.span.burst == span.burst
+                } else {
+                    self.station_owner.as_ref().is_some_and(|owner| owner.is_current())
+                        && ((self.private_reply.is_some() && previous.span.burst == span.burst)
+                            || (self.awaiting_successor && span.burst == 1))
+                }
                 && previous.next == span.source_start
                 && now < previous.born_ns.saturating_add(self.age_budget_ns)
         })
@@ -546,6 +608,8 @@ impl Outbound {
         // input span may adopt this span's new clock mapping.
         conversion.born_ns =
             if let Some(span) = input.filter(|span| next_origin >= source_ns(span.source_start)) {
+                conversion.span.generation = span.generation;
+                conversion.span.burst = span.burst;
                 span.born_ns
                     .expect("validated birth")
                     .saturating_add((next_origin - source_ns(span.source_start)) as u64)
@@ -571,6 +635,8 @@ impl Outbound {
             });
         } else {
             let encoder = self.encoder.as_mut().expect("existing encoder origin");
+            // Attribute this meter interval to the graph of its first filtered sample.
+            encoder.graph_generation = span.generation;
             // Only unbuffered codec input may adopt a newer clock mapping.
             // `born` still names the FIR's first retained sample, not this call.
             if encoder.source_end == encoder.input_frames {
@@ -790,6 +856,197 @@ mod tests {
     use super::*;
     use crate::link::session::tests::peer_with_egress;
     use rpt_advanced_core::audio::LinkAudioQueue;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn public_echo_redirect_discards_unrelated_or_revoked_pcm() {
+        use crate::fixture::station::LOCAL;
+        use crate::link::session::tests::source_peer;
+        use rpt_advanced_core::link::MediaIsolation;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Cut {
+            OtherOwner,
+            NoIsolation,
+            Held,
+            ChangedEpoch,
+            NoClock,
+            StaleClock,
+            Blocked,
+            Partial,
+            LaterBurst,
+            SampleGap,
+            SameGraphNewBurst,
+            NoSuccessor,
+            Drained,
+            Isolation,
+            Reopen,
+            Retired,
+        }
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut host = crate::host::tests::host();
+        let mut other = crate::host::tests::host();
+        let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+        let different = other.runtime.node(LOCAL).unwrap().command_work().unwrap();
+        assert!(different.is_current() && !Arc::ptr_eq(&owner, &different));
+        let queue = || LinkAudioQueue::new(BLOCK, 1).unwrap().into_endpoints();
+
+        for cut in [
+            Cut::OtherOwner,
+            Cut::NoIsolation,
+            Cut::Held,
+            Cut::ChangedEpoch,
+            Cut::NoClock,
+            Cut::StaleClock,
+            Cut::Blocked,
+            Cut::Partial,
+            Cut::LaterBurst,
+            Cut::SampleGap,
+            Cut::SameGraphNewBurst,
+            Cut::NoSuccessor,
+            Cut::Drained,
+            Cut::Isolation,
+            Cut::Reopen,
+            Cut::Retired, // Stops the station, so run last.
+        ] {
+            let (mut io, provider) = source_peer();
+            let split = matches!(cut, Cut::Blocked | Cut::Partial);
+            provider.lock().unwrap().encode_unit = Some(if split { 40 } else { 640 });
+            if matches!(cut, Cut::Blocked) {
+                provider.lock().unwrap().prepared_result = 1;
+            }
+            let clock = Arc::new(SourceClock::default());
+            clock.restart();
+            let isolation = Arc::new(MediaIsolation::default());
+            let (_, initial) = queue();
+            let mut outbound = Outbound::new(io.rate(), initial).unwrap();
+            if !matches!(cut, Cut::NoClock) {
+                outbound.bind_clock(Arc::clone(&clock));
+            }
+            if !matches!(cut, Cut::NoIsolation) {
+                outbound.bind_media_isolation(Arc::clone(&isolation));
+            }
+            let (mut input, first) = queue();
+            outbound.redirect(first, Some(owner.clone())).unwrap();
+            let original = AudioSpan {
+                generation: 1,
+                burst: 1,
+                stream: clock.stream(),
+                source_start: 0,
+                born_ns: Some(1_000_000_000),
+            };
+            assert_eq!(input.write(original, &[0.75; BLOCK]), 0);
+            outbound.step(&mut io, 1000).unwrap();
+            if split {
+                assert!(outbound.pcm_position < outbound.pcm_used);
+                assert_eq!(outbound.pending.is_some(), matches!(cut, Cut::Blocked));
+            } else {
+                let encoder = outbound.encoder.as_ref().unwrap();
+                assert!(encoder.input_frames > encoder.source_end);
+                assert!(outbound.converter.remaining_frames() > 0);
+                assert!(provider.lock().unwrap().prepared.is_empty());
+            }
+            let _held = if matches!(cut, Cut::Held) {
+                let hold = isolation.hold().unwrap();
+                outbound.step(&mut io, 1001).unwrap();
+                Some(hold)
+            } else {
+                None
+            };
+            if matches!(cut, Cut::ChangedEpoch) {
+                drop(isolation.hold().unwrap());
+            }
+            if matches!(cut, Cut::StaleClock) {
+                clock.restart();
+            }
+
+            if matches!(cut, Cut::Drained) {
+                for now in 1020..1180 {
+                    outbound.step(&mut io, now).unwrap();
+                    if outbound.conversion.as_ref().is_some_and(|c| c.drained)
+                        && outbound.pending.is_none()
+                        && outbound.pcm_position == outbound.pcm_used
+                    {
+                        break;
+                    }
+                }
+                assert!(outbound.conversion.as_ref().unwrap().drained);
+                assert!(outbound.pending.is_none());
+                assert_eq!(outbound.pcm_position, outbound.pcm_used);
+            }
+
+            let (mut successor, replacement) = queue();
+            let next_owner = match cut {
+                Cut::OtherOwner => &different,
+                _ => &owner,
+            };
+            outbound
+                .redirect(replacement, Some(Arc::clone(next_owner)))
+                .unwrap();
+            if matches!(
+                cut,
+                Cut::NoIsolation
+                    | Cut::Held
+                    | Cut::ChangedEpoch
+                    | Cut::NoClock
+                    | Cut::StaleClock
+                    | Cut::Blocked
+                    | Cut::Partial
+                    | Cut::Drained
+            ) {
+                assert!(!outbound.awaiting_successor, "{cut:?}");
+                assert!(outbound.pending.is_none() && outbound.ready_for_private_input());
+                assert!(outbound.conversion.is_none() && outbound.encoder.is_none());
+                continue;
+            }
+            let mut next = AudioSpan {
+                generation: 2,
+                source_start: BLOCK as u64,
+                born_ns: Some(1_020_000_000),
+                ..original
+            };
+            match cut {
+                Cut::SampleGap => next.source_start += 1,
+                Cut::LaterBurst => next.burst += 1,
+                Cut::SameGraphNewBurst => {
+                    next.generation = original.generation;
+                    next.burst += 1;
+                }
+                _ => {}
+            }
+            if !matches!(cut, Cut::NoSuccessor) {
+                assert_eq!(successor.write(next, &[0.0; BLOCK]), 0);
+            }
+            // Revoke after publication, before the peer owner consumes the queue.
+            match cut {
+                Cut::Isolation => drop(isolation.hold().unwrap()),
+                Cut::Reopen => clock.restart(),
+                Cut::Retired => {
+                    assert!(host.fixture_stop(100));
+                    assert!(!owner.is_current());
+                }
+                _ => {}
+            }
+            for now in 1020..1200 {
+                outbound.step(&mut io, now).unwrap();
+            }
+            let state = provider.lock().unwrap();
+            match cut {
+                Cut::OtherOwner | Cut::SampleGap | Cut::SameGraphNewBurst | Cut::LaterBurst => {
+                    // A padded packet carries exactly one clean 20 ms silent block.
+                    // This encoder returns one byte per real sample, excluding padding.
+                    assert_eq!(state.prepared_frames, [640, 0], "{cut:?}");
+                    assert_eq!(state.prepared[0].0, vec![0; 160], "{cut:?}");
+                }
+                _ => {
+                    assert!(state.prepared.is_empty(), "{cut:?}");
+                    assert!(outbound.conversion.is_none() && outbound.encoder.is_none());
+                }
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1230,6 +1487,187 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn changing_station_with_the_same_private_clock_discards_only_unsent_audio() {
+        use crate::fixture::station::LOCAL;
+        use crate::link::session::tests::private_phone_peer_on;
+        use rpt_advanced_core::link::{PeerSignals, PhoneSource};
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut host = crate::host::tests::host();
+        let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+        let (mut io, provider) = private_phone_peer_on("1000");
+        let (account, call) = io.generations();
+        let source = PhoneSource::new(
+            io.phone_account().unwrap().clone(),
+            account,
+            io.identity().call_id().unwrap(),
+            call,
+            1,
+        )
+        .unwrap();
+        let activity = PeerSignals::for_phone(source);
+        assert!(activity.authenticate_phone());
+        let clock = Arc::new(SourceClock::default());
+        clock.restart();
+        let (mut input, queue) = LinkAudioQueue::new(BLOCK, 1).unwrap().into_endpoints();
+        let mut outbound = Outbound::private(io.rate(), queue, activity.reply_target()).unwrap();
+        outbound.private_stream(Some(&clock), Some(&owner)).unwrap();
+        provider.lock().unwrap().encode_unit = Some(40);
+        let now = io.private_now().unwrap();
+        let span = AudioSpan {
+            generation: 1,
+            burst: 1,
+            stream: clock.stream(),
+            born_ns: Some(now),
+            ..AudioSpan::default()
+        };
+        assert_eq!(input.write(span, &[0.25; BLOCK]), 0);
+        outbound.step_prepared(&mut io, now).unwrap();
+        assert!(outbound.pending.is_none() && outbound.pcm_position < outbound.pcm_used);
+        assert_eq!(provider.lock().unwrap().prepared.len(), 1);
+        let anchor = outbound.anchor.as_ref().unwrap().call_ms;
+        outbound.private_stream(Some(&clock), None).unwrap();
+        assert!(outbound.ready_for_private_input());
+        assert_eq!(outbound.private_losses(), 1);
+        assert_eq!(outbound.anchor.as_ref().unwrap().call_ms, anchor);
+        assert_eq!(provider.lock().unwrap().prepared.len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unrelated_graph_refresh_preserves_attached_phone_source_time() {
+        use crate::link::session::tests::private_phone_peer_on;
+        use rpt_advanced_core::link::{PeerSignals, PhoneSource};
+
+        use crate::fixture::station::LOCAL;
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut host = crate::host::tests::host();
+        let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+        let mut capture = |refresh: bool, revoke: bool, stop: bool| {
+            let (mut io, provider) = private_phone_peer_on("1000");
+            let (account, call) = io.generations();
+            let source = PhoneSource::new(
+                io.phone_account().unwrap().clone(),
+                account,
+                io.identity().call_id().unwrap(),
+                call,
+                1,
+            )
+            .unwrap();
+            let activity = PeerSignals::for_reverse_phone(source);
+            assert!(activity.authenticate_phone());
+            let reply = activity.reply_target();
+            assert!(reply.rx_muted() && reply.phone_media_allowed());
+            let clock = Arc::new(SourceClock::new(std::time::Instant::now()));
+            clock.restart();
+            let (mut input, queue) = LinkAudioQueue::new(BLOCK, 1).unwrap().into_endpoints();
+            let mut outbound = Outbound::private(io.rate(), queue, reply.clone()).unwrap();
+            assert_eq!(io.rate(), 8000);
+            provider.lock().unwrap().encode_unit = Some(160);
+
+            // Same call, device, burst and successive 20 ms source positions.
+            // Only the adapter generation changes when another route joins.
+            let start = io.private_now().unwrap();
+            for block in 0..6_u64 {
+                let now = start + block * BLOCK_NS;
+                let span = AudioSpan {
+                    generation: if refresh && block >= 3 { 2 } else { 1 },
+                    burst: 1,
+                    source_start: block * BLOCK as u64,
+                    stream: clock.stream(),
+                    born_ns: Some(now),
+                };
+                outbound.private_stream(Some(&clock), Some(&owner)).unwrap();
+                let level = (block + 1) as f32 / 10.;
+                assert_eq!(input.write(span, &[level; BLOCK]), 0);
+                if block == 3 {
+                    assert!(!outbound.continues_at(
+                        AudioSpan {
+                            generation: 2,
+                            burst: 2,
+                            ..span
+                        },
+                        now
+                    ));
+                    // The converter and packetizer still owe exactly one unit.
+                    let encoder = outbound.encoder.as_ref().unwrap();
+                    let buffered = encoder.input_frames - encoder.source_end;
+                    assert_eq!(
+                        outbound.converter.remaining_frames() + u128::from(buffered),
+                        160
+                    );
+                    assert_eq!(outbound.statistics.snapshot().accepted, 2);
+                    if revoke {
+                        // A real grant cut after enqueue must discard both pieces.
+                        activity.set_reverse_phone_attachment(false);
+                        assert!(!reply.phone_media_allowed());
+                    }
+                    if stop {
+                        assert!(host.fixture_stop(100));
+                        assert!(!owner.is_current());
+                        assert!(reply.phone_media_allowed());
+                    }
+                }
+                provider.lock().unwrap().call_elapsed = 200 + block as u32 * 20;
+                for _ in 0..3 {
+                    outbound.step_prepared(&mut io, now).unwrap();
+                    if outbound.ready_for_private_input() {
+                        break;
+                    }
+                }
+                assert!(outbound.ready_for_private_input());
+                if (revoke || stop) && block == 3 {
+                    break;
+                }
+            }
+            // Drive the ordinary finite tail without waiting on a wall-clock timer.
+            for tick in 120..200_u64 {
+                let now = start + tick * 1_000_000;
+                if outbound.step_prepared(&mut io, now).unwrap().is_none() {
+                    break;
+                }
+            }
+            let stats = outbound.statistics.snapshot();
+            assert_eq!((stats.blocked, stats.rejected_native_samples), (0, 0));
+            if !revoke && !stop {
+                assert_eq!(stats.expired_native_samples, 0);
+            }
+            let state = provider.lock().unwrap();
+            assert!(state.prepared_frames.iter().all(|&n| n == 160));
+            let first = state.prepared[0].1;
+            let times = state
+                .prepared
+                .iter()
+                .map(|(_, t)| t.wrapping_sub(first))
+                .collect::<Vec<_>>();
+            let levels = state
+                .prepared
+                .iter()
+                .map(|(pcm, _)| pcm[80])
+                .collect::<Vec<_>>();
+            (times, levels, outbound.private_losses())
+        };
+
+        let (expected, markers, losses) = capture(false, false, false);
+        assert_eq!(expected, [0, 20, 40, 60, 80, 100]);
+        assert!(markers.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(losses, 0);
+        let (retired, _, _) = capture(true, true, false);
+        assert_eq!(retired, [0, 20]);
+        let (actual, received, lost) = capture(true, false, false);
+        assert_eq!(actual, expected, "private losses on refresh: {lost}");
+        assert_eq!(received, markers);
+        assert_eq!(lost, 0);
+        let (revoked, _, _) = capture(true, false, true);
+        assert_eq!(revoked, [0, 20]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn restarted_station_clock_drops_both_deferred_private_egress_spans() {
         use crate::link::session::tests::private_phone_peer_on;
         use rpt_advanced_core::link::{PeerSignals, PhoneSource};
@@ -1269,7 +1707,7 @@ mod tests {
         let sent_end = outbound.last_private_end.unwrap();
 
         // Successive station spans select the same clock without retiring the live tail.
-        outbound.private_stream(Some(&clock)).unwrap();
+        outbound.private_stream(Some(&clock), None).unwrap();
         assert_eq!(outbound.unkey_ns, Some(idle));
         assert_eq!(outbound.last_private_end, Some(sent_end));
         assert_eq!(outbound.anchor.as_ref().unwrap().stream, original.stream);

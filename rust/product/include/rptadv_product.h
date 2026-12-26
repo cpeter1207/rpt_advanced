@@ -460,6 +460,21 @@ struct rptadv_asl_codec_policy_v1 {
     struct rptadv_peer_bytes_v1 codecs; /**< Nonempty comma-separated canonical codec selectors. */
 };
 
+/** Same live ASL peer, sampled independently of PCM queue drain. */
+struct rptadv_asl_radio_ingress_v1 {
+    uint32_t struct_size;    /**< Size of this snapshot in bytes. */
+    uint32_t abi_version;    /**< One. */
+    uint64_t now_ns;         /**< Station CLOCK_MONOTONIC snapshot. */
+    uint64_t release_serial; /**< Latest explicit unkey serial. */
+    uint64_t key_serial;     /**< UINT64_MAX if absent; zero is valid. */
+    uint64_t voice_serial;   /**< UINT64_MAX if no original accepted voice. */
+    uint64_t tagged_through; /**< Exclusive authenticated current-epoch downlink bound. */
+    uint64_t pcm_position;   /**< Last exact delivered PCM block. */
+    uint64_t pcm_frames;     /**< Zero if last delivery lacked trusted provenance. */
+    uint64_t pcm_born_ns;    /**< Original receive time in monotonic nanoseconds. */
+    uint64_t pcm_expires;    /**< PCM expiry in monotonic nanoseconds. */
+};
+
 /** Optional ordinary IAX provider. No operation runs on an audio callback. */
 struct rptadv_asl_provider_v2 {
     uint32_t struct_size, /**< Size of this record in bytes. */
@@ -490,6 +505,10 @@ struct rptadv_asl_provider_v2 {
                                size_t policy_count, void **transaction);
     /** Optional suffix. Copy the negotiated wire codec selector before peer attachment. */
     size_t (*peer_codec)(const void *host_peer, uint8_t *selector, size_t capacity);
+    /** Optional size-gated owner observation. 1: snapshot, 0: legacy,
+     * RPTADV_PEER_REMOTE_HANGUP: exact live attachment is gone. */
+    int32_t (*peer_radio_ingress)(const void *host_peer,
+                                  struct rptadv_asl_radio_ingress_v1 *output);
 };
 
 /** Observed participant state for exactly one selected generation. */
@@ -584,10 +603,15 @@ struct rptadv_managed_echo_row_v1 {
     const struct rptadv_echolink_account_config_v1
         *settings; /**< Borrowed account configuration. */
     struct rptadv_peer_bytes_v1
-        directory_password; /**< Borrowed private directory credential bytes. */
+        directory_password;               /**< Borrowed private directory credential bytes. */
+    uint8_t proxy_credential_version[16]; /**< Nil for Direct; exact independent Proxy credential
+                                             version otherwise. */
+    struct rptadv_peer_bytes_v1
+        proxy_password; /**< Borrowed private Proxy credential bytes; absent for Direct. */
+    uint32_t receive_silence_timeout_ms; /**< Quiet interval for the managed worker. */
 };
 
-/** Public, copied fields for a selected direct account; no borrowed strings. */
+/** Public, copied fields for a selected EchoLink account; no borrowed strings. */
 struct rptadv_managed_echo_status_v1 {
     uint32_t struct_size, /**< Size of this record in bytes. */
         abi_version;      /**< ABI version 1. */
@@ -598,7 +622,7 @@ struct rptadv_managed_echo_status_v1 {
         available;        /**< One when directory data is available. */
 };
 
-/** Optional standalone direct-Echo participant. No operation retains borrowed row bytes.
+/** Standalone EchoLink gateway participant. No operation retains borrowed row bytes.
  * begin reserves one basis/attempt, row only prepares dormant native owners. step polls
  * apply (1), publication (2), reversal (3), or release (4) on that same reservation.
  * shutdown closes admission and drains retained native and callback owners. */

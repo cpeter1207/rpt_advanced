@@ -8,6 +8,6 @@ permissions:
   id-token: write
 jobs:
   publish:
-    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/documentation.yml@main
+    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/documentation.yml@bdf9960de277fe24c5b265942aa98551362e6572
     with:
       code_ref: ${{ github.sha }}

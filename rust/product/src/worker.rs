@@ -10,7 +10,9 @@ use crate::{
     status_meter::{self, Measurement, Quality, Span, Tap},
 };
 use rpt_advanced_core::{
-    link::LinkAudio,
+    link::{
+        LinkAudio, RadioInputSignalRoute, SourcePosition, SourceSignalLevels, SourceSignalSpan,
+    },
     runtime::{
         OwnedReceiveOwner, OwnedTransmitOwner, RuntimeAudioOwners, RuntimeTransmit,
         dtmf::DtmfWorker,
@@ -64,6 +66,7 @@ struct MeterSnapshot {
     clipped_samples: u64,
     dropped_snapshots: u64,
     ring: Option<RingSnapshot>,
+    source_signals: Option<SourceSignalSpan>,
 }
 
 struct MeterWindow {
@@ -156,10 +159,20 @@ struct MeterPublisher {
 
 impl MeterPublisher {
     fn publish(&mut self, audio: &[f32], observer: Option<&InboundObserver>) {
+        self.publish_with_input(audio, observer, None);
+    }
+
+    fn publish_with_input(
+        &mut self,
+        audio: &[f32],
+        observer: Option<&InboundObserver>,
+        source_signals: Option<SourceSignalSpan>,
+    ) {
         let Some(mut snapshot) = self.window.observe(audio) else {
             return;
         };
         snapshot.dropped_snapshots = self.dropped_snapshots;
+        snapshot.source_signals = source_signals;
         if let Some(observer) = observer {
             // The observer copies lock-free ring counters; it does not consume PCM.
             snapshot.ring = observer.observe().ok().as_ref().map(RingSnapshot::from);
@@ -194,6 +207,8 @@ pub(crate) enum TestFailure {
     TransmitPanic = 3,
     /// Fail one consumer reset to exercise fail-closed retry.
     Reset = 4,
+    /// Fail the physical receive route reservation before attaching callbacks.
+    InputRoute = 5,
 }
 #[cfg(test)]
 pub(crate) fn take_test_failure(failure: TestFailure) -> bool {
@@ -565,6 +580,8 @@ impl RadioStatus {
     }
 }
 struct ReceiveState {
+    input_route: Option<RadioInputSignalRoute>,
+    source_signals: Option<SourceSignalSpan>,
     ring: EndpointOwner<ReceiveRing>,
     elapsed_samples: u64,
     source_generation: u64,
@@ -755,6 +772,7 @@ fn cancel_receive(context: &ReceiveContext) {
     state.ring.current.tagged_end = None;
     context.status.receive_sample_ms.store(0, Ordering::Release);
     state.source_generation = 0;
+    state.source_signals = None;
     state.discontinuous = true;
     let now_ms = context.origin_ms.saturating_add(state.elapsed_samples / 48);
     #[cfg(target_os = "linux")]
@@ -789,20 +807,13 @@ unsafe extern "C" fn receive_callback(
         }
         return -1;
     };
-    // SAFETY: the host supplies a readable size/version prefix, even on mismatch.
-    let prefix_valid = !metadata.is_null()
-        && unsafe {
-            std::ptr::addr_of!((*metadata).struct_size).read()
-                == std::mem::size_of::<crate::abi::UrpNativeReceiveMetadata>() as u32
-                && std::ptr::addr_of!((*metadata).abi_version).read() == 1
-        };
-    if !prefix_valid {
+    // SAFETY: the host promises the prefix and a full record only for exact v2.
+    let Some(native) = (unsafe { abi::native_receive_v2(metadata) }) else {
         cancel_receive(context);
         invalidate_receive_meters(context, Quality::Fault);
         return -1;
-    }
-    // SAFETY: the validated prefix promises this complete current record.
-    let metadata = unsafe { &*metadata };
+    };
+    let metadata = &native.v1;
     if metadata.status < 0 {
         cancel_receive(context);
         invalidate_receive_meters(context, Quality::Unavailable);
@@ -840,7 +851,7 @@ unsafe extern "C" fn receive_callback(
         invalidate_receive_meters(context, Quality::Fault);
         return -1;
     }
-    let result = match catch_unwind(AssertUnwindSafe(|| receive(context, metadata, samples))) {
+    let result = match catch_unwind(AssertUnwindSafe(|| receive(context, native, samples))) {
         Ok(result) => result,
         Err(_) => {
             samples.fill(0.0);
@@ -850,9 +861,10 @@ unsafe extern "C" fn receive_callback(
         }
     };
     // SAFETY: processing and its panic boundary returned to the sole serial owner.
-    unsafe { &mut *context.state.get() }
+    let state = unsafe { &mut *context.state.get() };
+    state
         .meter
-        .publish(samples, None);
+        .publish_with_input(samples, None, state.source_signals);
     result
 }
 fn invalidate_receive_meters(context: &ReceiveContext, quality: Quality) {
@@ -862,11 +874,29 @@ fn invalidate_receive_meters(context: &ReceiveContext, quality: Quality) {
     }
 }
 
+fn native_source_levels(metadata: &abi::UrpNativeReceiveMetadataV2) -> Option<SourceSignalLevels> {
+    if metadata.carrier_active > 1
+        || metadata.subaudible_active > 1
+        || metadata.dcs_valid > 1
+        || !(-1..38).contains(&metadata.ctcss_decode_index)
+    {
+        return None;
+    }
+    Some(SourceSignalLevels {
+        cos: Some(metadata.carrier_active == 1),
+        // The DSP-specific annotated index proves CTCSS; generic subaudible
+        // or combined guard state cannot prove an independent CTCSS observation.
+        ctcss: (metadata.ctcss_decode_index >= 0).then_some(true),
+        vad: (metadata.v1.vad_mode != 0).then_some(metadata.v1.vad_voice_active == 1),
+    })
+}
+
 fn receive(
     context: &ReceiveContext,
-    metadata: &crate::abi::UrpNativeReceiveMetadata,
+    native: &crate::abi::UrpNativeReceiveMetadataV2,
     samples: &mut [f32],
 ) -> i32 {
+    let metadata = &native.v1;
     let vad = metadata.vad_mode != 0;
     let minimum_delay = u64::from(metadata.vad_preroll_frames) / 48;
     context
@@ -881,6 +911,7 @@ fn receive(
     }
     // SAFETY: only this serialized receive endpoint accesses these cells while active.
     let (owner, state) = unsafe { (&mut *context.owner.get(), &mut *context.state.get()) };
+    state.source_signals = None;
     let count = samples.len() as u64;
     let end = metadata.first_sample_index + count;
     state.elapsed_samples = state.elapsed_samples.saturating_add(count);
@@ -915,6 +946,20 @@ fn receive(
         }
         return 0;
     };
+    state.source_signals = state.input_route.as_ref().and_then(|route| {
+        route
+            .observe(
+                SourcePosition {
+                    generation: generation.id(),
+                    stream: metadata.generation_id,
+                    sample: metadata.first_sample_index,
+                    born_ns: None,
+                },
+                metadata.frame_count,
+                native_source_levels(native)?,
+            )
+            .ok()
+    });
     let span = Span {
         graph_generation: generation.id(),
         source_generation: metadata.generation_id,
@@ -947,6 +992,7 @@ fn receive(
         ring.fresh = false;
     }
     if gap {
+        state.source_signals = None;
         invalidate(&ring.handoff);
         ring.tagged_end = None;
         state.voice_after = end;
@@ -1717,10 +1763,32 @@ impl RadioWorker {
         status.source_clock.restart();
         status.physical_feedback.store(0, Ordering::Release);
         status.receive_sample_ms.store(0, Ordering::Release);
+        let input_route = if radio.has_physical_input() {
+            let route = RadioInputSignalRoute::prepare();
+            #[cfg(test)]
+            let route = if take_test_failure(TestFailure::InputRoute) {
+                Err(rpt_advanced_core::link::AdmissionError::Invalid)
+            } else {
+                route
+            };
+            match route {
+                Ok(route) => Some(route),
+                Err(_) => {
+                    return Err(PrepareFailure::Reservation(
+                        Error::Allocation,
+                        Box::new(radio),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let receive = Box::new(ReceiveContext {
             active: active.clone(),
             owner: UnsafeCell::new(None),
             state: UnsafeCell::new(ReceiveState {
+                input_route,
+                source_signals: None,
                 ring: receive_ring,
                 elapsed_samples: 0,
                 source_generation: 0,
@@ -1964,6 +2032,12 @@ impl RadioWorker {
             .map(status_meter::Reader::current)
     }
 
+    /// Last reported receive window’s source-stamped input observation; never a PTT grant.
+    pub fn latest_receive_source_signals(&self) -> Option<SourceSignalSpan> {
+        self.latest_receive
+            .and_then(|snapshot| snapshot.source_signals)
+    }
+
     /// Drain bounded callback snapshots and retain only each direction's latest window.
     pub(crate) fn collect_snapshots(&mut self) {
         while let Ok(snapshot) = self.receive_snapshots.pop() {
@@ -2066,3 +2140,44 @@ impl Drop for RadioWorker {
 #[cfg(test)]
 #[path = "worker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn native_source_levels_dont_label_generic_tone_or_dcs_as_ctcss() {
+    let mut source = crate::fixture::receive_metadata(false, 77, 8);
+    source.carrier_active = 1;
+    source.subaudible_active = 1;
+    source.ctcss_decode_index = -1;
+    source.dcs_valid = 1;
+    source.v1.vad_mode = 2;
+    source.v1.vad_voice_active = 0;
+    let levels = native_source_levels(&source).unwrap();
+    assert_eq!(
+        (levels.cos, levels.ctcss, levels.vad),
+        (Some(true), None, Some(false))
+    );
+    source.ctcss_decode_index = 17;
+    assert_eq!(native_source_levels(&source).unwrap().ctcss, Some(true));
+    source.carrier_active = 2;
+    assert!(native_source_levels(&source).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn native_receive_rejects_an_actual_historical_record_before_reading_the_tail() {
+    let current = crate::fixture::receive_metadata(false, 77, 8);
+    let mut historical = current.v1;
+    historical.struct_size = std::mem::size_of_val(&historical) as u32;
+    historical.abi_version = abi::URP_NATIVE_RECEIVE_METADATA_ABI_VERSION;
+    // SAFETY: the historical object is a full v1, but promises no v2 tail.
+    assert!(unsafe { abi::native_receive_v2(&historical) }.is_none());
+    historical.struct_size = current.v1.struct_size;
+    // SAFETY: the old version still denies a tail even if the reported size matches v2.
+    assert!(unsafe { abi::native_receive_v2(&historical) }.is_none());
+    historical.struct_size = std::mem::size_of_val(&historical) as u32;
+    historical.abi_version = abi::URP_NATIVE_RECEIVE_METADATA_V2_ABI_VERSION;
+    // SAFETY: the reported historical size still denies a v2 tail.
+    assert!(unsafe { abi::native_receive_v2(&historical) }.is_none());
+    // SAFETY: this is a complete v2 record and its prefix reports that fact.
+    assert!(unsafe { abi::native_receive_v2(&current.v1) }.is_some());
+}

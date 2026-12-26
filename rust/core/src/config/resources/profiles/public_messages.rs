@@ -904,12 +904,8 @@ mod tests {
             speed_wpm: 31,
             level_db: -17,
         };
-        let catalog = MessageCatalog::from_sources(
-            "en-US",
-            include_str!("../../../../../../messages/en-US.ftl"),
-            None,
-        )
-        .unwrap();
+        let catalog =
+            MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
         let scoped = candidate
             .message_profiles(port, catalog, &"fr".parse().unwrap(), &speech, &morse)
             .unwrap();
@@ -1340,14 +1336,8 @@ mod tests {
             speed_wpm: 20,
             level_db: -20,
         };
-        let catalog = || {
-            MessageCatalog::from_sources(
-                "en-US",
-                include_str!("../../../../../../messages/en-US.ftl"),
-                None,
-            )
-            .unwrap()
-        };
+        let catalog =
+            || MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
         let language = "en-US".parse().unwrap();
         let scope = ResourceScope::Port(PORT.parse().unwrap());
         for (key, invalid) in [
@@ -1443,7 +1433,7 @@ mod tests {
                 }),
             )],
         );
-        let base = include_str!("../../../../../../messages/en-US.ftl");
+        let base = crate::messages::ENGLISH;
         let english =
             format!("{base}\nreport-location =\n    .text = Report from {{ $node-name }}\n");
         let candidate = fixture.candidate();

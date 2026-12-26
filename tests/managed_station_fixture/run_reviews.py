@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
@@ -82,6 +83,14 @@ def cargo_reviewer(cargo: str, release: bool, *, workspace: bool = False) -> Pat
         return executable
     else:
         selection = ["-p", "rptadv-product", "--lib"]
+    (reviewer,) = cargo_reviewers(cargo, release, selection, ("rptadv_product",))
+    return reviewer
+
+
+def cargo_reviewers(
+    cargo: str, release: bool, selection: list[str], names: tuple[str, ...]
+) -> tuple[Path, ...]:
+    """Select exact test artifacts from one Cargo query, without executing a suite."""
     command = shlex.split(cargo) + [
         "test",
         "--locked",
@@ -92,16 +101,29 @@ def cargo_reviewer(cargo: str, release: bool, *, workspace: bool = False) -> Pat
     if release:
         command.append("--release")
     compiled = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
-    artifacts = (
-        row["executable"]
+    artifacts = [
+        row
         for row in map(json.loads, compiled.stdout.splitlines())
         if row["reason"] == "compiler-artifact"
-        and row["target"]["name"] == "rptadv_product"
         and row["profile"]["test"]
         and row["executable"]
+    ]
+    reviewers = []
+    for name in names:
+        (executable,) = (
+            row["executable"] for row in artifacts if row["target"]["name"] == name
+        )
+        reviewers.append(Path(executable).resolve(strict=True))
+    return tuple(reviewers)
+
+
+def coverage_reviewers(cargo: str) -> tuple[Path, ...]:
+    return cargo_reviewers(
+        cargo,
+        True,
+        ["--workspace", "--all-targets"],
+        ("rptadv_product", "rptadv_peer_support", "rpt_advanced_standalone"),
     )
-    (executable,) = artifacts
-    return Path(executable).resolve(strict=True)
 
 
 def build_providers(directory: Path) -> None:
@@ -280,9 +302,11 @@ def review(
             or not 136 <= os.major(serial_endpoint.stat().st_rdev) < 144
         ):
             raise ValueError("isolated SA818 fixture UART required")
-    # Use a parent the dropped user can always traverse.
+    # Both signed services see the same disposable station files with PrivateTmp.
+    signed = os.environ.get("RPTADV_SIGNED_MANAGED") == "1" and not isolated
+    parent = "/run" if signed else "/tmp"
     with (
-        tempfile.TemporaryDirectory(prefix="rpa-", dir="/tmp") as temporary,
+        tempfile.TemporaryDirectory(prefix="rpa-", dir=parent) as temporary,
         ExitStack() as uart_fixture,
     ):
         if isolated_sa818:
@@ -322,7 +346,7 @@ def review(
                 ("-x", reviewer),
                 ("-x", standalone),
                 ("-r", source / "rust/peer-support/tests/https-pki.sh"),
-                ("-r", source / "tests/test_sip_registration.py"),
+                ("-r", source / "tests/sip_digest_fixture.py"),
             ]
             if adapters := os.environ.get("RPT_ADVANCED_LIBDIR"):
                 paths.append(("-x", Path(adapters)))
@@ -346,7 +370,8 @@ def review(
         )
         adapters = Path(environment.get("RPT_ADVANCED_LIBDIR", standalone.parent))
         environment.setdefault(
-            "RPTADV_SIP_TEST_PROVIDER", str(adapters / "librptadv_sip_adapter.so.2")
+            "RPTADV_SIP_TEST_PROVIDER",
+            f"/usr/lib/{sysconfig.get_config_var('MULTIARCH')}/librptadv_sip_adapter.so.2",
         )
         environment.setdefault(
             "RPTADV_JITTER_TEST_PROVIDER",
@@ -417,12 +442,28 @@ def review(
                 )
                 if paired:
                     # Keep nested Unix sockets below Linux sun_path without changing case IDs.
-                    with paired_api(stage / f"p{index}", case) as (
-                        case_work,
-                        privilege,
-                        api_environment,
+                    with (
+                        paired_api(stage / f"p{index}", case) as (
+                            case_work,
+                            privilege,
+                            api_environment,
+                        ),
+                        ExitStack() as case_fixture,
                     ):
                         case_environment.update(api_environment)
+                        if isolated_echo:
+                            from echo_worker_witness import echo_worker_witness
+
+                            case_root = case_work.parent
+                            event_dir = case_root / "operator" / "direct-echo-events"
+                            case_environment.update(
+                                case_fixture.enter_context(
+                                    echo_worker_witness(
+                                        event_dir,
+                                        case_root / "echo-worker-proof",
+                                    )
+                                )
+                            )
                         if turn_fixture is not None:
                             # The relay fixture is generated by the outer isolated
                             # runner. Copy only the three inputs the station reads.
@@ -452,6 +493,14 @@ def review(
                                 case_work / f"{case}-{Path(template).name}"
                             )
                             paired_coverage.append(case_work)
+                        if signed and case == TERMINAL_CASE:
+                            from terminal_station import terminal_station
+
+                            case_fixture.enter_context(
+                                terminal_station(
+                                    stage, case_work, standalone, case_environment
+                                )
+                            )
                         statuses.append(
                             run_case(
                                 [
@@ -479,6 +528,12 @@ def review(
             raise RuntimeError(
                 "native standalone reviews produced no coverage profiles"
             )
+        if signed and (
+            not cli
+            or cases != (*CASES, MAINTENANCE_CASE)
+            or len(statuses) != len(cases)
+        ):
+            raise RuntimeError("incomplete signed station review")
         return int(any(statuses))
 
 
@@ -512,6 +567,24 @@ if __name__ == "__main__":
     reviewer = arguments.reviewer_binary or cargo_reviewer(
         arguments.cargo, arguments.release
     )
+    if (
+        (runner := os.environ.get("RPTADV_MANAGED_FIXTURE_RUNNER"))
+        and arguments.reviewer_binary is None
+        and not arguments.isolated_echo
+        and not arguments.isolated_sa818
+    ):
+        mode = "coverage" if arguments.release else "native"
+        os.execvp(
+            "sh",
+            [
+                "sh",
+                runner,
+                mode,
+                str(reviewer.resolve(strict=True)),
+                os.environ["RPTADV_TEST_OPERATOR_CLI"],
+                str(arguments.standalone.resolve(strict=True)),
+            ],
+        )
     raise SystemExit(
         review(
             reviewer.resolve(strict=True),

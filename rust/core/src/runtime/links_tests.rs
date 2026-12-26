@@ -240,6 +240,7 @@ fn private_ingress_and_mute_keep_two_callers_separate() {
             .is_none()
     );
     assert!(links.phone_input_active(&first_reply));
+    assert!(!links.phone_input_active(&second_reply));
     first.end();
     assert!(
         links
@@ -1675,6 +1676,7 @@ fn mapped_inputs_keep_distinct_ingress_and_redact_the_collected_symbols() {
             owner,
             public_key: PortKey::new("station"),
             network_node: Some("524950".into()),
+            echo_stations: 0,
             route_generation: None,
             language: Arc::new(
                 CommandLanguage::resolve(
@@ -3896,4 +3898,120 @@ fn manual_restart_retry_preserves_mode_and_survives_pause_but_not_disconnect() {
         links.restore_manual_permanent_link("6000", Mode::TRANSCEIVE, 3),
         Err(AdmissionError::Denied)
     );
+}
+
+#[test]
+fn pending_echo_disconnect_revokes_only_the_selected_attempt() {
+    let mut host = NodeHost::new(generation(1));
+    let (control, _, _) = host.split();
+    let mut links = links();
+    let mut send = |action, remote: &str| {
+        links
+            .command(operation(action, remote), control.work().unwrap(), 0, false)
+            .unwrap()
+    };
+    let LinkEffect::Connect(first) = send(LinkAction::Transceive, "3009999") else {
+        panic!("expected an initial EchoLink dial");
+    };
+    let LinkEffect::Connect(other) = send(LinkAction::PermanentMonitor, "3009998") else {
+        panic!("expected an independent permanent dial");
+    };
+    send(LinkAction::DisconnectPermanent, "3009999");
+    assert!(first.current());
+    send(LinkAction::Disconnect, "3009999");
+    assert!(!first.current(), "a disconnected dial must stop waiting");
+    assert!(other.current_at(1));
+    let LinkEffect::Connect(next) = send(LinkAction::Transceive, "3009999") else {
+        panic!("the cancelled target can be selected again");
+    };
+    assert_eq!(
+        links.finish_connect_at(first, true, 1, None, |_| None),
+        Err(AdmissionError::Stale)
+    );
+    assert!(!links.manager.reaches("3009999", true));
+    assert!(next.current_at(2));
+    assert_eq!(
+        links.finish_connect_at(next, true, 2, None, |_| None),
+        Ok(true)
+    );
+    assert_eq!(
+        links.finish_connect_at(other, true, 3, None, |_| None),
+        Ok(true)
+    );
+}
+
+#[test]
+fn pending_echo_respects_protocol_mode_and_lifetime_boundaries() {
+    let mut host = NodeHost::new(generation(1));
+    let (control, _, _) = host.split();
+    let mut links = links();
+    let command = |links: &mut NodeLinkControl, action, remote: &str, protocol| {
+        let mut op = operation(action, remote);
+        op.link_type = protocol;
+        links.command(op, control.work().unwrap(), 0, false)
+    };
+    let start = |links: &mut NodeLinkControl, action, remote: &str| {
+        let LinkEffect::Connect(attempt) = command(links, action, remote, None).unwrap() else {
+            panic!("expected a pending dial");
+        };
+        attempt
+    };
+    let temp = LinkAction::Transceive;
+    let perm = LinkAction::PermanentTransceive;
+    let first = start(&mut links, temp, "3009999");
+    assert!(matches!(
+        command(&mut links, perm, "30009999", None),
+        Err(AdmissionError::Loop)
+    ));
+    let second = start(&mut links, perm, "3009998");
+    command(
+        &mut links,
+        LinkAction::DisconnectAll,
+        "",
+        Some(ProtocolId::AllStarLink),
+    )
+    .unwrap();
+    assert!(first.current() && second.current());
+    command(
+        &mut links,
+        LinkAction::DisconnectPermanentAll,
+        "",
+        Some(ProtocolId::EchoLink),
+    )
+    .unwrap();
+    assert!(first.current() && !second.current_at(1));
+    assert_eq!(
+        links.finish_connect_at(second, false, 1, None, |_| None),
+        Err(AdmissionError::Stale)
+    );
+    assert!(
+        links
+            .take_retry(u64::MAX, control.work().unwrap())
+            .is_none()
+    );
+    let next = start(&mut links, perm, "3009998");
+    command(&mut links, LinkAction::DisconnectNonPermanentAll, "", None).unwrap();
+    assert!(!first.current() && next.current());
+    command(
+        &mut links,
+        LinkAction::DisconnectPermanent,
+        "30009998",
+        None,
+    )
+    .unwrap();
+    assert!(!next.current());
+    drop(start(&mut links, temp, "3009999"));
+    let abandoned = start(&mut links, temp, "3009999");
+    command(&mut links, LinkAction::DisconnectAll, "", None).unwrap();
+    assert!(!abandoned.current());
+    let old = start(&mut links, temp, "3009999");
+    links.reconfigure(
+        AccessPolicy::new("", "").unwrap(),
+        DtmfCommandMap::standard(),
+        None,
+    );
+    assert!(!old.current());
+    let last = start(&mut links, temp, "3009999");
+    assert!(links.close().is_empty());
+    assert!(!last.current());
 }

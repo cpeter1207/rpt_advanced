@@ -13,6 +13,12 @@ there is no common runtime DSO or provider dependency on the controller core.
 The `rlib` targets support tests only. The initial-alpha split replaces the
 combined media descriptor rather than retaining compatibility slots (ADR 0040).
 
+On Linux, a caller that already holds a fresh read-only descriptor can
+use `rptadv_file_adapter_open_readonly_fd_v1` from the selected adapter.
+The caller can close its descriptor once open returns. A retained descriptor
+shares the decoder's offset, so leave it idle until playback ends. The stream
+uses the same step and close functions as the path entry point.
+
 The file provider opens one regular local input nonblocking and gives that open
 file to FFmpeg on stdin. FFmpeg emits mono normalized F32 WAV at the source
 rate. Open returns the handle before the WAV header is available. Subsequent
@@ -55,6 +61,10 @@ locally compiled Piper fixture, without model downloads or network access.
 Compile `tests/fixtures/descriptor.c` twice: with `-DFILE_ADAPTER` and the file
 header path, and without that define and with the speech header path; both need
 this source set's `include` directory and `-ldl`. Execute each with its
-corresponding DSO to test independent C loading and ownership. Debian 13
+corresponding DSO to test independent C loading and ownership.
+On Linux compile `tests/fixtures/read_only_fd.c` with the file and common
+header paths and `-ldl`. Run it by absolute path in a writable scratch
+directory with the file DSO path as its argument. The test gates decoder
+output to prove delivery before EOF, cancellation and child cleanup. Debian 13
 amd64/arm64 packaging and 100% production-source line/branch coverage remain
 the full pull-request gate.

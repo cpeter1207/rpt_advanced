@@ -15,6 +15,8 @@ use std::{
 
 pub(crate) mod asl;
 pub(crate) mod echo;
+#[path = "../../test-support/english.rs"]
+pub(crate) mod english;
 pub(crate) mod station;
 
 thread_local! {
@@ -361,7 +363,7 @@ unsafe extern "C" fn radio_activate(
                 unsafe {
                     receive(
                         contexts.0 as *mut c_void,
-                        &receive_metadata(carrier, first, count),
+                        &receive_metadata(carrier, first, count).v1,
                         samples.as_mut_ptr(),
                         count,
                     );
@@ -762,27 +764,33 @@ pub(crate) fn receive_metadata(
     receiving: bool,
     first: u64,
     count: u32,
-) -> crate::abi::UrpNativeReceiveMetadata {
+) -> crate::abi::UrpNativeReceiveMetadataV2 {
     let mode = RADIO_VAD_MODE.load(Ordering::Acquire) as u32;
-    crate::abi::UrpNativeReceiveMetadata {
-        struct_size: std::mem::size_of::<crate::abi::UrpNativeReceiveMetadata>() as u32,
-        abi_version: 1,
-        generation_id: 1,
-        first_sample_index: first,
-        frame_count: count,
-        raw_receiver_keyed: u32::from(receiving),
-        receiver_keyed: u32::from(receiving),
-        vad_mode: mode,
-        rf_burst_id: if mode != 0 && receiving { 1 } else { 0 },
-        vad_voice_sample_index: if mode != 0 && receiving {
-            first
-        } else {
-            u64::MAX
+    crate::abi::UrpNativeReceiveMetadataV2 {
+        v1: crate::abi::UrpNativeReceiveMetadata {
+            struct_size: std::mem::size_of::<crate::abi::UrpNativeReceiveMetadataV2>() as u32,
+            abi_version: crate::abi::URP_NATIVE_RECEIVE_METADATA_V2_ABI_VERSION,
+            generation_id: 1,
+            first_sample_index: first,
+            frame_count: count,
+            raw_receiver_keyed: u32::from(receiving),
+            receiver_keyed: u32::from(receiving),
+            vad_mode: mode,
+            rf_burst_id: if mode != 0 && receiving { 1 } else { 0 },
+            vad_voice_sample_index: if mode != 0 && receiving {
+                first
+            } else {
+                u64::MAX
+            },
+            vad_preroll_frames: if mode == 0 { 0 } else { 7680 },
+            vad_voice_active: 0,
+            vad_score: 0.0,
+            status: 0,
         },
-        vad_preroll_frames: if mode == 0 { 0 } else { 7680 },
-        vad_voice_active: 0,
-        vad_score: 0.0,
-        status: 0,
+        carrier_active: u32::from(receiving),
+        subaudible_active: 0,
+        ctcss_decode_index: -1,
+        dcs_valid: 0,
     }
 }
 

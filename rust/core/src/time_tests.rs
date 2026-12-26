@@ -5,9 +5,7 @@ use super::{
 
 #[test]
 fn announcement_accessors_expose_all_localized_forms() {
-    let catalog =
-        MessageCatalog::from_sources("en-US", include_str!("../../../messages/en-US.ftl"), None)
-            .unwrap();
+    let catalog = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
     let announcement = TimeAnnouncement::format(0, 5, TimeFormat::TwelveHour, &catalog).unwrap();
     assert!(announcement.text().contains("12:05 AM"));
     assert!(announcement.speech().contains("Good Morning"));
@@ -16,9 +14,7 @@ fn announcement_accessors_expose_all_localized_forms() {
 
 #[test]
 fn time_formatting_covers_clock_boundaries_and_readable_errors() {
-    let catalog =
-        MessageCatalog::from_sources("en-US", include_str!("../../../messages/en-US.ftl"), None)
-            .unwrap();
+    let catalog = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
     let midnight = TimeAnnouncement::format(0, 0, TimeFormat::TwentyFourHour, &catalog).unwrap();
     assert_eq!(midnight.morse(), "00:00");
     let afternoon = TimeAnnouncement::format(12, 0, TimeFormat::TwelveHour, &catalog).unwrap();
@@ -46,9 +42,7 @@ fn time_formatting_covers_clock_boundaries_and_readable_errors() {
 
 #[test]
 fn english_speech_preserves_the_distinct_zero_and_exact_hour_rules() {
-    let catalog =
-        MessageCatalog::from_sources("en-US", include_str!("../../../messages/en-US.ftl"), None)
-            .unwrap();
+    let catalog = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
     let cases = [
         (
             0,
@@ -110,7 +104,7 @@ fn english_speech_preserves_the_distinct_zero_and_exact_hour_rules() {
 
 #[test]
 fn localized_clock_preserves_distinct_second_readings_and_component_order() {
-    let english = include_str!("../../../messages/en-US.ftl");
+    let english = crate::messages::ENGLISH;
     let en = MessageCatalog::from_sources("en-US", english, None).unwrap();
     let clock = TimeFormat::TwentyFourHour;
     let announcement = TimeAnnouncement::format_with_seconds(1, 5, Some(9), clock, &en).unwrap();
@@ -150,9 +144,7 @@ fn localized_clock_preserves_distinct_second_readings_and_component_order() {
 
 #[test]
 fn clock_announcement_marks_only_the_spoken_value_with_its_component_boundaries() {
-    let en =
-        MessageCatalog::from_sources("en-US", include_str!("../../../messages/en-US.ftl"), None)
-            .unwrap();
+    let en = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
     let time =
         TimeAnnouncement::format_with_fragments(14, 0, TimeFormat::TwentyFourHour, &en).unwrap();
     assert_eq!(

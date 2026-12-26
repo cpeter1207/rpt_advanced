@@ -14,16 +14,18 @@ use crate::{
     },
     schedule::CivilTime,
 };
+use std::sync::{Arc, Weak};
 
 /// Owned dial request. Carry this across external lookup/media/dial and return it for publication.
 pub struct ConnectAttempt {
+    echo_reservation: Option<EchoReservation>,
     pending_source: Option<DigitOperation>,
     remote: String,
     mode: Mode,
     permanent: bool,
     group: Option<Box<GroupMemberSelection>>,
     work: GenerationWork,
-    scheduled: Option<LinkReservation>,
+    scheduled: Option<Box<LinkReservation>>,
 }
 
 /// Retry work retains a host-generation permit until external dial cleanup completes.
@@ -80,13 +82,22 @@ impl ConnectAttempt {
     pub fn permanent(&self) -> bool {
         self.permanent
     }
+    fn reserved(&self) -> bool {
+        self.echo_reservation
+            .as_ref()
+            .is_none_or(|dial| dial.target.strong_count() != 0)
+    }
     /// Recheck this after each external blocking preparation step.
     pub fn current(&self) -> bool {
-        self.work.is_current() && pending_source_current(self.pending_source.as_ref(), None)
+        self.reserved()
+            && self.work.is_current()
+            && pending_source_current(self.pending_source.as_ref(), None)
     }
     /// Recheck source cancellation and the inclusive elapsed bound before external work.
     pub fn current_at(&self, now_ms: u64) -> bool {
-        self.work.is_current() && pending_source_current(self.pending_source.as_ref(), Some(now_ms))
+        self.reserved()
+            && self.work.is_current()
+            && pending_source_current(self.pending_source.as_ref(), Some(now_ms))
     }
 }
 
@@ -228,6 +239,21 @@ impl LinkEffect {
     }
 }
 
+struct EchoReservation {
+    target: Weak<()>,
+    // Cancellation revokes the target immediately. The worker still counts
+    // against the station limit until it returns or drops its attempt.
+    _slot: Weak<()>,
+}
+
+// The node owns the only strong reference. Removing this reservation revokes that
+// attempt even if the same alias is selected again before the old dial returns.
+struct PendingEcho {
+    remote: String,
+    permanent: bool,
+    owner: Arc<()>,
+}
+
 /// Long-lived node link/control policy. Retain this owner, its peers and retry intent on reload.
 pub struct NodeLinkControl {
     local: String,
@@ -238,6 +264,8 @@ pub struct NodeLinkControl {
     commands: DtmfCommands,
     peer_commands: Vec<(String, PeerReply, DtmfCommands)>,
     ingress: Vec<(PeerIdentity, PeerReply)>,
+    echo_slots: Arc<()>,
+    pending_echo: Vec<PendingEcho>,
     pending_source_retries: Vec<(String, DigitOperation)>,
     digit_sequence: i32,
     schedule: Option<LinkScheduler>,
@@ -318,6 +346,8 @@ impl NodeLinkControl {
             commands: DtmfCommands::new(commands),
             peer_commands: Vec::new(),
             ingress: Vec::new(),
+            echo_slots: Arc::new(()),
+            pending_echo: Vec::new(),
             pending_source_retries: Vec::new(),
             digit_sequence: 0,
             schedule,
@@ -352,6 +382,7 @@ impl NodeLinkControl {
         commands: DtmfCommandMap,
         schedule: Option<LinkScheduler>,
     ) {
+        self.pending_echo.clear();
         for (remote, _) in self.pending_source_retries.drain(..) {
             self.manager.cancel_retry(&remote);
         }
@@ -1316,6 +1347,40 @@ impl NodeLinkControl {
             _ => None,
         }
     }
+    fn reserve_echo(
+        &mut self,
+        remote: &str,
+        permanent: bool,
+    ) -> Result<Option<EchoReservation>, AdmissionError> {
+        if !PeerIdentity::matches_protocol(remote, Some(ProtocolId::EchoLink)) {
+            return Ok(None);
+        }
+        // Finished or abandoned attempts drop their weak reference. Bound outstanding
+        // manual dials separately from the gateway's final connected-station check.
+        self.pending_echo
+            .retain(|dial| Arc::weak_count(&dial.owner) != 0);
+        if self.pending_echo.iter().any(|dial| dial.remote == remote) {
+            return Err(AdmissionError::Loop);
+        }
+        if self
+            .command_profile()
+            .is_some_and(|p| Arc::weak_count(&self.echo_slots) >= p.echo_stations)
+        {
+            return Err(AdmissionError::Denied);
+        }
+        let owner = Arc::new(());
+        let token = EchoReservation {
+            target: Arc::downgrade(&owner),
+            _slot: Arc::downgrade(&self.echo_slots),
+        };
+        self.pending_echo.push(PendingEcho {
+            remote: remote.into(),
+            permanent,
+            owner,
+        });
+        Ok(Some(token))
+    }
+
     /// Apply policy, returning external work without doing a dial, media operation, or write.
     /// `directory_verified` is needed only when selecting a remote-command peer.
     pub fn command(
@@ -1438,6 +1503,7 @@ impl NodeLinkControl {
                     return Err(AdmissionError::Loop);
                 }
                 LinkEffect::Connect(ConnectAttempt {
+                    echo_reservation: self.reserve_echo(&remote, permanent)?,
                     pending_source: (operation.action_permit.is_some()
                         || operation.macro_permit.is_some()
                         || operation
@@ -1454,7 +1520,10 @@ impl NodeLinkControl {
                 })
             }
             LinkAction::Disconnect | LinkAction::DisconnectPermanent => {
-                let removed = if operation.command.action == LinkAction::DisconnectPermanent {
+                let permanent = operation.command.action == LinkAction::DisconnectPermanent;
+                self.pending_echo
+                    .retain(|dial| dial.remote != remote || dial.permanent != permanent);
+                let removed = if permanent {
                     self.manager.disconnect_permanent(&remote)
                 } else {
                     self.manager.disconnect(&remote)
@@ -1470,16 +1539,19 @@ impl NodeLinkControl {
                 if let Some(schedule) = &mut self.schedule {
                     schedule.pause_filtered(&self.local, protocol);
                 }
-                let removed = self.manager.disconnect_filtered(
-                    operation.command.action == LinkAction::DisconnectPermanentAll,
-                    protocol,
-                );
+                let permanent_only = operation.command.action == LinkAction::DisconnectPermanentAll;
+                if protocol.is_none_or(|p| p == ProtocolId::EchoLink) {
+                    self.pending_echo
+                        .retain(|dial| permanent_only && !dial.permanent);
+                }
+                let removed = self.manager.disconnect_filtered(permanent_only, protocol);
                 for remote in &removed {
                     self.commands.disconnect(remote);
                 }
                 LinkEffect::Detach(removed)
             }
             LinkAction::DisconnectNonPermanentAll => {
+                self.pending_echo.retain(|dial| dial.permanent);
                 let removed = self.manager.disconnect_temporary();
                 for remote in &removed {
                     self.commands.disconnect(remote);
@@ -1816,6 +1888,7 @@ impl NodeLinkControl {
             return Some(LinkEffect::Detach(vec![remote]));
         }
         Some(LinkEffect::Connect(ConnectAttempt {
+            echo_reservation: None,
             pending_source: None,
             remote: reservation.remote().into(),
             mode: Mode::TRANSCEIVE,
@@ -1825,7 +1898,7 @@ impl NodeLinkControl {
                 .and_then(|_| self.group_member(reservation.remote()))
                 .map(Box::new),
             work,
-            scheduled: Some(reservation),
+            scheduled: Some(Box::new(reservation)),
         }))
     }
     /// Suppress a failed reader immediately; its identity remains reserved until quiescence.
@@ -1852,6 +1925,7 @@ impl NodeLinkControl {
     /// Gate old dials and return every external identity to stop/drain before host reclamation.
     pub fn close(&mut self) -> Vec<String> {
         self.admitting = false;
+        self.pending_echo.clear();
         self.ingress.clear();
         self.commands.cancel_macro();
         for (_, _, commands) in &mut self.peer_commands {

@@ -1,6 +1,10 @@
 //! Retained provider catalog and generated ABI boundary to standalone IAX2.
 
 pub(crate) mod executor;
+pub(crate) mod gateway_inbound;
+pub(crate) mod gateway_inbound_lease;
+pub(crate) mod gateway_outbound;
+pub(crate) mod gateway_text;
 /// Grouped numeric listener ownership for explicitly selected modular accounts.
 pub mod managed;
 /// Live, acknowledged jitter edits over an ordinary managed peer.
@@ -243,6 +247,7 @@ impl IaxClient {
     }
 
     /// Establish an ordinary numeric call with the account's selected codec order.
+    #[cfg(test)]
     pub(crate) fn dial_with_codecs(
         self,
         remote: SocketAddr,
@@ -369,6 +374,7 @@ pub struct IaxServer {
 
 impl IaxServer {
     /// Route socket readiness through the shared retained Tokio executor.
+    #[cfg(test)]
     pub(crate) fn enable_async(&mut self, executor: &executor::Executor) -> Result<(), IaxError> {
         unsafe { executor.enable_server(self.handle.as_ptr()) }.map_err(|_| IaxError::Operation)
     }
@@ -605,6 +611,7 @@ pub struct IaxPeer {
 }
 
 impl IaxPeer {
+    #[cfg(test)]
     pub(crate) fn shares_catalog(&self, client: &IaxClient) -> bool {
         Arc::ptr_eq(&self._owner.0, &client.0)
     }

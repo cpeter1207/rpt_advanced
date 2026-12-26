@@ -1,8 +1,10 @@
 //! Receive-only progress retained by one originating frontend request and its SIP call.
+#[cfg(any(test, feature = "native-fixtures"))]
 use crate::abi;
+#[cfg(any(test, feature = "native-fixtures"))]
+use std::ffi::c_void;
 use std::{
     collections::VecDeque,
-    ffi::c_void,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -21,6 +23,7 @@ struct Block {
 
 #[derive(Default)]
 pub(crate) struct Progress {
+    trace: Option<Trace>,
     ringing: AtomicBool,
     original: AtomicBool,
     ended: AtomicBool,
@@ -29,7 +32,81 @@ pub(crate) struct Progress {
     frames: Mutex<VecDeque<Block>>,
 }
 
+// Private fixture witness: only bounded metadata, never identities, payload,
+// raw timestamps, paths, or credentials.
+#[derive(Default)]
+struct Trace {
+    received: AtomicU32,
+    audible: AtomicU32,
+    read_errors: AtomicU32,
+    bad_age: AtomicU32,
+    max_age_us: AtomicU32,
+    queue_lock_drops: AtomicU32,
+    queued_frames: AtomicU32,
+    evicted_frames: AtomicU32,
+    expired_frames: AtomicU32,
+    copied_frames: AtomicU32,
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        static SUMMARIES: AtomicU32 = AtomicU32::new(0);
+        if SUMMARIES.fetch_add(1, Ordering::Relaxed) < 4 {
+            eprintln!(
+                "PHONE_PROVISIONAL_PCM received={} audible={} read_errors={} bad_age={} max_age_us={} queue_lock_drops={} queued_frames={} evicted_frames={} expired_frames={} copied_frames={}",
+                self.received.get_mut(),
+                self.audible.get_mut(),
+                self.read_errors.get_mut(),
+                self.bad_age.get_mut(),
+                self.max_age_us.get_mut(),
+                self.queue_lock_drops.get_mut(),
+                self.queued_frames.get_mut(),
+                self.evicted_frames.get_mut(),
+                self.expired_frames.get_mut(),
+                self.copied_frames.get_mut(),
+            );
+        }
+    }
+}
+
 impl Progress {
+    pub(crate) fn gateway() -> Self {
+        Self {
+            trace: std::env::var_os("RPTADV_TEST_PHONE_PROGRESS_WITNESS")
+                .is_some_and(|value| value == "1")
+                .then(Trace::default),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn gateway_read_error(&self) {
+        if let Some(trace) = &self.trace {
+            trace.read_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The gateway's private residence budget begins before IPC. Reuse that
+    /// exact origin for expiry during a delayed Product poll.
+    pub(crate) fn forwarded(&self, now: u64, block: &rptadv_gateway_pcm_sdk::Block<'_>) {
+        let available = block.expires().saturating_sub(PRIVATE_RESIDENCE_NS);
+        let age_allowed = available <= now && now < block.expires();
+        if let Some(trace) = &self.trace {
+            trace.received.fetch_add(1, Ordering::Relaxed);
+            if block.samples().iter().any(|sample| sample.abs() > 0.01) {
+                trace.audible.fetch_add(1, Ordering::Relaxed);
+            }
+            if !age_allowed {
+                trace.bad_age.fetch_add(1, Ordering::Relaxed);
+            }
+            let age_us = (now.saturating_sub(available) / 1_000).min(u64::from(u32::MAX));
+            trace.max_age_us.fetch_max(age_us as u32, Ordering::Relaxed);
+        }
+        if age_allowed {
+            self.rate.store(8000, Ordering::Release);
+            self.admit(available, block.samples(), || available);
+        }
+    }
+
     pub(crate) fn observe(&self, ringing: bool, terminal: bool, status: u32) {
         if ringing {
             self.ringing.store(true, Ordering::Release);
@@ -42,6 +119,7 @@ impl Progress {
         }
     }
 
+    #[cfg(any(test, feature = "native-fixtures"))]
     pub(crate) fn sink(&self, rate: u32, now: u64) -> abi::rptadv_peer_source_sink_v1 {
         self.rate.store(rate, Ordering::Release);
         abi::rptadv_peer_source_sink_v1 {
@@ -70,7 +148,12 @@ impl Progress {
         self.original.store(true, Ordering::Release);
         let mut queue = match self.frames.try_lock() {
             Ok(q) => q,
-            Err(_) => return,
+            Err(_) => {
+                if let Some(trace) = &self.trace {
+                    trace.queue_lock_drops.fetch_add(1, Ordering::Relaxed);
+                }
+                return;
+            }
         };
         let allowed = self.rate.load(Ordering::Acquire) as usize / 5;
         let mut held: usize = queue.iter().map(|b| b.pcm.len() - b.used).sum();
@@ -80,7 +163,13 @@ impl Progress {
             {
                 break;
             }
-            held -= old.pcm.len() - old.used;
+            let evicted = old.pcm.len() - old.used;
+            held -= evicted;
+            if let Some(trace) = &self.trace {
+                trace
+                    .evicted_frames
+                    .fetch_add(evicted as u32, Ordering::Relaxed);
+            }
             queue.pop_front();
         }
         if samples.len() <= allowed {
@@ -89,6 +178,11 @@ impl Progress {
                 pcm: samples.into(),
                 used: 0,
             });
+            if let Some(trace) = &self.trace {
+                trace
+                    .queued_frames
+                    .fetch_add(samples.len() as u32, Ordering::Relaxed);
+            }
         }
     }
 
@@ -131,11 +225,15 @@ impl Progress {
                     if block.used < block.pcm.len() {
                         break;
                     }
+                } else if let Some(trace) = &self.trace {
+                    trace
+                        .expired_frames
+                        .fetch_add((block.pcm.len() - block.used) as u32, Ordering::Relaxed);
                 }
                 q.pop_front();
             }
         }
-        completed().unwrap_or_else(|| {
+        let result = completed().unwrap_or_else(|| {
             (
                 ring,
                 status,
@@ -146,10 +244,17 @@ impl Progress {
                     self.rate.load(Ordering::Acquire)
                 },
             )
-        })
+        });
+        if let Some(trace) = &self.trace {
+            trace
+                .copied_frames
+                .fetch_add(result.2 as u32, Ordering::Relaxed);
+        }
+        result
     }
 }
 
+#[cfg(any(test, feature = "native-fixtures"))]
 unsafe extern "C" fn capture(
     ctx: *mut c_void,
     _: u64,
@@ -169,12 +274,15 @@ unsafe extern "C" fn capture(
     }
     count
 }
+#[cfg(any(test, feature = "native-fixtures"))]
 unsafe extern "C" fn digit(_: *mut c_void, _: u32) -> i32 {
     0
 }
+#[cfg(any(test, feature = "native-fixtures"))]
 unsafe extern "C" fn gap(_: *mut c_void, _: u64, count: u32) -> u32 {
     count
 }
+#[cfg(any(test, feature = "native-fixtures"))]
 unsafe extern "C" fn cut(_: *mut c_void) -> i32 {
     0
 }
@@ -340,3 +448,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod gateway_tests;

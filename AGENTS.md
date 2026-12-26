@@ -288,7 +288,7 @@ the serialized runtime owner or an audio callback.
 Never deploy to a node or alter its configuration without explicit approval.
 Do not add features or requirements that the user has not requested.
 
-Configuration reload and module unload/load must work without restarting
-Asterisk. Preserve this requirement until a concrete technical limitation makes
-it impractical; discuss that limitation with the user before relaxing it. Test
-reload and cleanup while the same Asterisk process remains running.
+Standalone is the only supported controller host. Test configuration reload
+and cleanup in the running station. A failed reload must preserve the active
+configuration. Retain AllStarLink and EchoLink protocol checks. The retired
+Asterisk module is outside the controller release gate.

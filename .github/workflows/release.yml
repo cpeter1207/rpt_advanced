@@ -9,10 +9,10 @@ permissions:
   packages: write
 jobs:
   release:
-    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/release.yml@main
+    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/release.yml@14cdf5db2ec7e80416aa980018beca5dc6ee4b6c
     secrets:
       APT_INDEX_DISPATCH_TOKEN: ${{ secrets.APT_INDEX_DISPATCH_TOKEN }}
-      IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
+      # This source/package release intentionally does not dispatch an SD image build.
     with:
       code_ref: ${{ github.sha }}
       tag: ${{ github.ref_name }}

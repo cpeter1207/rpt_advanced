@@ -65,6 +65,7 @@ fn echolink_defaults_are_disabled_and_have_no_identity_or_secrets() {
         (value.heartbeat_interval_ms, value.heartbeat_timeout_ms),
         (10000, 100000)
     );
+    assert_eq!(value.receive_silence_timeout_ms, 500);
     assert_eq!((value.receive_gain_db, value.transmit_gain_db), (0.0, 0.0));
     assert!(value.secrets_file.is_none());
 }
@@ -167,7 +168,8 @@ fn echolink_metadata_modes_and_proxy_settings_are_typed() {
         "frequency_mhz":146.94,"tone_hz":114.8,"power_w":25,"antenna_height_m":15,"antenna_gain_db":3,"antenna_direction_deg":180,
         "transport":"proxy","telemetry":"on","announcement":"both","telemetry_dynamic":false,
         "allow":["N0*","*TEST*"],"deny":["N0BAD-L"],"timing":{"directory_timeout_ms":12000,"registration_refresh_ms":300001,
-        "directory_refresh_ms":240001,"directory_retry_ms":20001,"directory_freshness_ms":900001,"connect_timeout_ms":31000}}),
+        "directory_refresh_ms":240001,"directory_retry_ms":20001,"directory_freshness_ms":900001,
+        "connect_timeout_ms":31000,"receive_silence_timeout_ms":680}}),
         json!({"host":"proxy.example.invalid","port":8101}),
     );
     assert!(warnings.is_empty());
@@ -200,6 +202,7 @@ fn echolink_metadata_modes_and_proxy_settings_are_typed() {
     assert_eq!(value.directory_retry_ms, 20001);
     assert_eq!(value.directory_freshness_ms, 900001);
     assert_eq!(value.connect_timeout_ms, 31000);
+    assert_eq!(value.receive_silence_timeout_ms, 680);
     assert!(value.secrets_file.is_none());
 }
 #[test]

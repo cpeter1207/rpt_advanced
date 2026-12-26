@@ -3,15 +3,14 @@
 The Rust product is tested through Cargo. `make check` runs the workspace tests;
 `make rust-check` adds Rustfmt, Clippy, and Rustdoc with warnings denied; and
 `make rust-coverage` produces the Debian 13 amd64 production coverage report.
-`make ci` is the conventional complete local gate. It also runs the narrow C
-shim/header checks, packaging, staged installation, and isolated Asterisk
-integration. No retired C controller suite is part of the product gate.
+`make ci` is the conventional complete local gate. It also runs public
+SDK/header checks, packaging, staged installation, and isolated standalone
+integration.
 
-Run `make ci` in the Debian 13 ASL3 development environment. The test-only
+Run `make ci` in the Debian 13 development environment. The test-only
 radio does not access USB devices and is not an installed artifact. The gate
 checks Rust controller policy, channel/codec ownership, 48 kHz radio transport,
-media preparation, bounded Asterisk taskprocessor execution, staged package
-contents, and isolated Asterisk lifecycle behavior. Link tests cover
+media preparation, staged package contents, and isolated standalone lifecycle behavior. Link tests cover
 decoded-rate ingress, persistent egress conversion, queued IAX control,
 generation replacement, mix-minus, and generated-program routing.
 
@@ -21,9 +20,9 @@ or establish radio-hardware behavior. A release uses the already validated main
 revision and performs only release-artifact checks.
 
 The focused component checks are `cargo test -p rpt-advanced-core --test link`,
-`cargo test -p rptadv-asterisk-adapter`,
+`cargo test -p rpt-advanced-standalone`,
 `cargo test -p rptadv-file-adapter -p rptadv-speech-adapter`, and
-`cargo test -p rptadv-control-asterisk-adapter`. The Asterisk adapter loads the
+`cargo test -p rptadv-control-standalone-adapter`. Standalone loads the
 released `librate_adjusting_pcm_ring3.so.3` and
 `librptadv_samplerate_adapter.so.2`; install their matching development packages
 before building. File tests use FFmpeg; speech tests compile a local Piper fixture
@@ -40,39 +39,17 @@ between the same earlier and later audio through resampling and ring PLC.
 Install the dependency versions listed in [installation](install.md); an older
 same-SONAME provider is insufficient for these descriptor extensions.
 
-## Prebuilt test images
+## Native integration
 
-Public images are available for Debian 13, with native amd64 and arm64 variants:
-
-| Image under `ghcr.io/cpeter1207/` | Purpose |
-| --- | --- |
-| `rpt-advanced-test-asl3-debian13` | Clean Debian 13 ASL3 installation |
-| `rpt-advanced-test-installed-debian13` | Debian 13 with the tested module and integration fixture |
-
-Tags are the full production commit hash and `latest`. Use the commit tag for
-reproducible tests. The installed image derives from its clean ASL3 image and
-tests the installed module, not a replacement compiled at container startup.
-Its default command runs the isolated Asterisk audio and reload tests:
-
-```sh
-docker run --rm --label rpt_advanced.test=true \
-  ghcr.io/cpeter1207/rpt-advanced-test-installed-debian13:latest
-```
-
-No USB device, host network, or privileged access is needed. Use the host's
-native architecture; the CI matrix uses native runners, not QEMU. Publication
-requires the production quality gate and clean/installed checks on both supported
-platforms before creating multiarch tags. The fixture is only in the test image;
-`make install` does not install it.
-
-Synthetic-radio results do not establish USB hardware performance, radio
-deviation, or on-air audio quality. Those require separately approved hardware
-testing. No test command here activates the module on a running radio node.
+Run `make integration` to exercise the standalone source-built station and its
+staged providers with synthetic radio, without network or radio hardware. The
+CI matrix uses native Debian 13 amd64 and arm64. Historical Asterisk test
+images are not gates for new releases. Synthetic results do not establish
+USB radio performance, deviation, or on-air audio quality.
 
 ## EchoLink checks
 
 Use the clients and direct or Proxy service you plan to use on the air.
-Repeat these checks for each controller host you will run.
 
 1. Check local receive audio, transmit audio, PTT release, the station ID, and
    `*722` time speech with links disconnected.
@@ -180,8 +157,8 @@ or service monitor to observe transmitted audio and transmitter release.
    scheduling stalls.
 9. Reload invalid configuration while active and verify the old settings still
    operate. Restore valid configuration and reload; allow for the documented
-   media-preparation pause. Unload normally and verify PTT drops and the radio
-   channel closes. Load again without restarting Asterisk and repeat reception.
+   media-preparation pause. Stop standalone normally and verify PTT drops and the radio closes.
+   Start it again and repeat reception.
 10. If multiple radios are available, configure independent nodes and scoped ID
    and announcement overrides. Verify audio, PTT, IDs, and announcements stay on
    their assigned radios while flat defaults still apply to settings not overridden.
@@ -190,7 +167,7 @@ or service monitor to observe transmitted audio and transmitter release.
    local-monitor, permanent-link recovery, disconnect-all/reconnect-all, remote
    `*4<node>` command mode with direct and relayed destinations, local `#` exit,
    allow/deny rejection, and the `*70`, `*72`, and `*73` status replies. Confirm
-   that an Asterisk restart
+   that a standalone restart
    removes runtime-created links and reissues configuration-owned permanent
    links according to the current replacement window. Treat the CLI/log
    topology as best-effort: it can be incomplete or stale, and `R000000` means

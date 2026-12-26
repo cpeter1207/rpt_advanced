@@ -1375,6 +1375,16 @@ fn peer_preparation_reserves_one_maximum_callback_and_producer_write() {
     }
 }
 
+impl InboundObserver {
+    // Observe the same accepted prefix and finish token after the graph takes the consumer.
+    pub(crate) fn test_finite_prefix(&self) -> (u64, u64, FinishState) {
+        let token = self.0.finite.load(Ordering::Acquire);
+        assert_ne!(token, 0);
+        let accepted = self.0.writer_frame.load(Ordering::Relaxed);
+        (accepted, token, self.0.finish_status(token).unwrap())
+    }
+}
+
 #[test]
 fn ingress_cursor_counts_only_the_native_accepted_prefix() {
     let samples = [0.25; 160];
@@ -1899,10 +1909,41 @@ fn malformed_ring_tables_and_failed_operations_never_publish_or_retain_invalid_a
         assert!(producer.observer().observe().is_err());
         assert_eq!(producer.output_delay_samples(), Err(RingError));
         assert_eq!(consumer.reset(), Err(RingError));
-        let (mut producer, consumer) = InboundRing::open(8000, InboundPolicy::Peer).unwrap();
+        let (mut producer, consumer) = InboundRing::open(8000, InboundPolicy::Phone).unwrap();
         assert_eq!(producer.write(&[]), Ok(0));
         assert_eq!(producer.finish(), Err(RingError));
         assert_eq!(PeerInput::available(&consumer), 0);
+    }
+}
+
+#[test]
+fn ordinary_peer_finishes_below_startup_and_accepts_one_fresh_next_burst() {
+    let (mut producer, mut consumer) = InboundRing::open(8000, InboundPolicy::Peer).unwrap();
+    let mut prior = 0;
+    for amplitude in [0.5, -0.5] {
+        // 64 ms of source audio is below the Peer ring's startup reserve.
+        assert_eq!(producer.write(&[amplitude; 512]), Ok(512));
+        let mut output = [1.0; 960];
+        assert_eq!(consumer.render(&mut output), Ok(0));
+        assert_eq!(output, [0.0; 960]);
+
+        let token = producer
+            .finish()
+            .expect("ordinary Peer ring supports finite finish");
+        assert!(token > prior);
+        assert_eq!(producer.finish_status(token), Ok(FinishState::Pending));
+        let mut heard = false;
+        for _ in 0..10 {
+            consumer.render(&mut output).unwrap();
+            heard |= output.iter().any(|sample| sample * amplitude > 0.05);
+            if producer.finish_status(token) == Ok(FinishState::Drained) {
+                break;
+            }
+        }
+        assert!(heard, "the accepted finite prefix must reach the renderer");
+        assert_eq!(producer.finish_status(token), Ok(FinishState::Drained));
+        assert_eq!(producer.observer().observe().unwrap().missing_samples, 0);
+        prior = token;
     }
 }
 
@@ -2583,5 +2624,42 @@ fn producer_headroom_preserves_float_input_and_retries_original_pcm() {
                 assert_eq!(FIRST.get().to_bits(), encoded_pcm[i].to_bits());
             }
         }
+    }
+}
+
+#[test]
+fn admitted_tail_rejects_non_original_provenance_even_with_a_native_real_count() {
+    let original = ffi::RPCR3_TIMED_REAL | ffi::RPCR3_TIMED_POSITION_VALID;
+    for reason in [
+        ffi::RPCR3_TIMED_GAP,
+        ffi::RPCR3_TIMED_PLC,
+        ffi::RPCR3_TIMED_ZERO_EXTENSION,
+    ] {
+        let (mut writer, mut reader) = progress_timing_endpoints(original | reason, 1);
+        assert_eq!(writer.write_tagged(&[0.25; 2], 1, 0, &[]), Ok(2));
+        writer.finish().unwrap();
+        let mut pcm = [1.0; 2];
+        assert_eq!(reader.render_admitted_tail(&mut pcm), Some(1));
+        assert_eq!(reader.test_timed_native_real_count(), 2);
+        assert_eq!(pcm[0], 0.0);
+        assert!(pcm[1] > 0.1);
+    }
+}
+
+pub(crate) fn failed_peer_finish_endpoints(
+    reject_token: bool,
+) -> (InboundProducer, InboundConsumer) {
+    // SAFETY: retain real 48 kHz Peer ownership and PCM; change only the
+    // released descriptor's finish or receipt error for this receiver.
+    unsafe {
+        let mut api = *ffi::rpcr3_descriptor();
+        if reject_token {
+            PUSH_SCRIPT.with(|mode| mode.set(0));
+            api.ring_producer_finish = Some(rejected_finish);
+        } else {
+            PUSH_SCRIPT.with(|mode| mode.set(3));
+            api.ring_finish_status = Some(scripted_finish_status);
+        }
+        InboundRing::from_descriptor(48000, InboundPolicy::Peer, Box::leak(Box::new(api))).unwrap()
     }
 }

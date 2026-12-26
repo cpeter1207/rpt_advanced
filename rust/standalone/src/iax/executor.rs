@@ -184,6 +184,7 @@ impl Executor {
     ///
     /// # Safety
     /// Server belongs to this protocol DSO and is not being used concurrently.
+    #[cfg(test)]
     pub(crate) unsafe fn enable_server(&self, server: *mut c_void) -> Result<(), Error> {
         if unsafe { self.api.server_enable.unwrap()(self.runtime.as_ptr(), server) } == 0 {
             Ok(())

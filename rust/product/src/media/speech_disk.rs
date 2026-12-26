@@ -2,7 +2,6 @@
 
 use super::speech::Clip;
 use crate::voice_storage::{decode_cache, encode_cache, read_at_file_size};
-use rpt_advanced_core::config::resources::profiles::public_messages::telemetry::DEFAULT_SPEECH_VOICE;
 use rptadv_peer_support::working_files::immutable::artifact_sha256;
 use std::{
     env, fs,
@@ -10,7 +9,7 @@ use std::{
     io::{self, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     time::SystemTime,
@@ -23,17 +22,6 @@ const MAX_SOURCE_SAMPLES: usize = 256 * 1024;
 const MAX_DECODED_SAMPLES: usize = MAX_SOURCE_SAMPLES * 6;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2048;
-const WORKER: &str = match option_env!("RPTADV_SHERPA_WORKER_PATH") {
-    Some(path) => path,
-    None if cfg!(target_arch = "aarch64") => {
-        "/usr/lib/aarch64-linux-gnu/rpt_advanced/sherpa/sherpa-speech"
-    }
-    None if cfg!(target_arch = "x86_64") => {
-        "/usr/lib/x86_64-linux-gnu/rpt_advanced/sherpa/sherpa-speech"
-    }
-    None => "/usr/libexec/rpt-advanced/sherpa-speech",
-};
-
 /// Best-effort storage in a directory reserved for regenerable speech audio.
 pub(super) struct DiskCache {
     root: PathBuf,
@@ -41,47 +29,13 @@ pub(super) struct DiskCache {
 
 impl DiskCache {
     /// Select the directory without touching the filesystem.
+    #[cfg(test)]
     pub(super) fn new(root: PathBuf) -> Self {
         Self { root }
     }
 
-    /// Capture the local model and inputs which can change its generated PCM.
     pub(super) fn voice_key(model: &Path) -> [u8; 32] {
-        // Match the Sherpa provider's search rules for configured bare model names.
-        let installed = (model.components().count() == 1 && !model.is_file())
-            .then(|| {
-                [
-                    "/opt/rpt-advanced-tts/voices",
-                    "/usr/lib/piper-tts/voices",
-                    "/usr/share/piper-voices",
-                ]
-                .into_iter()
-                .map(|root| Path::new(root).join(model))
-                .find(|candidate| candidate.is_file())
-            })
-            .flatten();
-        let model = installed.as_deref().unwrap_or(model);
-        let mut identity = Vec::from(MAGIC.as_slice());
-        stamp_model(&mut identity, model);
-        // An incompatible or missing legacy model can return packaged Amy Low.
-        // Include its identity even when the configured file exists.
-        let fallback = Path::new(DEFAULT_SPEECH_VOICE);
-        if model != fallback {
-            stamp_model(&mut identity, fallback);
-        }
-        let worker = env::var_os("RPTADV_SHERPA_WORKER")
-            .map_or_else(|| PathBuf::from(WORKER), PathBuf::from);
-        stamp_file(&mut identity, &worker);
-        if let Some(parent) = worker.parent() {
-            for name in [
-                "libsherpa-onnx-c-api.so",
-                "libonnxruntime.so",
-                "libpiper_phonemize_core.so",
-            ] {
-                stamp_file(&mut identity, &parent.join("sherpa-runtime").join(name));
-            }
-        }
-        artifact_sha256(&identity)
+        super::voice_identity::voice_key(model)
     }
 
     /// Derive an opaque name from identity, synthesis speed and exact fragment text.
@@ -229,42 +183,6 @@ impl DiskCache {
             }
         }
         Ok(())
-    }
-}
-
-fn stamp_model(identity: &mut Vec<u8>, model: &Path) {
-    stamp_file(identity, model);
-    let mut json = model.as_os_str().to_os_string();
-    json.push(".json");
-    stamp_file(identity, Path::new(&json));
-    if let Some(parent) = model.parent() {
-        for sidecar in ["tokens.txt", "lexicon.txt", "voices.bin"] {
-            stamp_file(identity, &parent.join(sidecar));
-        }
-    }
-}
-
-fn stamp_file(identity: &mut Vec<u8>, path: &Path) {
-    let name = path.as_os_str().as_encoded_bytes();
-    identity.extend_from_slice(&(name.len() as u64).to_le_bytes());
-    identity.extend_from_slice(name);
-    if let Ok(metadata) = fs::metadata(path)
-        && metadata.is_file()
-    {
-        identity.push(1);
-        for stamp in [metadata.dev(), metadata.ino(), metadata.len()] {
-            identity.extend_from_slice(&stamp.to_le_bytes());
-        }
-        for stamp in [
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ] {
-            identity.extend_from_slice(&stamp.to_le_bytes());
-        }
-    } else {
-        identity.push(0);
     }
 }
 
@@ -475,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_start_reuses_the_provisioned_speech_cache() {
+    fn managed_start_selects_the_provisioned_cache_without_a_local_writer() {
         use crate::{fixture, lifecycle::Engine, management::ManagedStore};
         use rpt_advanced_core::{config::resources::candidate::ResourceId, media::SpeechSource};
         use rptadv_peer_support::working_files::{CaptureLimits, WorkingFiles};
@@ -518,6 +436,18 @@ mod tests {
         let record = cache.path(&key);
         let original = fs::read(&record).unwrap();
 
+        use std::os::unix::fs::MetadataExt;
+        let identity = |path: &Path| {
+            let entry = fs::metadata(path).unwrap();
+            (
+                entry.dev(),
+                entry.ino(),
+                entry.len(),
+                entry.ctime(),
+                entry.ctime_nsec(),
+            )
+        };
+        let before = (identity(&root), identity(&record));
         // SAFETY: the fixture and adapter operations tables are static.
         let engine = unsafe {
             Engine::start_management(
@@ -526,15 +456,16 @@ mod tests {
                 fixture::control_descriptor(),
                 rptadv_file_adapter::rptadv_file_adapter_descriptor().cast(),
                 rptadv_speech_adapter::rptadv_speech_adapter_descriptor().cast(),
-                Some(root),
+                Some(root.clone()),
             )
         }
         .unwrap();
-        let media = engine.run(|host| Ok(host.media.clone())).unwrap();
-        let warmed = media.warm_speech(&source, &|| false);
-        drop(media);
+        let selected = engine
+            .run(|host| Ok(host.media.speech_selection.cache_for_test()))
+            .unwrap();
         assert!(engine.stop());
-        assert_eq!(warmed, Ok(()));
+        assert_eq!(selected.as_deref(), Some(root.as_path()));
+        assert_eq!((identity(&root), identity(&record)), before);
         assert_eq!(fs::read(record).unwrap(), original);
     }
 

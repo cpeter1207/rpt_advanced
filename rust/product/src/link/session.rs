@@ -10,9 +10,10 @@ use super::{
     status_audio::{DecodedMeter, PeerMeasurements, PeerReaders},
 };
 use crate::{
-    Error,
+    Error, log_error,
     services::{HostServices, PeerInput, PeerIo, SourceCompletion, SourceInput},
 };
+use rpt_advanced_core::runtime::GenerationWork;
 use rpt_advanced_core::{
     audio::LinkAudioConsumer,
     link::{
@@ -34,6 +35,8 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+type QueuedCommand = (Command, Option<Arc<GenerationWork>>);
 
 /// Work copied by control and executed only by the serialized peer owner.
 pub enum Command {
@@ -166,7 +169,7 @@ pub struct PeerControl {
     can_forward_text: bool,
     text_identity: Arc<TextIdentity>,
     egress: Arc<EgressStatistics>,
-    commands: Producer<Command>,
+    commands: Producer<QueuedCommand>,
     events: Consumer<ReceivedEvent>,
     stop: Arc<AtomicBool>,
     remote_hung_up: Arc<AtomicBool>,
@@ -222,9 +225,18 @@ impl PeerControl {
     }
     /// Queue bounded work, returning the boxed command to the caller when full.
     pub fn send(&mut self, command: Command) -> Result<(), Box<Command>> {
+        self.send_for_station(command, None)
+    }
+    /// Carry the current station permit on the same bounded queue as its redirect.
+    pub(crate) fn send_for_station(
+        &mut self,
+        command: Command,
+        owner: Option<&Arc<GenerationWork>>,
+    ) -> Result<(), Box<Command>> {
+        let owner = owner.filter(|_| self.text_identity.protocol == ProtocolId::EchoLink as u32);
         self.commands
-            .push(command)
-            .map_err(|rtrb::PushError::Full(command)| Box::new(command))?;
+            .push((command, owner.cloned()))
+            .map_err(|rtrb::PushError::Full((command, _))| Box::new(command))?;
         self.wake.notify();
         Ok(())
     }
@@ -383,11 +395,13 @@ pub struct PeerSession {
     deferred_source: Option<(u64, SignalReceipt)>,
     source_completion: SourceCompletion,
     source_dirty: bool,
+    source_terminal: bool,
+    asl_tail_epoch: Option<u64>,
     source: Option<SourceIngress>,
     peer: Peer,
     local: String,
     remote: String,
-    commands: Consumer<Command>,
+    commands: Consumer<QueuedCommand>,
     events: Producer<ReceivedEvent>,
     pending_remote_unkey: Option<SignalReceipt>,
     stop: Arc<AtomicBool>,
@@ -398,6 +412,7 @@ pub struct PeerSession {
     query_epoch: Option<u64>,
     replied_newkey: bool,
     radio_control: RadioControlState,
+    asl_radio: AslWatch,
     async_epoch: Option<Instant>,
     last_text_failure_ms: Option<u64>,
     #[cfg(test)]
@@ -444,8 +459,100 @@ const MAX_ASYNC_READS_PER_STEP: usize = 64;
 
 /// The sole partly admitted event; later host events must wait behind it.
 enum PendingInput {
-    Audio { next: usize, len: usize, epoch: u64 },
+    Audio {
+        next: usize,
+        len: usize,
+        epoch: u64,
+        asl: Option<AslPcm>,
+    },
     Gap(u64),
+}
+
+const ASL_SILENCE_NS: u64 = 1_000_000_000;
+type AslObservation = crate::abi::rptadv_asl_radio_ingress_v1;
+
+#[derive(Clone, Copy)]
+struct AslPcm {
+    serial: u64,
+    born: u64,
+    expires: u64,
+}
+
+impl AslPcm {
+    fn current(self, observation: AslObservation) -> bool {
+        observation.release_serial == self.serial
+            && observation.key_serial == self.serial
+            && observation.voice_serial == self.serial
+            && observation.now_ns < self.expires
+            && observation.now_ns < self.born.saturating_add(ASL_SILENCE_NS)
+    }
+}
+
+#[derive(Default)]
+struct AslWatch {
+    enabled: bool,
+    serial: Option<u64>,
+    cutoff: u64,
+    end: u64,
+    last_born: u64,
+    deadline: u64,
+}
+
+impl AslWatch {
+    // A new verified release always wins, including with a positive key and
+    // already queued PCM in the same station control snapshot.
+    fn observe(&mut self, snapshot: AslObservation) -> bool {
+        if self.serial != Some(snapshot.release_serial) {
+            if self.serial.is_some() || snapshot.release_serial != 0 {
+                self.cutoff = self.cutoff.max(snapshot.now_ns);
+            }
+            self.serial = Some(snapshot.release_serial);
+            self.deadline = 0;
+            return true;
+        }
+        if self.deadline != 0
+            && (snapshot.key_serial != snapshot.release_serial
+                || snapshot.voice_serial != snapshot.release_serial
+                || snapshot.now_ns >= self.deadline)
+        {
+            self.deadline = 0;
+            return true;
+        }
+        false
+    }
+
+    fn admit(&mut self, snapshot: AslObservation, frames: usize) -> Option<AslPcm> {
+        let end = snapshot.pcm_position.checked_add(snapshot.pcm_frames)?;
+        let pcm = AslPcm {
+            serial: snapshot.release_serial,
+            born: snapshot.pcm_born_ns,
+            expires: snapshot.pcm_expires,
+        };
+        if self.serial != Some(pcm.serial)
+            || frames == 0
+            || snapshot.pcm_frames != frames as u64
+            || snapshot.pcm_position < self.end
+            || end > snapshot.tagged_through
+            || pcm.born <= self.cutoff
+            || pcm.born > snapshot.now_ns
+            || !pcm.current(snapshot)
+        {
+            return None;
+        }
+        self.end = end;
+        Some(pcm)
+    }
+
+    fn accepted(&mut self, pcm: AslPcm) -> Option<u64> {
+        // Split packets keep their original birth. A retained suffix or a
+        // repeated observation cannot stretch its previously armed deadline.
+        if pcm.born <= self.last_born {
+            return None;
+        }
+        self.last_born = pcm.born;
+        self.deadline = pcm.born.saturating_add(ASL_SILENCE_NS);
+        Some(self.deadline)
+    }
 }
 
 /// Pending operations are bounded independently of established peer count.
@@ -819,6 +926,8 @@ impl PeerSession {
                 deferred_source: None,
                 source_completion: SourceCompletion::Pending,
                 source_dirty: false,
+                source_terminal: false,
+                asl_tail_epoch: None,
                 source: if source {
                     Some(SourceIngress::new(dtmf_muting)?)
                 } else {
@@ -842,6 +951,7 @@ impl PeerSession {
                 } else {
                     RadioControlState::Negotiating(None)
                 },
+                asl_radio: AslWatch::default(),
                 async_epoch: None,
                 last_text_failure_ms: None,
                 #[cfg(test)]
@@ -947,9 +1057,150 @@ impl PeerSession {
         }
         Ok(())
     }
-    fn flush_pending_input(&mut self, now_ms: u64) -> Result<(), Error> {
+    // The native receive ring owns the finite playout boundary. A single
+    // already validated local suffix may join it; later transport reads may not.
+    fn begin_asl_tail(&mut self, serial: Option<u64>, now_ns: u64, terminal: bool) {
+        let epoch = self.inbound.signals().receive_epoch();
+        self.asl_tail_epoch = Some(epoch);
+        self.source_terminal = terminal;
+        self.asl_radio.deadline = 0;
+        self.asl_radio.cutoff = self.asl_radio.cutoff.max(now_ns);
+        if !matches!(self.pending_input, Some(PendingInput::Audio {
+            epoch: queued_epoch,
+            asl: Some(pcm),
+            ..
+        }) if queued_epoch == epoch && Some(pcm.serial) == serial)
+        {
+            self.pending_input = None;
+        }
+    }
+
+    fn poll_asl_tail(&mut self, now_ms: u64) -> Result<(), Error> {
+        let epoch = self.asl_tail_epoch.ok_or(Error::Operation)?;
+        if epoch & 1 != 0 || self.inbound.signals().receive_epoch() != epoch {
+            self.pending_input = None;
+        }
+        if let Some(PendingInput::Audio { next, len, .. }) = self.pending_input.as_mut() {
+            let samples = &self.pending_pcm[*next..*len];
+            let accepted = self
+                .inbound
+                .write_received(samples, epoch)
+                .map_err(|_| Error::Write)?;
+            self.decoded_meter.accept(
+                self.ingress_graph_generation.load(Ordering::Relaxed),
+                self.text_identity.connection,
+                None,
+                now_ms,
+                &samples[..accepted],
+            );
+            *next += accepted;
+            if *next != *len {
+                return self.io.set_deadline(10_000_000);
+            }
+            self.pending_input = None;
+        }
+        let token = match self.source_finish {
+            Some(token) => token,
+            None => {
+                let token = self.inbound.finish().map_err(|_| Error::Write)?;
+                self.source_finish = Some(token);
+                token
+            }
+        };
+        match self
+            .inbound
+            .finish_status(token)
+            .map_err(|_| Error::Write)?
+        {
+            FinishState::Pending => self.io.set_deadline(10_000_000),
+            FinishState::Drained | FinishState::Cancelled => {
+                self.source_finish = None;
+                self.asl_tail_epoch = None;
+                self.inbound.signals().set_asl_watchdog(Some(0));
+                self.inbound.signals().set_radio_keyed(false);
+                if self.source_terminal {
+                    Err(Error::RemoteHangup)
+                } else {
+                    Ok(())
+                }
+            }
+            FinishState::Failed => Err(Error::Write),
+        }
+    }
+
+    fn sync_asl_radio(&mut self) -> Result<Option<AslObservation>, Error> {
+        let snapshot = match self.io.asl_radio_ingress() {
+            Ok(snapshot) => snapshot,
+            Err(Error::RemoteHangup) if self.asl_radio.enabled && self.asl_radio.deadline != 0 => {
+                self.begin_asl_tail(self.asl_radio.serial, u64::MAX, true);
+                return Ok(None);
+            }
+            Err(error) => {
+                self.pending_input = None;
+                self.inbound.signals().end();
+                return Err(error);
+            }
+        };
+        let active = snapshot.is_some() && matches!(self.radio_control, RadioControlState::Allowed);
+        if !active {
+            if self.asl_radio.enabled {
+                self.pending_input = None;
+                self.inbound.signals().set_asl_watchdog(None);
+                self.inbound.signals().set_asl_receive_fenced(false);
+                self.asl_radio = AslWatch::default();
+            }
+            return Ok(None);
+        }
+        let snapshot = snapshot.expect("active ASL watchdog has a bound snapshot");
+        if self
+            .asl_radio
+            .serial
+            .is_some_and(|serial| snapshot.release_serial < serial)
+        {
+            self.pending_input = None;
+            self.inbound.signals().end();
+            return Err(Error::InvalidFrame);
+        }
+        if !self.asl_radio.enabled {
+            self.asl_radio.enabled = true;
+            self.inbound.signals().prepare_asl_receive_fence();
+            self.inbound.signals().set_asl_watchdog(Some(0));
+            self.inbound.signals().set_asl_receive_fenced(true);
+            self.pending_input = None;
+        }
+        let previous_serial = self.asl_radio.serial;
+        let had_accepted_audio = self.asl_radio.deadline != 0;
+        if self.asl_radio.observe(snapshot) {
+            if had_accepted_audio && self.inbound.signals().receive_epoch() & 1 == 0 {
+                self.begin_asl_tail(previous_serial, snapshot.now_ns, false);
+                return Ok(None);
+            }
+            self.inbound.signals().set_asl_receive_fenced(true);
+            self.inbound.signals().set_asl_watchdog(Some(0));
+            self.pending_input = None;
+        }
+        Ok(Some(snapshot))
+    }
+
+    fn flush_pending_input(
+        &mut self,
+        now_ms: u64,
+        snapshot: Option<AslObservation>,
+    ) -> Result<(), Error> {
+        if let Some(PendingInput::Audio { asl: Some(pcm), .. }) = self.pending_input
+            && !snapshot.is_some_and(|observation| pcm.current(observation))
+        {
+            self.pending_input = None;
+            return Ok(());
+        }
+        let mut accepted_radio = None;
         let finished = match self.pending_input.as_mut() {
-            Some(PendingInput::Audio { next, len, epoch }) => {
+            Some(PendingInput::Audio {
+                next,
+                len,
+                epoch,
+                asl,
+            }) => {
                 let pending = &self.pending_pcm[*next..*len];
                 let accepted = self
                     .inbound
@@ -963,6 +1214,9 @@ impl PeerSession {
                     &pending[..accepted],
                 );
                 *next += accepted;
+                if accepted != 0 {
+                    accepted_radio = *asl;
+                }
                 *next == *len
             }
             Some(PendingInput::Gap(remaining)) => {
@@ -973,11 +1227,65 @@ impl PeerSession {
             }
             None => return Ok(()),
         };
+        if let Some(pcm) = accepted_radio
+            && let Some(deadline) = self.asl_radio.accepted(pcm)
+        {
+            self.inbound.signals().set_asl_watchdog(Some(deadline));
+        }
         if finished {
             self.pending_input = None;
         }
         Ok(())
     }
+    fn start_source_finish(&mut self, now_ms: u64, receipt: &SignalReceipt) -> Result<bool, Error> {
+        if self.source_finish.is_some() {
+            return Ok(true);
+        }
+        let source = self.source.as_mut().ok_or(Error::Operation)?;
+        let mut overflow = false;
+        if !source.finish(&mut self.inbound, |digit| {
+            self.peer.digit(digit, now_ms);
+            overflow |= self
+                .events
+                .push(ReceivedEvent::Digit(digit, receipt.clone()))
+                .is_err();
+        })? {
+            return Ok(false);
+        }
+        if overflow {
+            return Err(Error::Write);
+        }
+        if self.peer.finish_digits() {
+            self.event(ReceivedEvent::LegacyDigitBoundary)?;
+        }
+        self.source_finish = Some(self.inbound.finish().map_err(|_| Error::Write)?);
+        Ok(true)
+    }
+
+    // The disconnected network owner cannot supply any more data. Only
+    // the station's finite converter token may keep the accepted tail alive.
+    fn poll_source_terminal(&mut self, now_ms: u64) -> Result<(), Error> {
+        if !self.source_dirty && self.source_finish.is_none() {
+            return Err(Error::Hangup);
+        }
+        if self.source_finish.is_none() {
+            let receipt = self.signal_receipt(now_ms);
+            if !self.start_source_finish(now_ms, &receipt)? {
+                return self.io.set_deadline(10_000_000);
+            }
+        }
+        let token = self.source_finish.ok_or(Error::Write)?;
+        match self
+            .inbound
+            .finish_status(token)
+            .map_err(|_| Error::Write)?
+        {
+            FinishState::Pending => self.io.set_deadline(10_000_000),
+            FinishState::Drained | FinishState::Cancelled => Err(Error::Hangup),
+            FinishState::Failed => Err(Error::Write),
+        }
+    }
+
     // Echo retains rejected prefixes. Only the exact ring token can release the
     // selected talker; provider/jitter completion alone is not audible completion.
     fn read_source(&mut self, now_ms: u64) -> Result<bool, Error> {
@@ -1122,6 +1430,10 @@ impl PeerSession {
                 source.reset()?;
             }
             self.source_dirty |= accepted;
+            if result.closed {
+                self.source_terminal = true;
+                return Ok(true);
+            }
             if let Some(keyed) = result.activity {
                 if !keyed && self.inbound.signals().radio_keyed() {
                     self.pending_remote_unkey = Some(receipt.clone());
@@ -1136,29 +1448,8 @@ impl PeerSession {
             if !flush_remote_unkey(&mut self.events, &mut self.pending_remote_unkey) {
                 return Ok(true);
             }
-            if result.closed {
-                return Err(Error::Hangup);
-            }
             if result.finish_pending {
-                if self.source_finish.is_none() {
-                    let mut overflow = false;
-                    if !source.finish(&mut self.inbound, |digit| {
-                        self.peer.digit(digit, now_ms);
-                        overflow |= self
-                            .events
-                            .push(ReceivedEvent::Digit(digit, receipt.clone()))
-                            .is_err();
-                    })? {
-                        return Ok(true);
-                    }
-                    if overflow {
-                        return Err(Error::Write);
-                    }
-                    if self.peer.finish_digits() {
-                        self.event(ReceivedEvent::LegacyDigitBoundary)?;
-                    }
-                    self.source_finish = Some(self.inbound.finish().map_err(|_| Error::Write)?);
-                }
+                self.start_source_finish(now_ms, &receipt)?;
                 return Ok(true);
             }
             if result.progress == 2 {
@@ -1179,7 +1470,18 @@ impl PeerSession {
                 *owner = Some(thread::current().id());
             }
         }
-        let result = self.step_inner(now_ms);
+        let result = match self.step_inner(now_ms) {
+            Err(Error::RemoteHangup | Error::Hangup)
+                if !self.stop.load(Ordering::Acquire)
+                    && self.asl_radio.enabled
+                    && self.asl_radio.deadline != 0
+                    && !self.inbound.signals().ended() =>
+            {
+                self.begin_asl_tail(self.asl_radio.serial, u64::MAX, true);
+                self.poll_asl_tail(now_ms)
+            }
+            result => result,
+        };
         if let Some(observation) = self.io.observe() {
             // Capture the first failing turn before fail()/stop retires the
             // protocol owner. Requested stops remain non-error terminations.
@@ -1202,6 +1504,12 @@ impl PeerSession {
         if self.stop.load(Ordering::Acquire) {
             return Err(Error::Hangup);
         }
+        if self.asl_tail_epoch.is_some() {
+            return self.poll_asl_tail(now_ms);
+        }
+        if self.source_terminal {
+            return self.poll_source_terminal(now_ms);
+        }
         if let RadioControlState::Negotiating(deadline) = self.radio_control {
             let deadline = deadline
                 .unwrap_or_else(|| now_ms.saturating_add(RADIO_CONTROL_NEGOTIATION_TIMEOUT_MS));
@@ -1211,8 +1519,12 @@ impl PeerSession {
                 RadioControlState::Negotiating(Some(deadline))
             };
         }
+        self.sync_asl_radio()?;
+        if self.asl_tail_epoch.is_some() {
+            return self.poll_asl_tail(now_ms);
+        }
         for _ in 0..64 {
-            let Ok(command) = self.commands.pop() else {
+            let Ok((command, station)) = self.commands.pop() else {
                 break;
             };
             match command {
@@ -1260,7 +1572,13 @@ impl PeerSession {
                     self.decoded_meter.discontinuity();
                     self.inbound = inbound;
                     self.pending_input = None;
-                    self.outbound.redirect(outbound)?;
+                    if self.asl_radio.enabled {
+                        self.asl_radio.deadline = 0;
+                        self.inbound.signals().prepare_asl_receive_fence();
+                        self.inbound.signals().set_asl_watchdog(Some(0));
+                        self.inbound.signals().set_asl_receive_fenced(true);
+                    }
+                    self.outbound.redirect(outbound, station)?;
                     self.ingress_graph_generation
                         .store(ingress_graph_generation, Ordering::Release);
                     self.peer.activity(false, now_ms);
@@ -1286,6 +1604,9 @@ impl PeerSession {
         } else {
             false
         };
+        if self.source_terminal {
+            return self.poll_source_terminal(now_ms);
+        }
         let read_budget = if self.io.async_owner().is_some() {
             MAX_ASYNC_READS_PER_STEP
         } else {
@@ -1296,15 +1617,20 @@ impl PeerSession {
         } else {
             read_budget
         } {
+            let radio_snapshot = self.sync_asl_radio()?;
+            if self.asl_tail_epoch.is_some() {
+                return self.poll_asl_tail(now_ms);
+            }
             if !flush_remote_unkey(&mut self.events, &mut self.pending_remote_unkey) {
                 break;
             }
-            self.flush_pending_input(now_ms)?;
+            self.flush_pending_input(now_ms, radio_snapshot)?;
             if self.pending_input.is_some() || !self.io.ready()? {
                 break;
             }
             let mut event = None;
             let mut radio_keyed = None;
+            let mut authoritative_pcm = None;
             let mut admission_error = None;
             let radio_control_allowed = matches!(
                 self.radio_control,
@@ -1323,6 +1649,9 @@ impl PeerSession {
                 PeerInput::Audio(samples) => {
                     if samples.len() > MAX_PEER_INPUT_SAMPLES {
                         admission_error = Some(Error::InvalidFrame);
+                    } else if radio_snapshot.is_some() {
+                        pending_pcm[..samples.len()].copy_from_slice(samples);
+                        authoritative_pcm = Some(samples.len());
                     } else {
                         match inbound.write_received(samples, receive_epoch) {
                             Ok(accepted) => {
@@ -1339,6 +1668,7 @@ impl PeerSession {
                                         epoch: receive_epoch,
                                         next: accepted,
                                         len: samples.len(),
+                                        asl: None,
                                     });
                                 }
                             }
@@ -1348,6 +1678,9 @@ impl PeerSession {
                 }
                 PeerInput::Gap(samples) => {
                     meter.discontinuity();
+                    if radio_snapshot.is_some() {
+                        return;
+                    }
                     let chunk = samples.min(MAX_PEER_INPUT_SAMPLES) as u64;
                     match inbound.gap(chunk) {
                         Ok(accepted) => {
@@ -1365,8 +1698,25 @@ impl PeerSession {
             if let Some(error) = admission_error {
                 return Err(error);
             }
+            if let Some(len) = authoritative_pcm
+                && let Some(snapshot) = self.sync_asl_radio()?
+                && let Some(pcm) = self.asl_radio.admit(snapshot, len)
+            {
+                self.inbound.signals().set_asl_receive_fenced(false);
+                let epoch = self.inbound.signals().receive_epoch();
+                self.pending_input = Some(PendingInput::Audio {
+                    next: 0,
+                    len,
+                    epoch,
+                    asl: Some(pcm),
+                });
+                self.flush_pending_input(now_ms, Some(snapshot))?;
+            }
+            if self.asl_tail_epoch.is_some() {
+                return self.poll_asl_tail(now_ms);
+            }
             if let Some(keyed) = radio_keyed {
-                if !keyed || radio_control_allowed {
+                if radio_snapshot.is_none() && (!keyed || radio_control_allowed) {
                     if !keyed && self.inbound.signals().radio_keyed() {
                         self.pending_remote_unkey = Some(receipt.clone());
                     }
@@ -1378,7 +1728,13 @@ impl PeerSession {
                 }
             }
             match event {
-                Some(Event::Text(bytes)) => self.received_text(bytes, receipt)?,
+                Some(Event::Text(bytes)) => {
+                    self.received_text(bytes, receipt)?;
+                    self.sync_asl_radio()?;
+                    if self.asl_tail_epoch.is_some() {
+                        return self.poll_asl_tail(now_ms);
+                    }
+                }
                 Some(Event::Digit(digit)) => {
                     self.peer.digit(digit, now_ms);
                     self.event(ReceivedEvent::Digit(digit, receipt))?;
@@ -1400,7 +1756,11 @@ impl PeerSession {
         let mut after = deadline.map_or(u64::MAX, |deadline| deadline.saturating_sub(now));
         // Space can become available without an activity edge; retry only that
         // backpressure. The media dispatcher wakes ordinary activity changes.
-        if self.pending_input.is_some() || source_wait || self.pending_remote_unkey.is_some() {
+        if self.asl_radio.enabled
+            || self.pending_input.is_some()
+            || source_wait
+            || self.pending_remote_unkey.is_some()
+        {
             after = after.min(10_000_000);
         }
         if self.commands.slots() != 0 {
@@ -1448,18 +1808,6 @@ impl PeerSession {
             log_error(&message);
         }
     }
-}
-
-/// Off-audio metadata only; identities are validated and error names are typed.
-fn log_error(message: &str) {
-    #[cfg(test)]
-    crate::fixture::error_log(3, message);
-    let message = CString::new(message).expect("peer failure text contains no NUL");
-    unsafe extern "C" {
-        fn syslog(priority: std::ffi::c_int, format: *const std::ffi::c_char, ...);
-    }
-    // Constant format, LOG_ERR; no human payload or provider-owned error body.
-    unsafe { syslog(3, c"%s".as_ptr(), message.as_ptr()) };
 }
 
 impl Drop for PeerSession {

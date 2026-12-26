@@ -3,7 +3,7 @@ use super::*;
 use rptadv_private_phone_host::{
     calls::PrivateCall,
     frontend::{self, Frontend},
-    selection::{NativePaths, PhoneHost},
+    selection::PhoneHost,
 };
 struct Adapter;
 unsafe impl Frontend for Adapter {
@@ -35,13 +35,6 @@ impl HostServicesOwner {
         else {
             return;
         };
-        let directory = std::path::Path::new(env!("RPT_ADVANCED_LIBDIR"));
-        let paths = NativePaths {
-            sip: directory.join("librptadv_sip_adapter.so.2"),
-            jitter: directory.join("librptadv_jitter_adapter.so.1"),
-            iax: "librptadviax2.so.2".into(),
-            g711: "librptadv_codec_g711.so.1".into(),
-        };
         let deliver = Arc::new(move |call| {
             frontend::incoming::<Adapter>(
                 call,
@@ -49,7 +42,7 @@ impl HostServicesOwner {
                 |req, raw| unsafe { incoming(req.cast(), raw) },
             )
         });
-        self.context.phone = Some(PhoneHost::new(paths, deliver));
+        self.context.phone = Some(PhoneHost::external(deliver));
         self.descriptor.phone_provider = std::ptr::from_ref(&OPERATIONS).cast();
     }
     pub(crate) fn private_stopped(&self) -> bool {

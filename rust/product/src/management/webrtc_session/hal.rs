@@ -1,7 +1,11 @@
 //! Typed WebRTC request and private HAL representation helpers.
 use super::{Direction, Fault, Id, MAX_CANDIDATE_BYTES, MAX_SDP_BYTES, State, WorkKey, bounded};
 use crate::configuration_private::decode_secret_json_string;
-use crate::management::Api;
+use crate::management::{
+    Api, Observed, Response, Route, StatusCode,
+    access::{Access as AccountAccess, Permission},
+    json_response,
+};
 use rptadv_json::{BorrowedChildren, BorrowedKey, BorrowedValue, decode_borrowed};
 use rptadv_peer_support::sealed_records::SecretBytes;
 use serde::Serialize;
@@ -235,4 +239,55 @@ pub(in crate::management) fn collection_document(api: &Api, port: Id) -> Value {
     let mut links = api.links(&collection(port), SESSIONS);
     links["up"] = api.href(&format!("/status/ports/{port}/"));
     serde_json::json!({"_links": links})
+}
+
+const HAL: &str = "application/hal+json";
+
+pub(super) fn authorize(
+    accounts: &AccountAccess,
+    principal: &rptadv_peer_support::https::BrowserPrincipal,
+    port: Id,
+    direction: Direction,
+) -> Result<(), Fault> {
+    let authority = accounts.browser_authority(principal)?;
+    if authority.permits(Permission::RadioListen, Some(port))
+        && (direction == Direction::ReceiveOnly
+            || authority.permits(Permission::RadioPtt, Some(port)))
+    {
+        Ok(())
+    } else {
+        Err(Fault::Forbidden)
+    }
+}
+pub(super) fn candidates_reply(
+    api: &Api,
+    boot: Id,
+    route: &Route,
+    key: WorkKey,
+    contents: &[Option<super::SecretBytes>],
+) -> Result<Response<Vec<u8>>, Fault> {
+    let mut candidates = Vec::new();
+    candidates
+        .try_reserve_exact(contents.len())
+        .map_err(|_| Fault::Unavailable)?;
+    for (sequence, candidate) in contents.iter().enumerate() {
+        let candidate = candidate.as_ref().map(|value| {
+            std::str::from_utf8(value.expose_bytes()).expect("checked ICE candidate text")
+        });
+        candidates.push(LocalCandidate {
+            sequence,
+            candidate,
+        });
+    }
+    let document = candidate_document(api, boot, key, &candidates);
+    Ok(json_response(StatusCode::OK, &document, Some(route), HAL))
+}
+pub(super) fn active_owner(live: &Observed, port: Id) -> Result<(&str, u64), Fault> {
+    if !live.status_ready {
+        return Err(Fault::Unavailable);
+    }
+    Ok((
+        live.active_revision.as_deref().ok_or(Fault::Unavailable)?,
+        *live.owners.get(&port).ok_or(Fault::Unavailable)?,
+    ))
 }

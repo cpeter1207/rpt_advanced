@@ -2,9 +2,7 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rpt_advanced_core::config::resources::profiles::public_messages::telemetry::DEFAULT_SPEECH_VOICE;
-use rptadv_peer_support::working_files::transaction::{
-    STAGED_VOICE_MODEL, VOICE_DIRECTORY, VOICE_MODEL, VoiceUpload,
-};
+use rptadv_peer_support::working_files::transaction::{VOICE_DIRECTORY, VOICE_MODEL, VoiceUpload};
 use serde::Deserialize;
 use std::{
     fs,
@@ -238,6 +236,16 @@ fn parsed(body: &[u8]) -> Result<Value, Fault> {
     rptadv_json::decode_value(body).map_err(|_| Fault::Malformed)
 }
 
+// Apply the on-disk sidecar bound after encoding. The admitted JSON can be
+// more compact than its serialized form.
+fn model_config_bytes(config: &Value) -> Result<Vec<u8>, Fault> {
+    let bytes = serde_json::to_vec(config).map_err(|_| Fault::Invalid)?;
+    if bytes.len() as u64 > METADATA_BYTES {
+        return Err(Fault::TooLarge);
+    }
+    Ok(bytes)
+}
+
 fn chunk(req: &AdmittedRequest) -> Result<(u64, Vec<u8>), Fault> {
     let body = parsed(req.body.as_bytes())?;
     let (offset, data) = if req.method == Method::PATCH {
@@ -304,6 +312,8 @@ impl VoiceRequests {
             .name("rpt-speech-voices".into())
             .spawn(move || {
                 while let Ok(req) = receive.recv() {
+                    #[cfg(test)]
+                    backend.runtime.voice_request_wait(false, &backend.stopping);
                     if backend.stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
@@ -342,6 +352,60 @@ impl Drop for VoiceRequests {
     }
 }
 
+/// The dedicated voice request thread waits for a status only. No model path,
+/// speech request, playback origin or local provider is needed by Product.
+pub(super) fn verify_draft(
+    model: &fs::File,
+    config: &fs::File,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), Fault> {
+    if cancelled() {
+        return Err(Fault::Unavailable);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (model, config);
+        Err(Fault::Unavailable)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .map_err(|_| Fault::Unavailable)?;
+        let work = rptadv_media_ipc::probe_speech_upload(
+            Path::new(crate::media::speech_control::ENDPOINT),
+            model.try_clone().map_err(|_| Fault::Unavailable)?,
+            config.try_clone().map_err(|_| Fault::Unavailable)?,
+            Duration::from_secs(45),
+        );
+        runtime.block_on(trial_result(work, cancelled))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn trial_result(
+    work: impl std::future::Future<Output = std::io::Result<rptadv_media_ipc::SpeechProbeStatus>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), Fault> {
+    use rptadv_media_ipc::SpeechProbeStatus;
+    tokio::pin!(work);
+    while !cancelled() {
+        tokio::select! {
+            result = &mut work => return match result {
+                _ if cancelled() => Err(Fault::Unavailable),
+                Ok(SpeechProbeStatus::Valid) => Ok(()),
+                Ok(SpeechProbeStatus::Invalid) => Err(Fault::Invalid),
+                Ok(SpeechProbeStatus::Unavailable) | Err(_) => Err(Fault::Unavailable),
+            },
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
+    Err(Fault::Unavailable)
+}
+
+#[cfg(test)]
 pub(crate) fn probe(
     media: &crate::media::NativeMediaPreparer,
     model: &Path,
@@ -469,7 +533,7 @@ impl<R: Runtime> Backend<R> {
                 sample_rate_hz,
             })
             .map_err(|_| Fault::Invalid)?;
-            let config = serde_json::to_vec(&upload.model_config).map_err(|_| Fault::Invalid)?;
+            let config = model_config_bytes(&upload.model_config)?;
             let id = fresh()?;
             guard
                 .create_voice(lease, id.uuid(), &metadata, &config)
@@ -512,28 +576,123 @@ impl<R: Runtime> Backend<R> {
         if !complete {
             return Ok(reply(self.voice(&guard, id)?, StatusCode::OK));
         }
-        // Release the edit guard while the normal provider checks a short sample.
-        // Other configuration requests can prepare and activate independently.
+        // Other requests may proceed while the companion probes the pinned
+        // files. Revalidate their exact versions before promotion.
+        let draft = guard
+            .open_voice_draft(lease, id.uuid(), size)
+            .map_err(install_fault)?;
         drop(writer);
         drop(guard);
-        let staged = voice.model.with_file_name(STAGED_VOICE_MODEL);
-        self.runtime.verify_speech_model(&staged, &|| {
-            self.stopping.load(std::sync::atomic::Ordering::Acquire)
-        })?;
+        self.runtime
+            .verify_speech_model(draft.model(), draft.config(), &|| {
+                self.stopping.load(std::sync::atomic::Ordering::Acquire)
+            })?;
+        #[cfg(test)]
+        self.runtime.voice_request_wait(true, &self.stopping);
+        #[cfg(target_os = "linux")]
+        let mut promotion = self
+            .promotions
+            .get()
+            .map(|publisher| publisher.prepare(&voice.model, &draft));
         let guard = self.store.files.try_edit().map_err(lock_error)?;
         self.store.check_writer(&guard, None)?;
         let writer = self.store.writer.read().expect("store writer lifetime");
         let lease = &writer.as_ref().ok_or(Fault::Conflict)?.lease;
-        guard
-            .commit_voice(lease, id.uuid(), size)
-            .map_err(install_fault)?;
-        Ok(reply(self.voice(&guard, id)?, StatusCode::OK))
+        if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Fault::Unavailable);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(promotion) = &mut promotion {
+            promotion.withdraw();
+        }
+        let committed = guard.commit_voice(lease, draft);
+        // Readback can fail independently of durable publication.
+        let promoted = committed
+            .map_err(install_fault)
+            .and_then(|()| self.voice(&guard, id));
+        drop(writer);
+        drop(guard);
+        #[cfg(test)]
+        self.runtime.voice_committed_wait(&self.stopping);
+        #[cfg(target_os = "linux")]
+        if let Some(promotion) = promotion
+            && !self.stopping.load(std::sync::atomic::Ordering::Acquire)
+        {
+            promotion.finish(committed);
+        }
+        Ok(reply(promoted?, StatusCode::OK))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_after_draft_admission_cancels_before_the_first_probe_poll() {
+        // Like the disconnected HTTP review, these read-only handles must
+        // never be sent. Cancellation wins after the initial admission check.
+        let unused = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let result = verify_draft(&unused, &unused, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        });
+        assert_eq!(result, Err(Fault::Unavailable));
+        assert_eq!(checks.get(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn administrative_trial_only_accepts_a_live_valid_receipt() {
+        use rptadv_media_ipc::SpeechProbeStatus::*;
+        use std::{cell::Cell, future::ready, task::Poll};
+
+        for (status, expected) in [
+            (Valid, Ok(())),
+            (Invalid, Err(Fault::Invalid)),
+            (Unavailable, Err(Fault::Unavailable)),
+        ] {
+            assert_eq!(trial_result(ready(Ok(status)), &|| false).await, expected);
+        }
+        let lost = ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        assert_eq!(trial_result(lost, &|| false).await, Err(Fault::Unavailable));
+        let stopping = Cell::new(false);
+        let late = async {
+            stopping.set(true);
+            Ok(Valid)
+        };
+        assert_eq!(
+            trial_result(late, &|| stopping.get()).await,
+            Err(Fault::Unavailable)
+        );
+        stopping.set(false);
+        let silent = std::future::poll_fn(|_| {
+            stopping.set(true);
+            Poll::Pending
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            trial_result(silent, &|| stopping.get()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Err(Fault::Unavailable));
+    }
+
+    #[test]
+    fn upload_sidecar_limit_counts_serialized_bytes_including_non_ascii_text() {
+        let mut config = json!({"audio":{"sample_rate":16000}, "description":"é"});
+        let available = METADATA_BYTES as usize - serde_json::to_vec(&config).unwrap().len();
+        config["description"] = Value::String(format!("é{}", "x".repeat(available)));
+        let bytes = model_config_bytes(&config).unwrap();
+        assert_eq!(bytes.len() as u64, METADATA_BYTES);
+        assert_eq!(parsed(&bytes).unwrap(), config);
+
+        config["description"] = Value::String(format!("é{}", "x".repeat(available + 1)));
+        assert!(matches!(model_config_bytes(&config), Err(Fault::TooLarge)));
+    }
 
     #[test]
     fn voice_installation_failures_keep_distinct_recovery_options() {

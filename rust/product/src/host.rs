@@ -376,6 +376,8 @@ pub struct Host {
     #[cfg(target_os = "linux")]
     speech_prewarm: Option<crate::media::prewarm::Prewarm>,
     #[cfg(target_os = "linux")]
+    speech_selection: Option<crate::media::speech_control::Connection>,
+    #[cfg(target_os = "linux")]
     speech_forecast_minute: Option<i64>,
     services: HostServices,
     leases: Vec<(String, Arc<Mutex<Lease>>)>,
@@ -784,6 +786,8 @@ impl Host {
             #[cfg(target_os = "linux")]
             speech_prewarm: None,
             #[cfg(target_os = "linux")]
+            speech_selection: None,
+            #[cfg(target_os = "linux")]
             speech_forecast_minute: None,
             services,
             leases: Vec::new(),
@@ -823,6 +827,17 @@ impl Host {
     }
     /// Queue only a successfully adopted configuration. Speech remains speculative.
     #[cfg(target_os = "linux")]
+    pub(crate) fn publish_speech_selection(
+        &mut self,
+        selection: Option<Arc<crate::media::speech_control::ConfirmedSet>>,
+    ) {
+        self.media.speech_selection.publish(selection);
+        if self.speech_selection.is_none() {
+            self.speech_selection = self.media.start_speech_selection().ok();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn prewarm_speech(
         &mut self,
         configuration: Arc<rpt_advanced_core::config::resources::generation::RuntimeConfiguration>,
@@ -839,10 +854,10 @@ impl Host {
 
     #[cfg(target_os = "linux")]
     fn maintain_speech_cache(&mut self, clock: RuntimeClock) {
-        self.media.expire_speech(clock.wall_seconds);
         let Some(worker) = &self.speech_prewarm else {
             return;
         };
+        worker.observe_clock(clock.wall_seconds);
         let minute = clock.wall_seconds - clock.wall_seconds.rem_euclid(60);
         if self.speech_forecast_minute == Some(minute) {
             return;
@@ -856,7 +871,7 @@ impl Host {
         &self,
         clock: RuntimeClock,
         minute: i64,
-    ) -> Vec<(SpeechSource, (i64, i64))> {
+    ) -> Vec<crate::media::prewarm::TimedSpeech> {
         let mut requests = Vec::new();
         // Prewarm the next minute during the prior minute. Also fill the active
         // minute if the controller or its configuration was just activated.
@@ -870,15 +885,15 @@ impl Host {
                 };
                 requests.extend(
                     self.runtime
-                        .forecast_clock_speech(observed)
+                        .forecast_selected_clock_speech(observed)
                         .into_iter()
-                        .map(|source| {
+                        .map(|(owner, source)| {
                             let end = if source.text.contains('\u{2068}') {
                                 start + 1
                             } else {
                                 start + 60
                             };
-                            (source, (start, end))
+                            (owner, source, (start, end))
                         }),
                 );
             }
@@ -992,9 +1007,16 @@ impl Host {
             self.reload_text = None;
             return Ok(());
         }
+        // Core committed a new revision. A later failure, including the
+        // final owner check, must not leave the old speech selection live.
+        // A proven rollback retains the incumbent via the return above.
+        #[cfg(target_os = "linux")]
+        self.media.speech_selection.publish(None);
         if let Some(mut text) = self.reload_text.take() {
             self.remote_pending.clear();
             self.text.stop();
+            #[cfg(target_os = "linux")]
+            text.bind_configuration(self.runtime.modular_configuration());
             text.start().map_err(|_| RuntimeError::Preparation)?;
             self.text = text;
             self.commit_sites()?;
@@ -2556,6 +2578,11 @@ impl Host {
                 continue;
             };
             let mut confirmed_phone = Vec::new();
+            // An unrelated link can replace the adapter without replacing this station.
+            let station_owner = self
+                .runtime
+                .node(&local)
+                .and_then(|node| node.command_work());
             let configured_delay = self
                 .runtime
                 .settings(&local)
@@ -2579,8 +2606,14 @@ impl Host {
                     .expect("runtime node retains its device lease");
                 let mut lease = lease.lock().unwrap_or_else(|error| error.into_inner());
                 if status.active == Some(generation) {
+                    // Serialized publication installs the command owner before exposing
+                    // an active generation; retirement clears both on the same turn.
+                    let station_owner = station_owner
+                        .as_ref()
+                        .expect("active station retains its command owner");
+                    debug_assert!(station_owner.is_current());
                     control.phones.retain_mut(|route| {
-                        if !route.submit(&lease.status.source_clock) {
+                        if !route.submit(&lease.status.source_clock, station_owner) {
                             return true;
                         }
                         if route.grant().phone_media_allowed() {
@@ -2612,7 +2645,10 @@ impl Host {
                 if let Some(peer) = self.peers.iter_mut().find(|peer| {
                     peer.local == local && peer.control.connection_generation() == connection
                 }) {
-                    if let Err(command) = peer.control.send(command) {
+                    let owner = station_owner
+                        .as_ref()
+                        .filter(|_| status.active == Some(generation));
+                    if let Err(command) = peer.control.send_for_station(command, owner) {
                         pending.push((connection, *command));
                     }
                 } else {
@@ -2710,6 +2746,10 @@ impl Host {
         #[cfg(target_os = "linux")]
         {
             self.cancel_target_selections();
+            self.media.speech_selection.publish(None);
+            if let Some(selection) = &mut self.speech_selection {
+                selection.request_stop();
+            }
             self.close_commissioning()
                 .map_err(|_| "commissioning radio retirement has not completed")?;
             if let Some(warm) = &self.speech_prewarm {
@@ -2788,6 +2828,17 @@ impl Host {
         }
         #[cfg(target_os = "linux")]
         self.speech_prewarm.take();
+        #[cfg(target_os = "linux")]
+        {
+            if self
+                .speech_selection
+                .as_ref()
+                .is_some_and(|owner| !owner.finished())
+            {
+                return Err("speech control has not stopped");
+            }
+            self.speech_selection.take();
+        }
         radio_stopped
             .then_some(())
             .ok_or("radio generations have not retired")

@@ -242,6 +242,54 @@ impl Default for AccountConfig {
     }
 }
 
+/// Opt-in account record for a provider already verified to support timed reception.
+///
+/// The original ABI record remains its complete prefix. Use the timed account
+/// preparation entry point so the FFI receives a pointer to the full record.
+#[repr(C)]
+pub struct TimedAccountConfig {
+    pub(super) prefix: AccountConfig,
+    receive_silence_timeout_ms: u32,
+}
+
+impl TimedAccountConfig {
+    /// Set a positive quiet interval measured from an accepted original packet.
+    pub fn new(mut prefix: AccountConfig, interval_ms: std::num::NonZeroU32) -> Self {
+        prefix.struct_size = size_of::<Self>() as u32;
+        Self {
+            prefix,
+            receive_silence_timeout_ms: interval_ms.get(),
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<AccountConfig>() == 360);
+    assert!(std::mem::offset_of!(TimedAccountConfig, prefix) == 0);
+    assert!(std::mem::offset_of!(TimedAccountConfig, receive_silence_timeout_ms) == 360);
+    assert!(size_of::<TimedAccountConfig>() == 368);
+};
+
+/// Optional native entry point borrowing the full timed account record.
+pub type PrepareTimed = unsafe extern "C" fn(
+    *mut Context,
+    *const TimedAccountConfig,
+    *const AccountSecrets,
+    *mut *mut Account,
+) -> Status;
+
+/// Optional v1 timing table exported separately from the legacy descriptor.
+#[repr(C)]
+pub struct TimingDescriptor {
+    /// Declared readable byte extent of the companion table.
+    pub struct_size: u32,
+    /// Independent companion version.
+    pub abi_version: u32,
+    /// Synchronous preparation of a dormant timed account.
+    pub account_prepare_timed: Option<PrepareTimed>,
+}
+
 /// Account-specific secrets; never printable or part of status/log records.
 #[repr(C)]
 pub struct AccountSecrets {

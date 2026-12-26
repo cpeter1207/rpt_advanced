@@ -334,7 +334,7 @@ impl Counters {
             resident_bytes: kibibytes(&status, "VmRSS:"),
             service_current,
             service_limit,
-            network: interfaces(),
+            network: interfaces(Path::new("/sys/class/net")),
         }
     }
 }
@@ -492,9 +492,9 @@ fn interface(path: &Path, name: &str) -> Option<InterfaceCounters> {
     Some(InterfaceCounters { identity, bytes })
 }
 
-fn interfaces() -> Option<Interfaces> {
+fn interfaces(root: &Path) -> Option<Interfaces> {
     Some(
-        fs::read_dir("/sys/class/net")
+        fs::read_dir(root)
             .ok()?
             .filter_map(|entry| {
                 let entry = entry.ok()?;

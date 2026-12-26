@@ -1,14 +1,14 @@
 [Unit]
 Description=RPT Advanced standalone radio controller
-Wants=network-online.target
-After=network-online.target sound.target
+Wants=network-online.target rpt-advanced-asl-gateway.socket rpt-advanced-asl-dial.socket rpt-advanced-asl-register.socket rpt-advanced-echolink-gateway.socket rpt-advanced-phone-gateway.socket rpt-advanced-webrtc-gateway.socket rpt-advanced-media.service rpt-advanced-speech.service
+After=network-online.target sound.target rpt-advanced-asl-gateway.socket rpt-advanced-asl-dial.socket rpt-advanced-asl-register.socket rpt-advanced-echolink-gateway.socket rpt-advanced-phone-gateway.socket rpt-advanced-webrtc-gateway.socket rpt-advanced-media.service rpt-advanced-speech.service
 ConditionPathExists=/etc/rpt_advanced/rpt_advanced.service.json
 
 [Service]
 Type=simple
 User=rpt-advanced
 Group=rpt-advanced
-SupplementaryGroups=audio dialout
+SupplementaryGroups=audio dialout rpt-advanced-media-socket
 ExecStart=/usr/bin/rpt-advanced --foreground /etc/rpt_advanced/rpt_advanced.service.json
 Environment=RPT_ADVANCED_STATION_RELOAD=1
 ExecReload=/usr/bin/rpt-advanced-cli station-reload

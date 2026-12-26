@@ -10,6 +10,32 @@ mod mix_minus;
 const L16_PAYLOAD: u8 = 99;
 const L16_FRAMES: usize = 320;
 
+#[test]
+fn terminal_train_keeps_the_rtp_cadence_without_bursting_after_late_sends() {
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    let mut deadline = start;
+    for _ in 0..69 {
+        deadline = next_provisional_tick(deadline, deadline + ms(4));
+    }
+    assert_eq!(deadline, start + ms(1380));
+    assert_eq!(next_provisional_tick(start, start + ms(19)), start + ms(39));
+    assert_eq!(
+        next_provisional_tick(start, start + ms(80)),
+        start + ms(100)
+    );
+}
+
+fn next_provisional_tick(deadline: Instant, sent: Instant) -> Instant {
+    let period = Duration::from_millis(20);
+    // Keep the original phase unless the next tick is less than half a packet away.
+    if sent.saturating_duration_since(deadline) > period / 2 {
+        sent + period
+    } else {
+        deadline + period
+    }
+}
+
 pub(super) struct Caller<'a> {
     signaling: &'a UdpSocket,
     contact: SocketAddr,
@@ -554,6 +580,23 @@ impl<'a> Caller<'a> {
             self.packet(0, false, self.timestamp, &pcmu);
             self.timestamp = self.timestamp.wrapping_add(160);
         }
+    }
+
+    /// Pace only the terminal 183 train. The existing sender owns the RTP clock.
+    pub(super) fn provisional_train(&mut self) -> (Duration, Duration) {
+        let mut deadline = self.next.max(Instant::now());
+        let mut first = None;
+        let mut span = Duration::ZERO;
+        let mut max_late = Duration::ZERO;
+        for _ in 0..70 {
+            self.next = deadline;
+            self.audio(1, false);
+            let sent = Instant::now();
+            span = sent.duration_since(*first.get_or_insert(sent));
+            max_late = max_late.max(sent.saturating_duration_since(deadline));
+            deadline = next_provisional_tick(deadline, sent);
+        }
+        (span, max_late)
     }
 
     /// A PCMU marker distinct from the 500 Hz fixture.

@@ -55,21 +55,27 @@ impl NetworkHub {
             .name("rptadv-network-hub".into())
             .spawn(move || {
                 let mut pcm = [0.0; FRAME_SAMPLES];
-                let mut rx = abi::UrpNativeReceiveMetadata {
-                    struct_size: size_of::<abi::UrpNativeReceiveMetadata>() as u32,
-                    abi_version: abi::URP_NATIVE_RECEIVE_METADATA_ABI_VERSION,
-                    generation_id: 1,
-                    first_sample_index: 0,
-                    frame_count: FRAME_SAMPLES as u32,
-                    raw_receiver_keyed: 0,
-                    receiver_keyed: 0,
-                    vad_mode: 0,
-                    rf_burst_id: 0,
-                    vad_voice_sample_index: u64::MAX,
-                    vad_preroll_frames: 0,
-                    vad_voice_active: 0,
-                    vad_score: 0.0,
-                    status: 0,
+                let mut rx = abi::UrpNativeReceiveMetadataV2 {
+                    v1: abi::UrpNativeReceiveMetadata {
+                        struct_size: size_of::<abi::UrpNativeReceiveMetadataV2>() as u32,
+                        abi_version: abi::URP_NATIVE_RECEIVE_METADATA_V2_ABI_VERSION,
+                        generation_id: 1,
+                        first_sample_index: 0,
+                        frame_count: FRAME_SAMPLES as u32,
+                        raw_receiver_keyed: 0,
+                        receiver_keyed: 0,
+                        vad_mode: 0,
+                        rf_burst_id: 0,
+                        vad_voice_sample_index: u64::MAX,
+                        vad_preroll_frames: 0,
+                        vad_voice_active: 0,
+                        vad_score: 0.0,
+                        status: 0,
+                    },
+                    carrier_active: 0,
+                    subaudible_active: 0,
+                    ctcss_decode_index: -1,
+                    dcs_valid: 0,
                 };
                 let mut next = Instant::now() + FRAME_PERIOD;
                 while !stop.load(Ordering::Acquire) {
@@ -83,9 +89,9 @@ impl NetworkHub {
                     unsafe {
                         receive(
                             receive_context.as_ptr(),
-                            &rx,
+                            &rx.v1,
                             pcm.as_mut_ptr(),
-                            rx.frame_count,
+                            rx.v1.frame_count,
                         );
                     }
                     pcm.fill(0.0);
@@ -95,12 +101,12 @@ impl NetworkHub {
                         transmit(
                             transmit_context.as_ptr(),
                             pcm.as_mut_ptr(),
-                            rx.frame_count,
+                            rx.v1.frame_count,
                             &mut ptt,
                             &mut ctcss,
                         );
                     }
-                    rx.first_sample_index += u64::from(rx.frame_count);
+                    rx.v1.first_sample_index += u64::from(rx.v1.frame_count);
                     next += FRAME_PERIOD;
                     // Resume at normal cadence after a late callback instead of rendering a burst.
                     let now = Instant::now();
@@ -179,8 +185,8 @@ mod tests {
             first: meta.first_sample_index,
             silent_unkeyed: count == 960
                 && meta.frame_count == count
-                && meta.struct_size == size_of::<abi::UrpNativeReceiveMetadata>() as u32
-                && meta.abi_version == 1
+                && meta.struct_size == size_of::<abi::UrpNativeReceiveMetadataV2>() as u32
+                && meta.abi_version == abi::URP_NATIVE_RECEIVE_METADATA_V2_ABI_VERSION
                 && meta.generation_id != 0
                 && meta.raw_receiver_keyed == 0
                 && meta.receiver_keyed == 0

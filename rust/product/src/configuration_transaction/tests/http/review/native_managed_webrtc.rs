@@ -92,7 +92,10 @@ pub(in super::super) fn run(scenario: &PairedScenario<'_>, transceive: bool) {
         port: address.port(),
         proxy: None,
     };
-    let mut process = managed_asl::start(&document);
+    let mut process = managed_asl::start_with(
+        &document,
+        transceive.then_some(("RPTADV_TEST_WEBRTC_STATION_IPC", "1")),
+    );
     managed_asl::wait_service(&client, address, &mut process);
     let port = port(&client);
     let station = port.trim_end_matches('/').rsplit('/').next().unwrap();
@@ -193,7 +196,13 @@ pub(in super::super) fn run(scenario: &PairedScenario<'_>, transceive: bool) {
         .unwrap();
     let session = if transceive {
         executor.block_on(exercise_transceive(
-            &client, station, revision, collection, &peers, &carrier, &ptt,
+            &client,
+            station,
+            revision,
+            collection,
+            &peers,
+            (&carrier, &ptt),
+            &mut process,
         ))
     } else {
         executor.block_on(receive_only(
@@ -654,6 +663,166 @@ async fn connect(
     }
 }
 
+/// Reap a bounded authenticated request before the fixture removes its PKI.
+struct BrowserRequest<T> {
+    reply: tokio::sync::oneshot::Receiver<T>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> BrowserRequest<T> {
+    fn start(client: &Client<'_>, run: impl FnOnce(Client<'_>) -> T + Send + 'static) -> Self {
+        assert!(client.proxy.is_none(), "native review uses direct mTLS");
+        let pki = client.pki.to_owned();
+        let port = client.port;
+        let (send, reply) = tokio::sync::oneshot::channel();
+        let worker = thread::spawn(move || {
+            let _ = send.send(run(Client {
+                pki: &pki,
+                port,
+                proxy: None,
+            }));
+        });
+        Self {
+            reply,
+            worker: Some(worker),
+        }
+    }
+}
+
+impl<T> Drop for BrowserRequest<T> {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn request_budget(deadline: Instant) -> u128 {
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis();
+    assert!(
+        remaining > 0,
+        "authenticated status request exceeded its deadline"
+    );
+    remaining
+}
+
+fn authenticated_get(client: &Client<'_>, path: &str, deadline: Instant) -> Option<Value> {
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis();
+    if remaining == 0 {
+        return None;
+    }
+    let milliseconds = remaining.min(2_000);
+    let timeout = format!("{}.{:03}", milliseconds / 1000, milliseconds % 1000);
+    let result = client.try_send_raw_with_identity("GET", path, None, None, false, |curl| {
+        curl.args(["--max-time", &timeout]);
+    });
+    let response = match result {
+        Ok(response) => response,
+        // Only curl's own deadline for the final budget is ordinary end of observation.
+        Err(output) if milliseconds == remaining && output.status.code() == Some(28) => {
+            return None;
+        }
+        Err(output) => panic!(
+            "curl transport failed for GET {path}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    };
+    assert_eq!(response.code, 200);
+    Some(serde_json::from_slice(&response.body).unwrap())
+}
+
+const MAX_RECENT_ANCHORS: usize = 32;
+
+fn retain_recent<T>(history: &mut std::collections::VecDeque<T>, observation: T) {
+    if history.len() == MAX_RECENT_ANCHORS {
+        history.pop_front();
+    }
+    history.push_back(observation);
+}
+
+async fn check_status_stream(
+    client: &Client<'_>,
+    driver: &mut UdpDriver,
+    station: &str,
+    binding: &str,
+    previous: Reference,
+) -> Reference {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let chain = format!("link:webrtc:{binding}:egress");
+    let station = station.to_owned();
+    let mut request = BrowserRequest::start(client, move |client| {
+        let root = authenticated_get(&client, "/api/v1/", deadline)
+            .expect("status root arrived before deadline");
+        let status_root = authenticated_get(&client, href(&root, "rpt:status"), deadline)
+            .expect("status stream link arrived before deadline");
+        let stream = href(&status_root, "rpt:status-stream");
+        let target = format!("{stream}?port={station}&topics=meters");
+        let milliseconds = request_budget(deadline);
+        let timer = format!(
+            "import signal\nsignal.setitimer(signal.ITIMER_REAL, {}.{:03})\n",
+            milliseconds / 1000,
+            milliseconds % 1000
+        );
+        // Keep the existing authenticated WebSocket implementation and protocol assertions.
+        let output = Command::new("python3")
+            .arg("-c")
+            .arg(timer + include_str!("../../status_websocket.py"))
+            .arg(client.pki)
+            .arg(client.port.to_string())
+            .arg(target)
+            .arg(chain)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).expect("public status stream JSON")
+    });
+    // Either authentic channel can report its anchor first. Retain only full
+    // in-band browser references from this bounded observation window.
+    let mut browser_anchors = std::collections::VecDeque::with_capacity(MAX_RECENT_ANCHORS);
+    browser_anchors.push_back(previous);
+    let mut stream_reference = None;
+    loop {
+        if let Some(reference) = &stream_reference
+            && browser_anchors.contains(reference)
+        {
+            return browser_anchors
+                .pop_back()
+                .expect("matched in-band browser anchor");
+        }
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline.into()) => {
+                panic!("authenticated status stream did not match an in-band browser anchor");
+            }
+            meter = &mut request.reply, if stream_reference.is_none() => {
+                let meter = meter.expect("authenticated status stream worker completed");
+                let correlation = &meter["media_correlation"];
+                assert_eq!(correlation["binding"], binding);
+                assert_eq!(correlation["track"], "audio");
+                stream_reference = Some(serde_json::from_value::<Reference>(correlation["anchor"].clone()).unwrap());
+            }
+            event = driver.next_event() => match event.unwrap() {
+                Event::ChannelData(data) => {
+                    if let Some(Control::Anchor { reference }) = Control::decode(&data.data) {
+                        assert_eq!(reference.binding, binding);
+                        retain_recent(&mut browser_anchors, reference);
+                    }
+                }
+                Event::Closed => panic!("media ended before authenticated status-stream correlation"),
+                _ => {}
+            }
+        }
+    }
+}
+
 async fn receive_only(
     client: &Client<'_>,
     station: &str,
@@ -712,70 +881,91 @@ async fn receive_only(
         "link:webrtc:{}:egress:opus_encoder_input:mono",
         browser_peer.binding
     );
-    let mut anchor: Option<Reference> = None;
-    let mut rtp_end = None;
+    let mut browser_anchors =
+        std::collections::VecDeque::<(Reference, Option<u64>)>::with_capacity(MAX_RECENT_ANCHORS);
+    let mut measured_windows =
+        std::collections::VecDeque::<(Reference, u64)>::with_capacity(MAX_RECENT_ANCHORS);
     let mut heard_marker = false;
-    let mut mapped_end = None;
+    let mut correlated = false;
     let mut next_snapshot = Instant::now();
+    let mut request = None;
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
-        if mapped_end.is_none() && anchor.is_some() && Instant::now() >= next_snapshot {
-            next_snapshot = Instant::now() + Duration::from_millis(60);
-            let reply = client.get(&snapshot);
-            assert_eq!(reply.code, 200);
-            let readings = &reply.body["status"]["ports"][station]["meters"];
-            let rf = &readings["local_rx:station_input:mono"];
-            let correlation = &readings[&meter]["media_correlation"];
-            // The exact anchor may advance ahead of status or vice versa.
-            if rf["quality"] == "valid"
-                && rf["peak_dbfs"].is_number()
-                && rf["rms_dbfs"].is_number()
-                && rf["lufs"].is_number()
-                && correlation["quality"] == "valid"
-                && let (Some(current), Ok(measured)) = (
-                    &anchor,
-                    serde_json::from_value::<Reference>(correlation["anchor"].clone()),
-                )
-                && *current == measured
-            {
-                let window = &correlation["window"];
-                let coordinate =
-                    |field: &str| window[field].as_str().unwrap().parse::<u64>().unwrap();
-                let first = coordinate("first_sample");
-                let end = coordinate("end_sample");
-                let first_rtp = coordinate("first_rtp_timestamp");
-                let end_rtp = coordinate("end_rtp_timestamp");
-                assert!(end > first);
-                assert_eq!(
-                    measured.positions().rtp_window(
-                        measured.source_generation.0,
-                        measured.epoch.0,
-                        first..end,
-                    ),
-                    Some(first_rtp..end_rtp),
-                );
-                mapped_end = Some(end_rtp);
-            }
-        }
-        if heard_marker
-            && mapped_end
-                .zip(rtp_end)
-                .is_some_and(|(meter, rtp)| meter <= rtp)
-        {
+        correlated = measured_windows.iter().any(|(measured, meter_end)| {
+            browser_anchors.iter().any(|(received, rtp_end)| {
+                received == measured && rtp_end.is_some_and(|rtp_end| *meter_end <= rtp_end)
+            })
+        });
+        if heard_marker && correlated {
             break;
         }
-        let Ok(event) = tokio::time::timeout(Duration::from_millis(20), driver.next_event()).await
-        else {
-            continue;
+        if request.is_none()
+            && !correlated
+            && !browser_anchors.is_empty()
+            && Instant::now() >= next_snapshot
+        {
+            let snapshot = snapshot.clone();
+            request = Some(BrowserRequest::start(client, move |client| {
+                authenticated_get(&client, &snapshot, deadline)
+            }));
+        }
+        let event = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline.into()) => break,
+            reply = async {
+                match request.as_mut() {
+                    Some(request) => (&mut request.reply).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                drop(request.take());
+                next_snapshot = Instant::now() + Duration::from_millis(60);
+                let Some(document) = reply.expect("authenticated meter snapshot worker completed") else {
+                    continue;
+                };
+                let readings = &document["status"]["ports"][station]["meters"];
+                let rf = &readings["local_rx:station_input:mono"];
+                let correlation = &readings[&meter]["media_correlation"];
+                // The exact anchor may advance ahead of status or vice versa.
+                if rf["quality"] == "valid"
+                    && rf["peak_dbfs"].is_number()
+                    && rf["rms_dbfs"].is_number()
+                    && rf["lufs"].is_number()
+                    && correlation["quality"] == "valid"
+                    && let Ok(measured) =
+                        serde_json::from_value::<Reference>(correlation["anchor"].clone())
+                {
+                    let window = &correlation["window"];
+                    let coordinate =
+                        |field: &str| window[field].as_str().unwrap().parse::<u64>().unwrap();
+                    let first = coordinate("first_sample");
+                    let end = coordinate("end_sample");
+                    let first_rtp = coordinate("first_rtp_timestamp");
+                    let end_rtp = coordinate("end_rtp_timestamp");
+                    assert!(end > first);
+                    assert_eq!(
+                        measured.positions().rtp_window(
+                            measured.source_generation.0,
+                            measured.epoch.0,
+                            first..end,
+                        ),
+                        Some(first_rtp..end_rtp),
+                    );
+                    retain_recent(&mut measured_windows, (measured, end_rtp));
+                }
+                continue;
+            }
+            event = tokio::time::timeout(Duration::from_millis(20), driver.next_event()) => {
+                let Ok(event) = event else { continue };
+                event
+            }
         };
         match event.unwrap() {
             Event::ChannelData(data) => {
                 if let Some(Control::Anchor { reference }) = Control::decode(&data.data) {
                     assert_eq!(reference.binding, browser_peer.binding);
-                    if anchor.as_ref() != Some(&reference) {
-                        mapped_end = None;
-                        rtp_end = None;
-                        anchor = Some(reference);
+                    if !browser_anchors.iter().any(|(seen, _)| seen == &reference) {
+                        retain_recent(&mut browser_anchors, (reference, None));
                     }
                 }
             }
@@ -785,12 +975,15 @@ async fn receive_only(
                     .decode(&packet.payload, &mut pcm, &mut spans)
                     .unwrap();
                 assert_eq!(result.frames, PACKET_FRAMES as usize);
-                if anchor
-                    .as_ref()
-                    .is_some_and(|a| a.ssrc == *packet.header.ssrc)
+                let end = packet.time.numer() + u64::from(PACKET_FRAMES);
+                // The packet can arrive after a newer Anchor on the reliable channel.
+                // Associate it only with the newest observed same-SSRC anchor it reaches.
+                if let Some((_, received_end)) =
+                    browser_anchors.iter_mut().rev().find(|(reference, _)| {
+                        reference.ssrc == *packet.header.ssrc && reference.rtp_timestamp.0 < end
+                    })
                 {
-                    let end = packet.time.numer() + u64::from(PACKET_FRAMES);
-                    rtp_end = Some(rtp_end.map_or(end, |latest: u64| latest.max(end)));
+                    *received_end = Some(received_end.map_or(end, |latest| latest.max(end)));
                 }
                 heard_marker |= marker(&pcm[..result.frames], 1000.0, 48_000.0);
             }
@@ -798,14 +991,13 @@ async fn receive_only(
             _ => {}
         }
     }
+    drop(request);
     assert!(
         heard_marker,
         "simulated 1 kHz RF reached the browser over Opus RTP"
     );
     assert!(
-        mapped_end
-            .zip(rtp_end)
-            .is_some_and(|(meter, rtp)| meter <= rtp),
+        correlated,
         "receiver RTP and authenticated HAL meter did not share the in-band anchor",
     );
 
@@ -813,7 +1005,7 @@ async fn receive_only(
     // timestamp sequence and the same authenticated ICE binding across both.
     if let Some(accounts) = accounts {
         let directory = accounts.restart.clone();
-        let reference = anchor.as_ref().unwrap();
+        let reference = &browser_anchors.back().unwrap().0;
         let health = "/api/v1/health/";
         let initial = client.get(health);
         assert_eq!(initial.code, 200);
@@ -888,23 +1080,14 @@ async fn receive_only(
         );
     }
 
-    let status_root_url = href(&client.get("/api/v1/").body, "rpt:status").to_owned();
-    let status_root = client.get(&status_root_url);
-    let stream = href(&status_root.body, "rpt:status-stream");
-    let chain = format!("link:webrtc:{}:egress", browser_peer.binding);
-    let meter = first_status_stream_frame(
+    let previous = check_status_stream(
         client,
-        &format!("{stream}?port={station}&topics=meters"),
-        Some(&chain),
-    );
-    let correlation = &meter["media_correlation"];
-    assert_eq!(correlation["binding"], browser_peer.binding);
-    assert_eq!(correlation["track"], "audio");
-    let previous = anchor.unwrap();
-    assert_eq!(
-        serde_json::from_value::<Reference>(correlation["anchor"].clone()).unwrap(),
-        previous,
-    );
+        driver,
+        station,
+        &browser_peer.binding,
+        browser_anchors.pop_back().unwrap().0,
+    )
+    .await;
 
     fs::remove_file(carrier).unwrap();
     if turn.is_some() {
@@ -1148,19 +1331,31 @@ async fn exercise_observed_talk(
     let mut heard_after_gap = false;
     let mut last_observed = first_stamp.0;
     let started = tokio::time::Instant::now();
+    let mut pause = Duration::ZERO;
     let mut trace_len = idle.len();
     let mut key_edges = Vec::new();
     for frame in 0..2 * PHASE_FRAMES {
         // Renew and service both peers within each media slot so control traffic
         // does not stretch the simulated sender's packet interval.
-        let deadline = started + PACKET_INTERVAL * u32::try_from(frame + 1).unwrap();
         if frame == PHASE_FRAMES {
             assert!(heard_before_gap, "the monitor heard media before the gap");
-            assert_eq!(fs::read(ptt).unwrap().last(), Some(&b'1'));
-            // Keep the lease and track, but lose one 20 ms packet's sequence and time slot.
+            let pause_started = tokio::time::Instant::now();
+            // Drop both audio and renewals long enough for the sample window
+            // and old RTP gap limit to expire, but not the talk watchdog.
+            service(
+                talker,
+                listener,
+                Duration::from_millis(260),
+                |_| false,
+                |_| false,
+            )
+            .await;
+            pause += pause_started.elapsed();
+            assert_eq!(fs::read(ptt).unwrap().get(idle.len()..), Some(&b"1"[..]));
             voice.position += u64::from(PACKET_FRAMES);
             voice.pcm = TalkMedia::tone(RESUMED_TONE_HZ);
         }
+        let deadline = started + pause + PACKET_INTERVAL * u32::try_from(frame + 1).unwrap();
         let (heard, tone) = if frame < PHASE_FRAMES {
             (&mut heard_before_gap, TONE_HZ)
         } else {
@@ -1255,8 +1450,8 @@ async fn exercise_transceive(
     revision: &str,
     collection: &str,
     peers: &str,
-    carrier: &Path,
-    ptt: &Path,
+    (carrier, ptt): (&Path, &Path),
+    process: &mut Foreground,
 ) -> String {
     let mut listener = connect(client, collection, Direction::RecvOnly, None).await;
     let mut talker = connect(client, collection, Direction::SendRecv, None).await;
@@ -1350,6 +1545,7 @@ async fn exercise_transceive(
     };
     let mut heard_monitor = false;
     let mut reports = Vec::new();
+    let mut listener_rtp_packets = 0;
     for frame in 0..24 {
         if frame % 2 == 0 {
             lease.sequence.0 += 1;
@@ -1362,6 +1558,7 @@ async fn exercise_transceive(
                 Duration::from_millis(3),
                 |_| false,
                 |event| {
+                    listener_rtp_packets += usize::from(matches!(&event, Event::RtpPacket(_)));
                     heard_monitor |= listen_pcm.heard(event, TONE_HZ);
                     false
                 },
@@ -1384,11 +1581,26 @@ async fn exercise_transceive(
                 false
             },
             |event| {
+                listener_rtp_packets += usize::from(matches!(&event, Event::RtpPacket(_)));
                 heard_monitor |= listen_pcm.heard(event, TONE_HZ);
                 false
             },
         )
         .await;
+    }
+    if !heard_monitor {
+        report_missing_transceive_audio(
+            client,
+            station,
+            peers,
+            (&talker, &listener),
+            (ptt, idle_trace.len()),
+            (&dac, start_pcm),
+            listener_rtp_packets,
+        );
+        // Otherwise Foreground panic cleanup would SIGKILL the witness.
+        process.signal("-TERM");
+        wait_stopped(process);
     }
     assert!(
         heard_monitor,
@@ -1431,8 +1643,8 @@ async fn exercise_transceive(
         "actual decoded Opus tone reached the simulated RF DAC"
     );
 
-    // Keep sending valid RTP within the sample bounds. Lose key-off and
-    // provide only the last duplicate renewal until the station expires it.
+    // Send media and only the last duplicate renewal; neither gives fresh
+    // sample permission or a new watchdog deadline once the lease lapses.
     for _ in 0..14 {
         talker.send(ChannelKind::Timing, &lease.encode().unwrap());
         let _ = voice.send(&mut talker);
@@ -1445,11 +1657,24 @@ async fn exercise_transceive(
         )
         .await;
     }
+    assert_eq!(
+        fs::read(ptt).unwrap().get(idle_trace.len()..),
+        Some(&b"1"[..]),
+        "short sample expiry must not drop an already-keyed transmitter"
+    );
+    service(
+        &mut talker,
+        &mut listener,
+        Duration::from_millis(850),
+        |_| false,
+        |_| false,
+    )
+    .await;
     let expired = fs::read(ptt).unwrap();
     assert_eq!(
         expired.last(),
         Some(&b'0'),
-        "local lease expiry must release PTT"
+        "the one-second quiet watchdog must release PTT"
     );
     assert_eq!(expired.get(idle_trace.len()..), Some(&b"10"[..]));
     let retired = observed_peer(&talker.binding);
@@ -1594,6 +1819,167 @@ fn send_receiver_quality(talker: &mut Browser, lease: Lease) -> Vec<ReceiverQual
         send(talker, &report);
     }
     vec![rssi, snr, noise]
+}
+
+/// Observe only bounded synthetic fixture outputs, after the original audio window fails.
+fn report_missing_transceive_audio(
+    client: &Client<'_>,
+    station: &str,
+    peers: &str,
+    (talker, listener): (&Browser, &Browser),
+    ptt: (&Path, usize),
+    dac: (&Path, usize),
+    listener_rtp_packets: usize,
+) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let bindings = (talker.binding.as_str(), listener.binding.as_str());
+    let session = talker.session.as_str();
+    let read_tail = |(path, offset): (&Path, usize), limit| {
+        let mut file = fs::File::open(path).ok()?;
+        file.seek(SeekFrom::Start(offset as u64)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    let keyed = read_tail(ptt, 4096).map(|trace| trace.contains(&b'1'));
+    let dac_tone = read_tail(dac, 256 * 1024).map(|pcm| {
+        pcm.chunks_exact(160 * 4).any(|frame| {
+            let mut audio = [0.0; 160];
+            for (sample, word) in audio.iter_mut().zip(frame.chunks_exact(4)) {
+                *sample = f32::from_ne_bytes(word.try_into().expect("exact PCM word"));
+            }
+            marker(&audio, TONE_HZ, 8000.0)
+        })
+    });
+    let snapshot_path = format!("/api/v1/status/snapshot/?port={station}&topics=meters");
+    let station_path = peers.strip_suffix("peers/").expect("peer collection path");
+    // The original media window ended before any of these requests. Parallel
+    // probes have the same bounded budget, independent of each other.
+    let (peer_doc, snapshot) = thread::scope(|scope| {
+        let simple = scope.spawn(|| transceive_probe(client, "cli_station", station_path, false));
+        let peers = scope.spawn(|| transceive_probe(client, "cli_peers", peers, false));
+        let meters = scope.spawn(|| transceive_probe(client, "cli_meters", &snapshot_path, false));
+        let browser = scope.spawn(|| transceive_probe(client, "browser_session", session, true));
+        let _ = simple.join();
+        let _ = browser.join();
+        (
+            peers.join().unwrap_or(Value::Null),
+            meters.join().unwrap_or(Value::Null),
+        )
+    });
+    let meters = snapshot["status"]["ports"][station]["meters"].as_object();
+    eprintln!(
+        "WebRTC transceive fixture: listener_rtp_packets={listener_rtp_packets} simulated_ptt={keyed:?} dac_tone={dac_tone:?}"
+    );
+    log_transceive_peers("after_media_peers", &peer_doc, bindings);
+    for (role, binding) in [("talker", bindings.0), ("listener", bindings.1)] {
+        let prefix = format!("link:webrtc:{binding}:");
+        if let Some(meters) = meters {
+            for (stage, meter) in meters
+                .iter()
+                .filter_map(|(key, value)| key.strip_prefix(&prefix).map(|stage| (stage, value)))
+                .take(16)
+            {
+                eprintln!(
+                    "WebRTC {role} fixture meter {stage}: quality={} rms_dbfs={}",
+                    meter["quality"], meter["rms_dbfs"],
+                );
+            }
+        }
+    }
+}
+
+fn transceive_probe(client: &Client<'_>, label: &str, path: &str, browser: bool) -> Value {
+    const MARKER: &[u8] = b"RPTADV_HTTP_PHASE ";
+    let reply = client.try_send_raw_with_identity("GET", path, None, None, browser, |curl| {
+        curl.args([
+            "--max-time",
+            "2",
+            "--max-filesize",
+            "524288",
+            "--write-out",
+            "\nRPTADV_HTTP_PHASE %{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total}",
+        ]);
+        if browser {
+            // Same fixture-only proxy certificate and identity as browser().
+            curl.args([
+                "--header",
+                "Origin: https://console.local",
+                "--header",
+                "X-Rpt-Advanced-Oidc-Issuer: https://fixture.local/realms/test",
+                "--header",
+                &format!("X-Rpt-Advanced-Oidc-Subject: {SUBJECT}"),
+            ]);
+            if let Some(username) = browser_login() {
+                curl.args([
+                    "--header",
+                    &format!("X-Rpt-Advanced-Linux-Username: {username}"),
+                ]);
+            }
+        }
+    });
+    let (code, bytes, exit) = match &reply {
+        Ok(response) => (Some(response.code), response.body.as_slice(), Some(0)),
+        Err(output) => (None, output.stdout.as_slice(), output.status.code()),
+    };
+    // Only parse the final synthetic record. Never print Curl stderr, headers,
+    // URLs, or the response body (the browser reply may contain an SDP answer).
+    let Some((body, timing)) = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|index| bytes.split_at(index))
+        .and_then(|(body, tail)| {
+            let timing = tail[1..].strip_prefix(MARKER)?;
+            let timing = std::str::from_utf8(timing).ok()?;
+            let mut fields = timing.split_ascii_whitespace();
+            let http = fields.next()?.parse::<u16>().ok()?;
+            let times = (0..4)
+                .map(|_| {
+                    fields
+                        .next()?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|t| t.is_finite() && *t >= 0.0)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            fields.next().is_none().then_some((body, (http, times)))
+        })
+    else {
+        eprintln!("WebRTC probe {label}: curl_exit={exit:?} timing=unavailable");
+        return Value::Null;
+    };
+    let (http, times) = timing;
+    eprintln!(
+        "WebRTC probe {label}: curl_exit={exit:?} http={http} tcp_s={:.3} tls_s={:.3} ttfb_s={:.3} total_s={:.3}",
+        times[0], times[1], times[2], times[3]
+    );
+    if code != Some(200) {
+        return Value::Null;
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(doc) => doc,
+        Err(_) => {
+            eprintln!("WebRTC probe {label}: json=false");
+            Value::Null
+        }
+    }
+}
+
+fn log_transceive_peers(phase: &str, document: &Value, bindings: (&str, &str)) {
+    let Some(items) = document["_embedded"]["item"].as_array() else {
+        eprintln!("WebRTC probe {phase}: peer_list=unavailable");
+        return;
+    };
+    for (role, binding) in [("talker", bindings.0), ("listener", bindings.1)] {
+        let row = items.iter().find(|item| item["media_binding"] == binding);
+        eprintln!(
+            "WebRTC probe {phase} {role}: present={} transmit_keyed={:?} receiver_reports={:?}",
+            row.is_some(),
+            row.and_then(|item| item["transmit_keyed"].as_bool()),
+            row.and_then(|item| item["media"]["receiver_quality"].as_array().map(Vec::len)),
+        );
+    }
 }
 
 /// Detect a phase-independent test tone in received Opus or simulated DAC PCM.

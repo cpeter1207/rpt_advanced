@@ -586,6 +586,44 @@ pub(super) fn marked(pcm: &[f32], hz: f64) -> bool {
     false
 }
 
+fn report_early_dac(pcm: &[f32], early_edges: Option<&[u8]>) {
+    let mut longest = [0; 3];
+    let mut active = [0; 3];
+    let mut counts = [0; 3];
+    let mut windows = 0;
+    for block in pcm.chunks_exact(800) {
+        let total: f64 = block.iter().map(|v| f64::from(*v).powi(2)).sum();
+        let (original, ring) = if total.is_finite() && total > 0.0008 {
+            let low = power_share(block, 440.0, total);
+            let high = power_share(block, 480.0, total);
+            let provider = power_share(block, 500.0, total);
+            (
+                provider > 0.65 && low + high < 0.03,
+                low > 0.12 && high > 0.12 && low + high > 0.7 && provider < 0.03,
+            )
+        } else {
+            (false, false)
+        };
+        let quiet = block.iter().all(|sample| sample.abs() < 0.001);
+        for (index, matches) in [original, ring, quiet].into_iter().enumerate() {
+            active[index] = if matches { active[index] + 1 } else { 0 };
+            counts[index] += usize::from(matches);
+            longest[index] = longest[index].max(active[index]);
+        }
+        windows += 1;
+    }
+    let ptt = early_edges.map(|edges| {
+        (
+            edges.iter().filter(|&&edge| edge == b'1').count(),
+            edges.iter().filter(|&&edge| edge == b'0').count(),
+        )
+    });
+    eprintln!(
+        "PHONE_TERMINAL_EARLY_DAC frames={} windows={windows} counts_500_ring_quiet={counts:?} longest_500_ring_quiet={longest:?} early_ptt_assert_release={ptt:?}",
+        pcm.len(),
+    );
+}
+
 pub(in super::super) fn exercise(
     (client, station, active): (&Client<'_>, &str, &Value),
     terminator: &str,
@@ -655,12 +693,16 @@ pub(in super::super) fn exercise(
     let final_ack = wire(socket, pending, "ACK").is_some();
     thread::sleep(Duration::from_secs(2));
     let end = position();
-    let cancel_quiet = end >= start + 64_000
-        && fs::read(&requests).unwrap() == spoken
-        && fs::read(&quiet.ptt).unwrap() == edges
-        && channel(&probes.dac, start, end)
-            .iter()
-            .all(|v| v.abs() < 0.001);
+    let sampled = end >= start + 64_000;
+    let speech_unchanged = fs::read(&requests).unwrap() == spoken;
+    let ptt_unchanged = fs::read(&quiet.ptt).unwrap() == edges;
+    let silent = channel(&probes.dac, start, end)
+        .iter()
+        .all(|v| v.abs() < 0.001);
+    eprintln!(
+        "PHONE_CANCEL sampled={sampled} speech_unchanged={speech_unchanged} ptt_unchanged={ptt_unchanged} silent={silent}"
+    );
+    let cancel_quiet = sampled && speech_unchanged && ptt_unchanged && silent;
     // A third dialog negotiates one source and keeps its original offered socket.
     // Only the final 200 unlocks uplink. Use different payloads on opposite sides
     // of the cut so a queued provisional suffix cannot satisfy the established oracle.
@@ -676,6 +718,7 @@ pub(in super::super) fn exercise(
         final_call.target,
         format!("sip:{NUMBER}@{}", socket.local_addr().unwrap())
     );
+    let early_ptt_start = fs::metadata(&probes.ptt).ok();
     let early = final_call
         .answer
         .replacen("SIP/2.0 200 ", "SIP/2.0 183 ", 1);
@@ -688,8 +731,10 @@ pub(in super::super) fn exercise(
         Some(101),
     );
     let start = position();
-    caller.audio(70, false);
-    let early_pcm = sustained(&channel(&probes.dac, start, position()), true);
+    let (send_span, max_late) = caller.provisional_train();
+    let early_dac = channel(&probes.dac, start, position());
+    let early_pcm = sustained(&early_dac, true);
+    let early_ptt = (!early_pcm).then(|| fs::read(&probes.ptt).ok()).flatten();
     media
         .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
@@ -759,6 +804,18 @@ pub(in super::super) fn exercise(
     eprintln!(
         "PHONE_PENDING_WITHDRAWN cancel=true final_ack=true unregistered=true active_station=true"
     );
+
+    if !early_pcm {
+        eprintln!(
+            "PHONE_TERMINAL_EARLY_RTP packets=70 span_us={} max_late_us={}",
+            send_span.as_micros(),
+            max_late.as_micros()
+        );
+        let edges = early_ptt_start
+            .and_then(|start| usize::try_from(start.len()).ok())
+            .and_then(|start| early_ptt.as_deref()?.get(start..));
+        report_early_dac(&early_dac, edges);
+    }
 
     Observation {
         early_pcm,

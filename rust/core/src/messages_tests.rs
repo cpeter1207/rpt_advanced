@@ -1,6 +1,4 @@
-use super::messages::{CatalogError, Message, MessageCatalog, MessageForms};
-
-const ENGLISH: &str = include_str!("../../../messages/en-US.ftl");
+use super::messages::{CatalogError, ENGLISH, Message, MessageCatalog, MessageForms};
 
 #[test]
 fn compound_duration_rejects_an_oversized_runtime_catalog_branch() {
@@ -25,6 +23,8 @@ fn private_phone_authentication_forms_have_no_credential_arguments() {
     for (prompt, expected) in [
         (Prompt::Login, "MAILBOX POUND"),
         (Prompt::Password, "PASSWORD POUND"),
+        (Prompt::Unavailable, "OPERATION UNAVAILABLE"),
+        (Prompt::Failed, "COMMAND FAILED"),
         (Prompt::Retry, "LOGIN FAILED MAILBOX POUND"),
     ] {
         let forms = catalog
@@ -847,4 +847,14 @@ fn voice_submenus_announce_hierarchical_back() {
             if symbol == '*' { "#0" } else { "*0" }
         );
     }
+}
+
+#[test]
+fn fluent_aliases_bound_the_first_character_and_byte_length() {
+    use super::messages::patterns::identifier;
+    assert!(identifier(&"X".repeat(63)));
+    for alias in ["", "0name", "_name", "-name", "port.name", &"X".repeat(64)] {
+        assert!(!identifier(alias));
+    }
+    assert!(identifier("port-a_2"));
 }

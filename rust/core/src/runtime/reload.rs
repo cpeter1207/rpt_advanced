@@ -167,6 +167,7 @@ impl<A: Send, C: Send> ReloadTransaction<A, C> {
         let mut drained = true;
         for (index, node) in runtime.nodes.iter_mut().enumerate() {
             if self.changed.contains(&index) || self.updated.contains(&node.name) {
+                node.control.revoke_ordinary_media();
                 stop_node(node, now_ms, &mut runtime.effects);
                 drained &= !node.device_open;
             }
@@ -342,6 +343,7 @@ impl<A: Send, C: Send> ReloadTransaction<A, C> {
                         Err(_) => self.restoring[position] = RestoreProgress::Failed,
                     },
                     RestoreProgress::Failed => {
+                        node.control.revoke_ordinary_media();
                         if !node.device.quiesce() {
                             break;
                         }

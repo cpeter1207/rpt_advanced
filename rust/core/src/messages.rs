@@ -6,26 +6,16 @@ mod prewarm;
 /// Configuration preparation of native Fluent locale overlays.
 pub mod projection;
 
+mod provider;
 use crate::schedule::{CivilTime, Weekday};
-use fluent_bundle::{FluentArgs, FluentResource, concurrent::FluentBundle};
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
-use unic_langid::LanguageIdentifier;
+use provider::{Handle, api, check, view};
+use std::{borrow::Cow, collections::BTreeMap};
+#[cfg(test)]
+#[path = "../../test-support/english.rs"]
+mod fixture;
+#[cfg(test)]
+pub(crate) use fixture::ENGLISH;
 
-const ENGLISH: &str = include_str!("../../../messages/en-US.ftl");
-const PACKAGE_DIRS: [&str; 2] = [
-    "/usr/share/rpt-advanced/messages",
-    "/usr/share/asterisk/rpt_advanced/messages",
-];
-const ADMIN_DIRS: [&str; 2] = [
-    "/etc/rpt_advanced/messages",
-    "/etc/asterisk/rpt_advanced/messages",
-];
 pub(crate) const MAX_MESSAGE_BYTES: usize = 127;
 /// Count audible source bytes without charging internal speech-assembly separators.
 pub(crate) fn speech_text_bytes(text: &str) -> usize {
@@ -41,56 +31,6 @@ pub(crate) fn speech_text_bytes(text: &str) -> usize {
 }
 
 const ATTRIBUTES: [&str; 3] = ["text", "tts", "morse"];
-const REQUIRED_IDS: &[&str] = &[
-    "remote-applied",
-    "remote-error",
-    "remote-value",
-    "remote-state",
-    "remote-field",
-    "remote-field-name",
-    "remote-field-value",
-    "remote-entry",
-    "remote-capability",
-    "remote-choice",
-    "remote-empty",
-    "remote-unit",
-    "remote-setting-name",
-    "no-links",
-    "link-status",
-    "last-keyed-none",
-    "last-keyed",
-    "peer-connected-local",
-    "peer-disconnected-local",
-    "peer-connected-third-party",
-    "peer-disconnected-third-party",
-    "day-of-week",
-    "greeting-morning",
-    "greeting-afternoon",
-    "greeting-evening",
-    "time-announcement",
-    "loop-rejected",
-    "remote-command-unsupported",
-    "dtmf-macro-stopped",
-    "phone-authentication",
-    "voice-menu",
-    "voice-announcement-choice",
-    "voice-unread",
-    "operation-result",
-    "phone-dial-failure",
-    "echo-peer-identity",
-    "priority-group-selected",
-    "priority-group-unavailable",
-    "scheduled-link-change",
-    "repeater-timed-out",
-    "repeater-timeout-cleared",
-    "duration-unit",
-    "duration-join",
-    "parrot-levels",
-    "pad-test-empty",
-    "pad-test-overflow",
-    "dtmf-symbol",
-    "incoming-text",
-];
 
 /// A typed built-in message request; callers cannot select arbitrary Fluent IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -474,7 +414,7 @@ impl<'a, F: FnMut(&'static str, BuiltInArgument<'a>)> BuiltInArguments<F> {
 pub enum CatalogError {
     /// A pad report contains symbols outside the DTMF alphabet.
     InvalidSymbol,
-    /// The required English catalog is invalid or incomplete.
+    /// The required packaged English catalog is missing, invalid or incomplete.
     InvalidEnglish,
     /// A formatted RF message exceeds the 127-byte telemetry bound.
     OutputTooLong,
@@ -482,93 +422,97 @@ pub enum CatalogError {
     InvalidMessage,
 }
 
-type Bundle = FluentBundle<Arc<FluentResource>>;
-
 #[derive(Default)]
 pub(crate) struct InheritedArguments {
     pub(crate) available: BTreeMap<String, MessageArgument>,
     pub(crate) unavailable: BTreeMap<String, String>,
 }
 
-enum CandidateText {
-    Form(String),
-    Unavailable(String),
-}
+type Arguments = BTreeMap<String, MessageArgument>;
 
-struct CatalogLayer {
-    bundle: Bundle,
-    resource: Arc<FluentResource>,
-    dependencies: std::sync::OnceLock<projection::Dependencies>,
-    // Complete lower same-language snapshots for argument-dependent per-form fallback.
-    lower: Vec<CatalogLayer>,
-    inherited: bool,
-}
-
-/// Immutable installed Fluent source layers in package/administrator precedence order.
-/// Each preparation gets a separate bundle based on these same pristine sources.
-pub struct InstalledMessageSources(BTreeMap<String, Vec<String>>);
-
-impl InstalledMessageSources {
-    /// Capture the installed locale files once on the management/bootstrap thread.
-    /// Missing optional translations use the same built-in English fallback as the runtime.
-    pub fn capture() -> Self {
-        Self::capture_from_catalog_dirs(&ADMIN_DIRS.map(Path::new), &PACKAGE_DIRS.map(Path::new))
-    }
-
-    fn capture_from_catalog_dirs(admin_dirs: &[&Path], package_dirs: &[&Path]) -> Self {
-        let mut layers = BTreeMap::<String, Vec<String>>::new();
-        for directory in package_dirs.iter().rev().chain(admin_dirs.iter().rev()) {
-            let Ok(entries) = fs::read_dir(directory) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("ftl") {
-                    continue;
-                }
-                let Some(language) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if language.parse::<unic_langid::LanguageIdentifier>().is_ok()
-                    && let Some(source) = read_optional(&path)
-                {
-                    layers.entry(language.into()).or_default().push(source);
-                }
-            }
-        }
-        Self(layers)
-    }
-    /// Build a fresh installed-only catalog without filesystem access.
-    pub fn catalog(&self, language: &str) -> Result<MessageCatalog, CatalogError> {
-        MessageCatalog::from_installed(language, |language, catalog| {
-            if let Some(layers) = self.0.get(language) {
-                for layer in layers {
-                    catalog.add_overlay(language, layer);
-                }
-            }
+impl MessageArgument {
+    fn spoken(text: &str, speech: &str) -> Self {
+        Self::Forms(MessageForms {
+            text: text.into(),
+            tts: speech.into(),
+            morse: text.into(),
         })
     }
+    fn literal(text: &str) -> Self {
+        Self::spoken(text, text)
+    }
 }
+
+/// Immutable installed Fluent layers captured once at bootstrap or module load.
+/// Each preparation validates a fresh generation from the same pristine snapshot.
+pub struct InstalledMessageSources(Result<Handle, CatalogError>);
+
+impl InstalledMessageSources {
+    /// Capture the package and both administrator directories in the provider.
+    pub fn capture() -> Self {
+        Self(api().and_then(|api| {
+            let table = api.catalog;
+            // SAFETY: the provider receives an exclusive empty output slot.
+            Handle::acquire(table.release.unwrap(), |slot| unsafe {
+                table.capture.unwrap()(slot)
+            })
+        }))
+    }
+
+    /// Prepare a candidate without rereading the filesystem.
+    pub fn catalog(&self, locale: &str) -> Result<MessageCatalog, CatalogError> {
+        let sources = self.0.as_ref().map_err(|e| *e)?;
+        let table = api()?.catalog;
+        // SAFETY: inputs remain live until the independent catalog is returned.
+        MessageCatalog::new(Handle::acquire(table.destroy.unwrap(), |out| unsafe {
+            table.prepare.unwrap()(sources.ptr(), view(locale), out)
+        })?)
+    }
+}
+
 /// One configuration generation's validated Fluent catalog.
 pub struct MessageCatalog {
-    english: CatalogLayer,
-    // Low-to-high precedence; lookup falls back separately for each attribute.
-    overlays: Vec<CatalogLayer>,
+    handle: Handle,
+    speech_is_english: bool,
     translation_warnings: Vec<String>,
+    names: Vec<String>,
     pub(crate) fallback_bindings: projection::MessageBindings,
     pub(crate) inherited_bindings: projection::MessageBindings,
-    inherited_definitions: BTreeMap<String, projection::LocalizedMessage>,
 }
 
 impl MessageCatalog {
+    fn new(handle: Handle) -> Result<Self, CatalogError> {
+        let mut catalog = Self {
+            handle,
+            speech_is_english: false,
+            translation_warnings: Vec::new(),
+            names: Vec::new(),
+            fallback_bindings: Default::default(),
+            inherited_bindings: Default::default(),
+        };
+        catalog.inspect()?;
+        Ok(catalog)
+    }
+
+    fn inspect(&mut self) -> Result<(), CatalogError> {
+        let table = api()?.catalog;
+        let mut info = Default::default();
+        // SAFETY: this catalog is live and all output slots are exclusive.
+        unsafe {
+            check(table.inspect.unwrap()(self.handle.ptr(), &mut info))?;
+            self.speech_is_english = info.speech_is_english != 0;
+            self.translation_warnings.clear();
+            for index in 0..info.warning_count {
+                let mut text = Default::default();
+                check(table.warning.unwrap()(self.handle.ptr(), index, &mut text))?;
+                self.translation_warnings.push(provider::copy(text));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn speech_is_english(&self) -> bool {
-        self.overlays
-            .last()
-            .unwrap_or(&self.english)
-            .bundle
-            .locales
-            .first()
-            .is_some_and(|locale| locale.language.as_str() == "en")
+        self.speech_is_english
     }
 
     /// Validation issues in the optional locale overlay; bad attributes use English fallback.
@@ -589,43 +533,7 @@ impl MessageCatalog {
     /// Missing translations use English. A malformed English source rejects the candidate
     /// generation, so the caller can keep the currently active catalog.
     pub fn load(locale: &str) -> Result<Self, CatalogError> {
-        let admin_dirs = ADMIN_DIRS.map(PathBuf::from);
-        let package_dirs = PACKAGE_DIRS.map(PathBuf::from);
-        Self::load_from_catalog_dirs(locale, &admin_dirs, &package_dirs)
-    }
-
-    fn load_from_catalog_dirs(
-        locale: &str,
-        admin_dirs: &[PathBuf],
-        package_dirs: &[PathBuf],
-    ) -> Result<Self, CatalogError> {
-        Self::from_installed(locale, |language, catalog| {
-            for directory in package_dirs.iter().rev().chain(admin_dirs.iter().rev()) {
-                if let Some(source) = read_optional(&catalog_path(directory, language)) {
-                    catalog.add_overlay(language, &source);
-                }
-            }
-        })
-    }
-
-    fn from_installed(
-        locale: &str,
-        mut layers: impl FnMut(&str, &mut Self),
-    ) -> Result<Self, CatalogError> {
-        let mut catalog = Self::from_sources("en-US", ENGLISH, None)?;
-        for language in std::iter::once("en-US").chain((locale != "en-US").then_some(locale)) {
-            let before = catalog.overlays.len();
-            layers(language, &mut catalog);
-            if language != "en-US"
-                && before == catalog.overlays.len()
-                && catalog.translation_warnings.is_empty()
-            {
-                catalog
-                    .translation_warnings
-                    .push("catalog unavailable".into());
-            }
-        }
-        Ok(catalog)
+        InstalledMessageSources::capture().catalog(locale)
     }
 
     /// Validate an English source and add a best-effort optional locale overlay.
@@ -634,48 +542,22 @@ impl MessageCatalog {
         english: &str,
         translation: Option<&str>,
     ) -> Result<Self, CatalogError> {
-        let english = parse_bundle("en-US", english).map_err(|_| CatalogError::InvalidEnglish)?;
-        validate_english(&english.bundle)?;
-        let (translated, translation_warnings) = if locale == "en-US" {
-            (None, Vec::new())
-        } else {
-            match translation {
-                None => (None, vec!["catalog unavailable".into()]),
-                Some(source) => match parse_bundle(locale, source) {
-                    Err(()) => (None, vec!["catalog is malformed".into()]),
-                    Ok(bundle) => {
-                        let warnings = validate_translation(&bundle.bundle, true);
-                        (Some(bundle), warnings)
-                    }
-                },
-            }
-        };
-        Ok(Self {
-            english,
-            overlays: translated.into_iter().collect(),
-            translation_warnings,
-            fallback_bindings: Default::default(),
-            inherited_bindings: Default::default(),
-            inherited_definitions: Default::default(),
-        })
-    }
-
-    fn add_overlay(&mut self, locale: &str, source: &str) {
-        match parse_bundle(locale, source) {
-            Ok(bundle) => {
-                self.translation_warnings
-                    .extend(validate_translation(&bundle.bundle, false));
-                self.overlays.push(bundle);
-            }
-            Err(()) => self
-                .translation_warnings
-                .push("catalog is malformed".into()),
-        }
+        let table = api()?.catalog;
+        // SAFETY: all spans remain live for this call. Missing and empty
+        // translations have distinct representations in the catalog ABI.
+        Self::new(Handle::acquire(table.destroy.unwrap(), |slot| unsafe {
+            table.from_sources.unwrap()(
+                view(locale),
+                view(english),
+                translation.map(view).unwrap_or_default(),
+                slot,
+            )
+        })?)
     }
 
     /// Format three RF variants, falling back independently to English per attribute.
     pub fn format(&self, message: &Message<'_>) -> Result<MessageForms, CatalogError> {
-        self.format_attributes(message.id(), |_| message.args())
+        self.format_named(message.id(), &message.captured_arguments())
     }
 
     /// Spell the callsign in speech while preserving its ordinary spelling in Morse and text.
@@ -685,19 +567,16 @@ impl MessageCatalog {
         spoken_callsign: &str,
         count: usize,
     ) -> Result<MessageForms, CatalogError> {
-        self.format_attributes("voice-unread", |attribute| {
-            let mut args = FluentArgs::new();
-            args.set(
-                "callsign",
-                if attribute == "tts" {
-                    spoken_callsign
-                } else {
-                    callsign
-                },
-            );
-            args.set("count", count);
-            args
-        })
+        self.format_named(
+            "voice-unread",
+            &BTreeMap::from([
+                (
+                    "callsign".into(),
+                    MessageArgument::spoken(callsign, spoken_callsign),
+                ),
+                ("count".into(), MessageArgument::Number(count as f64)),
+            ]),
+        )
     }
 
     /// Resolve the keypad labels shared by menu rendering and speech prewarming.
@@ -780,27 +659,18 @@ impl MessageCatalog {
         };
         let spoken_node = spell(node);
         let spoken_callsign = spell(callsign);
-        let identity = self.format_attributes("echo-peer-identity", |attribute| {
-            let mut args = FluentArgs::new();
-            args.set("mode", mode);
-            args.set(
-                "node",
-                if attribute == "tts" {
-                    &spoken_node
-                } else {
-                    node
-                },
-            );
-            args.set(
-                "callsign",
-                if attribute == "tts" {
-                    &spoken_callsign
-                } else {
-                    callsign
-                },
-            );
-            args
-        })?;
+
+        let identity = self.format_named(
+            "echo-peer-identity",
+            &BTreeMap::from([
+                ("mode".into(), MessageArgument::literal(mode)),
+                ("node".into(), MessageArgument::spoken(node, &spoken_node)),
+                (
+                    "callsign".into(),
+                    MessageArgument::spoken(callsign, &spoken_callsign),
+                ),
+            ]),
+        )?;
         let fields = match message {
             Message::PeerConnectedLocal { peer } | Message::PeerDisconnectedLocal { peer } => {
                 vec![("peer", *peer)]
@@ -811,18 +681,16 @@ impl MessageCatalog {
             }
             _ => return Err(CatalogError::InvalidMessage),
         };
-        self.format_attributes(message.id(), |attribute| {
-            let mut args = message.args();
-            for (key, value) in &fields {
-                if crate::link::PeerIdentity::from_operator(value).is_ok_and(|id| {
-                    id.protocol() == crate::link::ProtocolId::EchoLink && id.node() == Some(node)
-                }) {
-                    args.set(*key, identity.attribute(attribute));
-                }
+
+        let mut args = message.captured_arguments();
+        for (key, value) in &fields {
+            if crate::link::PeerIdentity::from_operator(value).is_ok_and(|id| {
+                id.protocol() == crate::link::ProtocolId::EchoLink && id.node() == Some(node)
+            }) {
+                args.insert((*key).into(), MessageArgument::Forms(identity.clone()));
             }
-            args
-        })
-        .map(Some)
+        }
+        self.format_named(message.id(), &args).map(Some)
     }
 
     /// Attribute incoming human text without interpreting its body as a template.
@@ -838,191 +706,49 @@ impl MessageCatalog {
             .map(|c| c.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        self.format_bounded_attributes(
+
+        let kind = if source.bytes().all(|byte| byte.is_ascii_digit()) {
+            "node"
+        } else {
+            "callsign"
+        };
+        self.compound(
             "incoming-text",
-            |attribute| {
-                let mut args = FluentArgs::new();
-                args.set(
-                    "source",
-                    if attribute == "tts" {
-                        spoken.as_str()
-                    } else {
-                        source
-                    },
-                );
-                args.set(
-                    "kind",
-                    if source.bytes().all(|byte| byte.is_ascii_digit()) {
-                        "node"
-                    } else {
-                        "callsign"
-                    },
-                );
-                args.set("body", body);
-                args
-            },
-            |_| MAX_MESSAGE_BYTES + spoken.len() + body.len(),
+            &BTreeMap::from([
+                ("source".into(), MessageArgument::spoken(source, &spoken)),
+                ("kind".into(), MessageArgument::literal(kind)),
+                ("body".into(), MessageArgument::literal(body)),
+            ]),
         )
     }
 
-    /// Use the real built-in contract during static validation for structural packaged parts.
-    pub(crate) fn validate_named(
+    /// Format a validated configuration-selected ID. Arguments are always literal data.
+    pub fn format_named(&self, id: &str, args: &Arguments) -> Result<MessageForms, CatalogError> {
+        self.format_with(id, args, api()?.catalog.format.unwrap())
+    }
+
+    // Only the four typed compound built-ins have a budget beyond a single literal.
+    fn compound(&self, id: &str, args: &Arguments) -> Result<MessageForms, CatalogError> {
+        self.format_with(id, args, api()?.catalog.format_bounded_attributes.unwrap())
+    }
+
+    fn format_with(
         &self,
         id: &str,
-        args: &BTreeMap<String, MessageArgument>,
+        args: &Arguments,
+        format: provider::Format,
     ) -> Result<MessageForms, CatalogError> {
-        self.format_attributes(id, |attribute| {
-            let mut values = required_sample_args(id);
-            set_named_arguments(&mut values, args, attribute);
-            values
-        })
-    }
-
-    /// Format a validated configuration-selected ID; arguments are data, never content tokens.
-    pub fn format_named(
-        &self,
-        id: &str,
-        args: &BTreeMap<String, MessageArgument>,
-    ) -> Result<MessageForms, CatalogError> {
-        self.format_attributes(id, |attribute| named_arguments(args, attribute))
-    }
-
-    /// Format each candidate with the arguments supplied by its own declaration scope.
-    pub(crate) fn format_named_scoped(
-        &self,
-        id: &str,
-        current: &BTreeMap<String, MessageArgument>,
-        inherited: &InheritedArguments,
-    ) -> Result<MessageForms, CatalogError> {
-        self.format_candidates(
-            false,
-            |_| MAX_MESSAGE_BYTES,
-            |layer, attr| {
-                let message = layer.bundle.get_message(id)?;
-                let pattern = message.get_attribute(attr)?.value();
-                let args = named_arguments(
-                    if layer.inherited {
-                        &inherited.available
-                    } else {
-                        current
-                    },
-                    attr,
-                );
-                format_candidate_pattern(
-                    &layer.bundle,
-                    pattern,
-                    &args,
-                    layer.inherited.then_some(inherited),
-                    |text| {
-                        attr != "morse"
-                            || crate::runtime::morse_text(text).is_some()
-                            || (id == "remote-unit" && text.is_empty())
-                    },
-                )
-            },
-        )
-    }
-
-    fn format_attributes<'a>(
-        &self,
-        id: &str,
-        arguments: impl Fn(&str) -> FluentArgs<'a>,
-    ) -> Result<MessageForms, CatalogError> {
-        self.format_bounded_attributes(id, arguments, |_| MAX_MESSAGE_BYTES)
-    }
-
-    /// Compose already-bounded fragments without applying the single-fragment limit twice.
-    /// Each audience's budget includes its inputs and at most one catalog-sized literal.
-    fn format_bounded_attributes<'a>(
-        &self,
-        id: &str,
-        arguments: impl Fn(&str) -> FluentArgs<'a>,
-        maximum: impl Fn(&str) -> usize,
-    ) -> Result<MessageForms, CatalogError> {
-        self.format_checked(arguments, maximum, |bundle, attribute, args| {
-            let output = format_attribute(bundle, id, attribute, args)?;
-            // Named playback checks projected Morse per candidate, including lower same-locale forms.
-            let require = self.english.dependencies.get().is_some()
-                && attribute == "morse"
-                && !(id == "remote-unit" && output.is_empty());
-            (!require || crate::runtime::morse_text(&output).is_some()).then_some(output)
-        })
-    }
-
-    fn format_checked<'a>(
-        &self,
-        arguments: impl Fn(&str) -> FluentArgs<'a>,
-        maximum: impl Fn(&str) -> usize,
-        format: impl Fn(&Bundle, &str, &FluentArgs<'_>) -> Option<String>,
-    ) -> Result<MessageForms, CatalogError> {
-        self.format_candidates(false, maximum, |layer, attr| {
-            format(&layer.bundle, attr, &arguments(attr)).map(CandidateText::Form)
-        })
-    }
-
-    fn format_candidates(
-        &self,
-        english_only: bool,
-        maximum: impl Fn(&str) -> usize,
-        format: impl Fn(&CatalogLayer, &str) -> Option<CandidateText>,
-    ) -> Result<MessageForms, CatalogError> {
-        let mut output = Vec::with_capacity(3);
-        for attribute in ATTRIBUTES {
-            let mut too_long = false;
-            let text = self
-                .overlays
-                .iter()
-                .rev()
-                .chain(std::iter::once(&self.english))
-                .flat_map(|layer| std::iter::once(layer).chain(layer.lower.iter().rev()))
-                .find_map(|bundle| {
-                    if english_only && !std::ptr::eq(bundle, &self.english) {
-                        return None;
-                    }
-                    let candidate = format(bundle, attribute)?;
-                    let CandidateText::Form(text) = candidate else {
-                        return Some(candidate);
-                    };
-                    if text.contains('\0') {
-                        return None;
-                    }
-                    let length = if attribute == "tts" {
-                        speech_text_bytes(&text)
-                    } else {
-                        text.len()
-                    };
-                    if length > maximum(attribute) {
-                        too_long = true;
-                        None
-                    } else {
-                        Some(CandidateText::Form(text))
-                    }
-                })
-                .ok_or(if too_long {
-                    CatalogError::OutputTooLong
-                } else {
-                    CatalogError::InvalidMessage
-                })?;
-            match text {
-                CandidateText::Form(text) => output.push(text),
-                CandidateText::Unavailable(label) => {
-                    let argument = MessageArgument::Forms(MessageForms {
-                        text: label.clone(),
-                        tts: label.clone(),
-                        morse: label,
-                    });
-                    return self.format_named(
-                        "site-value-unavailable",
-                        &BTreeMap::from([("label".into(), argument)]),
-                    );
-                }
-            }
-        }
-        let mut output = output.into_iter();
-        Ok(MessageForms {
-            text: output.next().expect("three requested attributes"),
-            tts: output.next().expect("three requested attributes"),
-            morse: output.next().expect("three requested attributes"),
+        let args = provider::arguments(args);
+        // SAFETY: both the typed data and their backing strings are borrowed until return.
+        provider::render(|sink, context| unsafe {
+            format(
+                self.handle.ptr(),
+                view(id),
+                args.as_ptr(),
+                args.len(),
+                sink,
+                context,
+            )
         })
     }
 
@@ -1061,27 +787,18 @@ impl MessageCatalog {
         }
         let mut forms = parts.remove(0);
         for (index, part) in parts.iter().enumerate() {
-            forms = self.format_bounded_attributes(
+            let position = if index + 1 == parts.len() {
+                "last"
+            } else {
+                "more"
+            };
+            forms = self.compound(
                 "duration-join",
-                |attribute| {
-                    let mut args = FluentArgs::new();
-                    args.set("head", forms.attribute(attribute));
-                    args.set("tail", part.attribute(attribute));
-                    args.set(
-                        "position",
-                        if index + 1 == parts.len() {
-                            "last"
-                        } else {
-                            "more"
-                        },
-                    );
-                    args
-                },
-                |attribute| {
-                    MAX_MESSAGE_BYTES
-                        + forms.attribute(attribute).len()
-                        + part.attribute(attribute).len()
-                },
+                &BTreeMap::from([
+                    ("head".into(), MessageArgument::Forms(forms)),
+                    ("tail".into(), MessageArgument::Forms(part.clone())),
+                    ("position".into(), MessageArgument::literal(position)),
+                ]),
             )?;
         }
         Ok(forms)
@@ -1095,14 +812,10 @@ impl MessageCatalog {
         local: CivilTime,
     ) -> Result<MessageForms, CatalogError> {
         let duration = self.format_duration(seconds, local)?;
-        self.format_bounded_attributes(
+
+        self.compound(
             "repeater-timed-out",
-            |attribute| {
-                let mut args = FluentArgs::new();
-                args.set("duration", duration.attribute(attribute));
-                args
-            },
-            |attribute| MAX_MESSAGE_BYTES + duration.attribute(attribute).len(),
+            &BTreeMap::from([("duration".into(), MessageArgument::Forms(duration))]),
         )
     }
 
@@ -1127,20 +840,11 @@ impl MessageCatalog {
             connecting,
             time_remaining: &duration.text,
         };
-        self.format_bounded_attributes(
-            "scheduled-link-change",
-            |attribute| {
-                let mut args = warning.args();
-                args.set("target", target.attribute(attribute));
-                args.set("time_remaining", duration.attribute(attribute));
-                args
-            },
-            |attribute| {
-                MAX_MESSAGE_BYTES
-                    + target.attribute(attribute).len()
-                    + duration.attribute(attribute).len()
-            },
-        )
+
+        let mut args = warning.captured_arguments();
+        args.insert("target".into(), MessageArgument::Forms(target.clone()));
+        args.insert("time_remaining".into(), MessageArgument::Forms(duration));
+        self.compound("scheduled-link-change", &args)
     }
 
     /// Compose one local pad reply from at most 128 independently bounded fragments.
@@ -1249,15 +953,6 @@ impl Message<'_> {
             captured.insert(name.into(), argument);
         }));
         captured
-    }
-
-    fn args(&self) -> FluentArgs<'_> {
-        let mut args = FluentArgs::new();
-        self.write_arguments(BuiltInArguments(|name, value| match value {
-            BuiltInArgument::Text(value) => args.set(name, value),
-            BuiltInArgument::Number(value) => args.set(name, value),
-        }));
-        args
     }
 
     fn write_arguments<'a>(
@@ -1434,255 +1129,6 @@ impl Message<'_> {
             }
         }
     }
-}
-
-fn named_arguments<'a>(
-    args: &'a BTreeMap<String, MessageArgument>,
-    attribute: &str,
-) -> FluentArgs<'a> {
-    let mut values = FluentArgs::new();
-    set_named_arguments(&mut values, args, attribute);
-    values
-}
-
-fn set_named_arguments<'a>(
-    values: &mut FluentArgs<'a>,
-    args: &'a BTreeMap<String, MessageArgument>,
-    attribute: &str,
-) {
-    for (name, value) in args {
-        match value {
-            MessageArgument::Number(value) => values.set(name, *value),
-            MessageArgument::Forms(forms) => values.set(name, forms.attribute(attribute)),
-        }
-    }
-}
-
-fn parse_bundle(locale: &str, source: &str) -> Result<CatalogLayer, ()> {
-    let locale: LanguageIdentifier = locale.parse().map_err(|_| ())?;
-    let resource = Arc::new(FluentResource::try_new(source.to_owned()).map_err(|_| ())?);
-    let mut bundle = FluentBundle::new_concurrent(vec![locale]);
-    bundle.set_use_isolating(false);
-    bundle.add_builtins().map_err(|_| ())?;
-    bundle.add_resource(resource.clone()).map_err(|_| ())?;
-    Ok(CatalogLayer {
-        bundle,
-        resource,
-        dependencies: Default::default(),
-        lower: Vec::new(),
-        inherited: false,
-    })
-}
-
-fn validate_english(bundle: &Bundle) -> Result<(), CatalogError> {
-    for id in REQUIRED_IDS {
-        let Some(message) = bundle.get_message(id) else {
-            return Err(CatalogError::InvalidEnglish);
-        };
-        let args = required_sample_args(id);
-        for attribute in ATTRIBUTES {
-            let Some(pattern) = message.get_attribute(attribute).map(|value| value.value()) else {
-                return Err(CatalogError::InvalidEnglish);
-            };
-            let mut errors = Vec::new();
-            let output = bundle.format_pattern(pattern, Some(&args), &mut errors);
-            if !errors.is_empty() || output.len() > MAX_MESSAGE_BYTES {
-                return Err(CatalogError::InvalidEnglish);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_translation(bundle: &Bundle, require_builtin_attributes: bool) -> Vec<String> {
-    let mut warnings = Vec::new();
-    for id in REQUIRED_IDS {
-        let args = required_sample_args(id);
-        for attribute in ATTRIBUTES {
-            if !require_builtin_attributes
-                && bundle
-                    .get_message(id)
-                    .and_then(|message| message.get_attribute(attribute))
-                    .is_none()
-            {
-                continue;
-            }
-            if format_attribute(bundle, id, attribute, &args)
-                .is_none_or(|text| text.len() > MAX_MESSAGE_BYTES)
-            {
-                warnings.push(format!("{id}.{attribute} falls back to English"));
-            }
-        }
-    }
-    warnings
-}
-
-fn required_sample_args(id: &str) -> FluentArgs<'static> {
-    let mut args = FluentArgs::new();
-    if id.starts_with("remote-") && id != "remote-command-unsupported" {
-        for (name, value) in [
-            ("reason", "busy"),
-            ("value", "146520000"),
-            ("field", "rx_hz"),
-            ("state", "applied"),
-            ("catalog", "memories"),
-            ("name", "local repeater"),
-        ] {
-            args.set(name, value);
-        }
-        for (name, value) in [
-            ("code", 0),
-            ("selector", 1),
-            ("units", 1),
-            ("available", 1),
-            ("enum", 1),
-            ("read", 1),
-            ("write", 1),
-            ("minimum", 0),
-            ("maximum", 48000),
-            ("places", 0),
-        ] {
-            args.set(name, value);
-        }
-        return args;
-    }
-    match id {
-        "phone-dial-failure" => args.set("reason", "busy"),
-        "operation-result" => args.set("result", "failed"),
-        "phone-authentication" => {
-            args.set("state", "login");
-        }
-        "voice-menu" => {
-            args.set("state", "menu");
-            args.set("voice", "shown");
-            args.set("phone", "shown");
-            args.set("announcement", "shown");
-            args.set("terminator", "pound");
-            args.set("back", "star");
-            args.set("review_action", "send");
-        }
-        "voice-announcement-choice" => {
-            args.set("name", "Test announcement");
-            args.set("terminator", "pound");
-            args.set("back", "star");
-        }
-        "voice-unread" => {
-            args.set("callsign", "K1ABC");
-            args.set("count", 2);
-        }
-        "echo-peer-identity" => {
-            args.set("mode", "both");
-            args.set("node", "123456");
-            args.set("callsign", "W1XYZ-R");
-        }
-        "incoming-text" => {
-            args.set("source", "2000");
-            args.set("kind", "node");
-            args.set("body", "test message");
-        }
-        "dtmf-symbol" => {
-            args.set("symbol", "*");
-            args.set("kind", "star");
-        }
-        "link-status" => {
-            args.set("count", 2);
-            args.set("peer", "2000");
-            args.set("mode", "transceive");
-        }
-        "last-keyed" | "peer-connected-local" | "peer-disconnected-local" => {
-            args.set("peer", "2000");
-        }
-        "peer-connected-third-party" | "peer-disconnected-third-party" => {
-            args.set("first", "1000");
-            args.set("second", "2000");
-        }
-        "day-of-week" => args.set("day", "friday"),
-        "time-announcement" => {
-            args.set("greeting_text", "Good Morning");
-            args.set("greeting_tts", "Good morning");
-            args.set("time", "12:00 AM");
-        }
-        "loop-rejected" | "remote-command-unsupported" => args.set("node", "2000"),
-        "priority-group-selected" => {
-            args.set("group", "test group");
-            args.set("peer", "2000");
-        }
-        "priority-group-unavailable" => args.set("group", "test group"),
-        "scheduled-link-change" => {
-            args.set("target", "test group");
-            args.set("direction", "connect");
-            args.set("time_remaining", "1 minute");
-        }
-        "repeater-timed-out" => args.set("duration", "3 minutes"),
-        "duration-unit" => {
-            args.set("unit", "second");
-            args.set("count", 60);
-        }
-        "duration-join" => {
-            args.set("head", "1 minute");
-            args.set("tail", "30 seconds");
-            args.set("position", "last");
-        }
-        "parrot-levels" => {
-            args.set("peak_dbfs", -3);
-            args.set("rms_dbfs", -18);
-        }
-        _ => {}
-    }
-    args
-}
-
-// Resolve first so only variables the chosen Fluent branch actually reads can replace the segment.
-fn format_candidate_pattern(
-    bundle: &Bundle,
-    pattern: &fluent_syntax::ast::Pattern<&str>,
-    args: &FluentArgs<'_>,
-    inherited: Option<&InheritedArguments>,
-    valid: impl FnOnce(&str) -> bool,
-) -> Option<CandidateText> {
-    use fluent_bundle::{
-        FluentError,
-        resolver::{ResolverError, errors::ReferenceKind},
-    };
-    let mut errors = Vec::new();
-    let rendered = bundle.format_pattern(pattern, Some(args), &mut errors);
-    if errors.is_empty() {
-        return valid(&rendered).then(|| CandidateText::Form(rendered.into_owned()));
-    }
-    let inherited = inherited?;
-    errors.iter().find_map(|error| {
-        let FluentError::ResolverError(ResolverError::Reference(ReferenceKind::Variable { id })) =
-            error
-        else {
-            return None;
-        };
-        inherited
-            .unavailable
-            .get(id)
-            .cloned()
-            .map(CandidateText::Unavailable)
-    })
-}
-
-fn format_attribute(
-    bundle: &Bundle,
-    id: &str,
-    attribute: &str,
-    args: &FluentArgs<'_>,
-) -> Option<String> {
-    let message = bundle.get_message(id)?;
-    let pattern = message.get_attribute(attribute)?.value();
-    let mut errors = Vec::new();
-    let rendered = bundle.format_pattern(pattern, Some(args), &mut errors);
-    errors.is_empty().then(|| rendered.into_owned())
-}
-
-fn catalog_path(directory: &Path, locale: &str) -> PathBuf {
-    directory.join(format!("{locale}.ftl"))
-}
-
-fn read_optional(path: &Path) -> Option<String> {
-    fs::read_to_string(path).ok()
 }
 
 #[cfg(test)]

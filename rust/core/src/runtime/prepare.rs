@@ -30,6 +30,100 @@ pub trait NativeSpeechPreparer {
     fn speech(&self, request: &SpeechRequest<'_>) -> Result<PreparedAudio, MediaError>;
 }
 
+/// Immutable scoped authority and a one-way admission fence for ordinary media.
+/// Retiring it stops new offers, not playback of samples already admitted.
+#[derive(Clone)]
+pub struct OrdinaryMediaAuthority {
+    port: crate::config::resources::candidate::ResourceId,
+    messages: std::sync::Arc<crate::config::resources::profiles::public_messages::ScopedMessages>,
+    generation: u64,
+    selection: std::sync::Arc<MediaSelection>,
+}
+
+struct MediaSelection {
+    phase: std::sync::atomic::AtomicU8,
+    catalog_correlation: std::sync::OnceLock<uuid::Uuid>,
+}
+
+impl OrdinaryMediaAuthority {
+    const DORMANT: u8 = 0;
+    const SELECTED: u8 = 1;
+    const RETIRED: u8 = 2;
+
+    pub(super) fn new(
+        port: crate::config::resources::candidate::ResourceId,
+        messages: std::sync::Arc<
+            crate::config::resources::profiles::public_messages::ScopedMessages,
+        >,
+        generation: u64,
+    ) -> Self {
+        Self {
+            port,
+            messages,
+            generation,
+            selection: std::sync::Arc::new(MediaSelection {
+                phase: Self::DORMANT.into(),
+                catalog_correlation: std::sync::OnceLock::new(),
+            }),
+        }
+    }
+
+    /// The registered radio-port resource, not an account, callsign, or pathname.
+    pub fn port(&self) -> crate::config::resources::candidate::ResourceId {
+        self.port
+    }
+
+    /// The exact authorized scope and immutable catalog from this configuration.
+    pub fn messages(&self) -> &crate::config::resources::profiles::public_messages::ScopedMessages {
+        &self.messages
+    }
+
+    /// The configuration session's generation, independent of an individual playback serial.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Initialize one opaque correlation for this immutable media scope, off the audio callback.
+    ///
+    /// This ID does not grant admission. The caller owns the already-selected transport policy.
+    pub fn initialize_catalog_correlation(
+        &self,
+        create: impl FnOnce() -> uuid::Uuid,
+    ) -> uuid::Uuid {
+        *self.selection.catalog_correlation.get_or_init(create)
+    }
+
+    /// Read the same opaque correlation without minting a new ID during publication.
+    pub fn catalog_correlation(&self) -> Option<uuid::Uuid> {
+        self.selection.catalog_correlation.get().copied()
+    }
+
+    /// Check before starting an offer or admitting new audio for this owner.
+    pub fn admits_new_work(&self) -> bool {
+        self.selection
+            .phase
+            .load(std::sync::atomic::Ordering::Acquire)
+            == Self::SELECTED
+    }
+
+    pub(super) fn select(&self) {
+        use std::sync::atomic::Ordering;
+        // A retired identity can never be selected again.
+        let _ = self.selection.phase.compare_exchange(
+            Self::DORMANT,
+            Self::SELECTED,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn retire(&self) {
+        self.selection
+            .phase
+            .store(Self::RETIRED, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Required per-generation producer for every telemetry PCM source.
 pub trait NativeMediaPreparer: NativeFilePreparer + NativeSpeechPreparer {
     /// Create the station producer before any telemetry is registered for this generation.
@@ -38,6 +132,14 @@ pub trait NativeMediaPreparer: NativeFilePreparer + NativeSpeechPreparer {
         node: &str,
         generation: u64,
     ) -> Result<Box<dyn StationMediaSession>, MediaError>;
+
+    /// Create the scoped producer before publication; ordinary authority begins dormant.
+    fn station_for_scope(
+        &self,
+        authority: OrdinaryMediaAuthority,
+    ) -> Result<Box<dyn StationMediaSession>, MediaError> {
+        self.station(&authority.port().to_string(), authority.generation())
+    }
 }
 
 /// A preparation or lifecycle failure leaves the previous runtime configuration published.
@@ -157,6 +259,7 @@ type PreparedController = (
     ResolvedIdentifierSettings,
     Box<dyn StationMediaSession>,
     super::composition::MessageRecipes,
+    OrdinaryMediaAuthority,
 );
 
 fn set_timeout_media(

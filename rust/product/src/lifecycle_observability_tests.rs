@@ -350,7 +350,7 @@ fn mapped_dtmf_feedback_omits_empty_locale_text() {
     use crate::management::{Effect, maintenance::QueryResult};
     use rpt_advanced_core::messages::{Message, MessageCatalog};
 
-    let english = include_str!("../../../messages/en-US.ftl");
+    let english = crate::fixture::english::ENGLISH;
     let replies =
         MessageCatalog::from_sources("fr", english, Some("no-links =\n    .text = { \"\" }"))
             .unwrap();

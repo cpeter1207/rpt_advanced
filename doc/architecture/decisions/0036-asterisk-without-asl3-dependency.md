@@ -1,6 +1,7 @@
 # ADR 0036: Asterisk integration without an ASL3 dependency
 
-Status: Implemented for the current Asterisk and standalone compositions
+Status: Historical. New RPT Advanced releases use Standalone only.
+USBRadioPlus remains separate.
 
 ## Context
 

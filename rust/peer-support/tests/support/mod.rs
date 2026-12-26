@@ -3,6 +3,15 @@ mod fixture;
 pub use fixture::Fixture;
 impl Fixture {
     pub fn peer(&self) -> std::sync::Arc<rptadv_peer_support::echolink::host::Peer> {
+        self.peer_with_account().0
+    }
+
+    pub fn peer_with_account(
+        &self,
+    ) -> (
+        std::sync::Arc<rptadv_peer_support::echolink::host::Peer>,
+        std::sync::Arc<rptadv_peer_support::echolink::host::Account>,
+    ) {
         use rptadv_peer_support::echolink::{abi, host::Provider};
         let library = unsafe { libloading::Library::new(&self.0) }.unwrap();
         let provider = unsafe { Provider::load(&self.0, &abi::RuntimeConfig::default()) }.unwrap();
@@ -29,7 +38,7 @@ impl Fixture {
             unsafe { library.get::<unsafe extern "C" fn() -> *mut abi::Qso>(b"fixture_peer\0") }
                 .unwrap();
         let mut taken = 0;
-        unsafe {
+        let peer = unsafe {
             account.take_pending(&abi::Event {
                 struct_size: std::mem::size_of::<abi::Event>() as u32,
                 kind: 1,
@@ -39,6 +48,7 @@ impl Fixture {
                 taken: &mut taken,
             })
         }
-        .unwrap()
+        .unwrap();
+        (peer, account)
     }
 }

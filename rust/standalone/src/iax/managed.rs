@@ -2,6 +2,7 @@
 
 use super::{IaxClient, IaxError, IaxPeer, IaxServer};
 use crate::host_services::input;
+pub use rptadv_peer_support::allstarlink::Authority;
 use std::ffi::c_void;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,21 +23,6 @@ fn drain_iax_datagrams(
         }
     }
     Ok(())
-}
-
-/// Exact local identity supplied by the authenticated product selection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Authority {
-    /// Registered local port UUID, independent of the operator's display key.
-    pub station: [u8; 16],
-    /// Registered account UUID. Deleting and recreating an account changes this.
-    pub account: [u8; 16],
-    /// Generation of this account authority, stable for retained peer media.
-    pub generation: NonZeroU64,
-    /// Numeric IAX called/calling number on the wire.
-    pub wire: NonZeroU64,
-    /// UDP port shared by accounts at this local endpoint.
-    pub port: NonZeroU16,
 }
 
 type Groups = BTreeMap<NonZeroU16, BTreeMap<NonZeroU64, Authority>>;
@@ -848,10 +834,27 @@ mod tests {
             Some(changed)
         );
         assert!(UdpSocket::bind(address).is_err());
-        listeners.prepare(Some(number(5)), number(6), &[]).unwrap();
-        listeners.apply(number(6), &client, |_| Ok(())).unwrap();
+        // An unchanged retained listener must succeed without rebinding. Exercise
+        // this independently of the random order of occupied ephemeral ports.
+        listeners
+            .prepare(Some(number(5)), number(6), &[changed])
+            .unwrap();
+        listeners
+            .apply(number(6), &client, |_| panic!("retained listener rebound"))
+            .unwrap();
         listeners.publish(number(6)).unwrap();
         listeners.finish(number(6)).unwrap();
+        assert_eq!(
+            listeners.authority(changed.port, changed.wire),
+            Some(changed)
+        );
+        assert!(UdpSocket::bind(address).is_err());
+        check_wire(&mut listeners, client.clone(), changed, None);
+
+        listeners.prepare(Some(number(6)), number(7), &[]).unwrap();
+        listeners.apply(number(7), &client, |_| Ok(())).unwrap();
+        listeners.publish(number(7)).unwrap();
+        listeners.finish(number(7)).unwrap();
         drop(UdpSocket::bind(address).unwrap());
     }
 

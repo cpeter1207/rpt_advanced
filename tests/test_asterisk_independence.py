@@ -53,6 +53,15 @@ PORTABLE_DESCRIPTOR_CLIENTS = {
     # The optional recurrence getter is resolved from the schedule DSO at runtime.
     "rust/core/src/schedule/recurrence.rs": None,
 }
+# The installed media header supplies both descriptor getters through bindgen.
+# Core defines callbacks and holds table pointers without declaring foreign items.
+CATALOG_PROVIDER = "rust/core/src/messages/provider.rs"
+CATALOG_CALLBACKS = {
+    "rust/core/src/messages/patterns.rs": "collect",
+    "rust/core/src/messages/prewarm.rs": "receive",
+    "rust/core/src/messages/projection.rs": "named|empty|binding|rejected",
+    CATALOG_PROVIDER: "receive",
+}
 PORTABLE_CALLBACK_TESTS = {
     "rust/core/src/audio/tone_tests.rs",
     "rust/core/src/audio/morse_tests.rs",
@@ -145,14 +154,32 @@ def check_rust_source(root: Path) -> list[str]:
         for source in sorted((core / "src").rglob("*.rs")):
             relative = source.relative_to(root).as_posix()
             contents = source.read_text(encoding="utf-8")
+            callbacks = CATALOG_CALLBACKS.get(relative)
             allowed = (
                 relative in PORTABLE_DESCRIPTOR_CLIENTS
                 or relative in PORTABLE_CALLBACK_TESTS
+                or callbacks is not None
             )
             if allowed and FORBIDDEN_RUST_ADAPTER.search(NON_CODE.sub("", contents)):
                 violations.append(f"{relative} imports host API")
             if not allowed:
                 if RUST_FFI.search(contents):
+                    violations.append(f"{relative} imports a C ABI")
+                continue
+            if callbacks is not None:
+                remaining = re.sub(
+                    rf'\bunsafe\s+extern\s*"C"\s+fn\s+(?:{callbacks})\s*\(',
+                    "",
+                    contents,
+                )
+                if relative == CATALOG_PROVIDER:
+                    remaining = re.sub(
+                        r"\btype\s+(Release|Format)\s*=\s*"
+                        r'unsafe\s+extern\s*"C"\s+fn\s*\(',
+                        "",
+                        remaining,
+                    )
+                if re.search(rf"\bextern\b|{RUST_LINK_ATTRIBUTE}", remaining):
                     violations.append(f"{relative} imports a C ABI")
                 continue
             expected = PORTABLE_DESCRIPTOR_CLIENTS.get(relative)
@@ -293,6 +320,31 @@ def verify_examples() -> None:
             'type RecurrenceGetter = unsafe extern "C" fn() -> *const Descriptor;\n'
         )
         write(root, recurrence, getter_type)
+
+        # These are local callbacks and table entries supplied by the media SDK.
+        messages = "rust/core/src/messages"
+        provider = f"{messages}/provider.rs"
+        callbacks = (
+            'type Release = unsafe extern "C" fn(*mut c_void);\n'
+            'type Format = unsafe extern "C" fn() -> i32;\n'
+            'unsafe extern "C" fn receive() {}\n'
+        )
+        write(root, provider, callbacks)
+        write(root, f"{messages}/patterns.rs", 'unsafe extern "C" fn collect() {}\n')
+        write(root, f"{messages}/prewarm.rs", 'unsafe extern "C" fn receive() {}\n')
+        write(root, f"{messages}/projection.rs", 'unsafe extern "C" fn named() {}\n')
+        check_tree(root)
+        for addition, diagnostic in (
+            ('unsafe extern "C" { fn receive(); }\n', "imports a C ABI"),
+            ('unsafe extern "C" fn unrelated() {}\n', "imports a C ABI"),
+            ('type Other = unsafe extern "C" fn();\n', "imports a C ABI"),
+            ('unsafe extern "C" /* tag */ { fn arbitrary(); }\n', "imports a C ABI"),
+            ('#[link(name = "host")]\n', "imports a C ABI"),
+            ("fn radio() { ast_radio_get_state(); }\n", "imports host API"),
+        ):
+            write(root, provider, callbacks + addition)
+            expect_violation(root, f"{provider} {diagnostic}")
+        write(root, provider, callbacks)
         for name in ("tone_tests", "morse_tests"):
             write(
                 root,

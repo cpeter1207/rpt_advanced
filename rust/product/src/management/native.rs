@@ -404,14 +404,14 @@ impl Runtime for NativeRuntime {
     }
     fn verify_speech_model(
         &self,
-        model: &std::path::Path,
+        model: &std::fs::File,
+        config: &std::fs::File,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), Fault> {
-        let media = self
-            .engine
-            .run(|host| Ok(host.media.clone()))
+        self.engine
+            .run(|_| Ok(()))
             .map_err(|_| Fault::Unavailable)?;
-        super::speech_voices::probe(&media, model, cancelled)
+        super::speech_voices::verify_draft(model, config, cancelled)
     }
 
     fn supports_radio_preview(&self) -> bool {

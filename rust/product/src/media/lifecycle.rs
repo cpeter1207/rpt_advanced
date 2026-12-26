@@ -1,22 +1,31 @@
-//! Shared setup and retirement workers for exclusively owned, transferable provider streams.
-use super::{Cancellation, Context, JobControl, ProviderStream, StreamStep, raw_cancellation};
-use rpt_advanced_core::media::{MediaError, PreparedAudio, SpeechSource, UploadedSound};
+//! Bounded file setup and retirement off the station producer.
+use super::JobControl;
+#[cfg(test)]
+use super::{Cancellation, Context, ProviderStream, StreamStep, raw_cancellation};
+use rpt_advanced_core::media::MediaError;
+#[cfg(test)]
+use rpt_advanced_core::media::{PreparedAudio, SpeechSource, UploadedSound};
+#[cfg(test)]
+use std::time::Instant;
 use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
     thread::{self, JoinHandle},
-    time::Instant,
 };
 
 pub(super) enum Input {
-    File(PathBuf),
-    Upload(UploadedSound),
-    Speech(SpeechSource, Option<Instant>),
+    #[cfg(target_os = "linux")]
+    OrdinaryFile(PathBuf),
+    #[cfg(test)]
+    File(Arc<Context>, PathBuf),
+    #[cfg(test)]
+    Upload(Arc<Context>, UploadedSound),
+    #[cfg(test)]
+    Speech(Arc<Context>, SpeechSource, Option<Instant>),
 }
 
 pub(super) struct Request {
-    pub(super) context: Arc<Context>,
     pub(super) input: Input,
     pub(super) control: Arc<JobControl>,
     pub(super) station: Arc<AtomicBool>,
@@ -24,15 +33,21 @@ pub(super) struct Request {
 }
 
 pub(super) enum Opened {
+    #[cfg(test)]
     Provider(ProviderStream),
+    #[cfg(target_os = "linux")]
+    OrdinaryFile(std::fs::File, Result<u32, MediaError>),
+    #[cfg(test)]
     Speech(SpeechPlayback),
 }
 
+#[cfg(test)]
 pub(super) struct SpeechPlayback {
     audio: PreparedAudio,
     offset: usize,
 }
 
+#[cfg(test)]
 impl SpeechPlayback {
     pub(super) fn sample_rate_hz(&self) -> u32 {
         self.audio.sample_rate_hz()
@@ -55,20 +70,40 @@ impl Request {
         if self.control.is_cancelled(&self.station, self.generation) {
             return Err(MediaError::Cancelled);
         }
+        #[cfg(test)]
         let cancel = Cancellation {
             control: &self.control,
             stopping: &self.station,
             generation: self.generation,
         };
+        #[cfg(test)]
         let raw = raw_cancellation(&cancel);
-        let context = self.context;
         match self.input {
-            Input::File(path) => context.open_path(&path, &raw).map(Opened::Provider),
-            Input::Upload(upload) => {
+            #[cfg(test)]
+            Input::File(context, path) => context.open_path(&path, &raw).map(Opened::Provider),
+            #[cfg(target_os = "linux")]
+            Input::OrdinaryFile(path) => {
+                use std::os::unix::fs::OpenOptionsExt;
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(path)
+                    .map_err(|_| MediaError::Io)?;
+                if !file.metadata().map_err(|_| MediaError::Io)?.is_file() {
+                    return Err(MediaError::InvalidRequest);
+                }
+                Ok(Opened::OrdinaryFile(
+                    file,
+                    crate::media::upload::installed_uid(),
+                ))
+            }
+            #[cfg(test)]
+            Input::Upload(context, upload) => {
                 super::super::upload::with_path(&upload, |path| context.open_path(path, &raw))
                     .map(Opened::Provider)
             }
-            Input::Speech(source, deadline) => {
+            #[cfg(test)]
+            Input::Speech(context, source, deadline) => {
                 // Make the whole reply available before releasing its first sample.
                 let audio = context.render_speech(&source, None, 0, &|| {
                     self.control.is_cancelled(&self.station, self.generation)
@@ -280,7 +315,7 @@ fn run(shared: &Registry, retire: bool) {
     }
 }
 
-/// Registration reserves its retirement slot before any descriptor call, so Drop only moves ownership.
+/// Registration reserves its retirement slot before any open, so Drop only moves ownership.
 pub(super) struct Ticket {
     shared: Arc<Registry>,
     id: u64,

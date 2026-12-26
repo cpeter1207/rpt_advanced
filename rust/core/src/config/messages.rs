@@ -123,6 +123,15 @@ const STANDARD: &[(&str, &str, BindingSource)] = &[
 ];
 
 impl BindingSource {
+    /// The fixed alias used at the message projection boundary, independent of the
+    /// local name under which the operator declared the binding.
+    pub(crate) fn standard_name(&self) -> Option<&'static str> {
+        STANDARD
+            .iter()
+            .find(|(_, _, source)| source == self)
+            .map(|(name, _, _)| *name)
+    }
+
     /// Resolve a fixed flat argument without permitting a different source under its name.
     pub fn standard_argument(name: &str) -> Option<Self> {
         STANDARD
