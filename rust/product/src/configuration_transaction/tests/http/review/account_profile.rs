@@ -1792,7 +1792,9 @@ pub(super) fn run(scenario: &mut Scenario<'_>) {
         KeyId::new("example").unwrap(),
         Arc::clone(&runtime),
         Arc::new(inputs()),
-        Some(Box::new(webrtc)),
+        Some(crate::management::webrtc_session::Provider::Embedded(
+            Box::new(webrtc),
+        )),
         Some(Arc::new(Access::new(config))),
         Some(Arc::new(voice)),
     )

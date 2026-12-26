@@ -4,7 +4,7 @@ use crate::{
     host::tests::{clock, services},
     link::session::tests::{Input, private_phone_peer_on},
     management::{access::AccessProvisioning, native::AccountCredentials},
-    media::text::tests::{SpeechFixture, preparer},
+    media::text::tests::{SpeechFixture, preparer, prompt_preparer},
     phone::PhoneLogin,
 };
 use serde_json::json;
@@ -255,7 +255,7 @@ fn exercise_phone_ivr(case: IvrCase) {
         let mut now = clock();
         let mut host = Host::fixture_start_with_credentials(
             configuration,
-            preparer(Arc::clone(&speech)),
+            prompt_preparer(Arc::clone(&speech)),
             services(),
             Instant::now(),
             now,

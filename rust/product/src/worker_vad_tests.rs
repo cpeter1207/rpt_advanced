@@ -4,16 +4,19 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 fn setup() -> (Runtime<Audio>, RadioWorker) {
-    let (runtime, owners) = audio_owners_with_config(
-        4096,
-        &[
-            (ResourceKind::Radio, json!({"duplex_mode":"full"})),
-            (
-                ResourceKind::RxSignaling,
-                json!({"timing":{"squelch_delay_ms":160}}),
-            ),
-        ],
-    );
+    setup_with_resources(&[])
+}
+
+fn setup_with_resources(extra: &[(ResourceKind, Value)]) -> (Runtime<Audio>, RadioWorker) {
+    let mut rows = vec![
+        (ResourceKind::Radio, json!({"duplex_mode":"full"})),
+        (
+            ResourceKind::RxSignaling,
+            json!({"timing":{"squelch_delay_ms":160}}),
+        ),
+    ];
+    rows.extend_from_slice(extra);
+    let (runtime, owners) = audio_owners_with_config(4096, &rows);
     crate::fixture::RADIO_READY.store(0, Ordering::Release);
     // SAFETY: the fixture descriptor and callbacks live for the test process.
     let services = unsafe { HostServices::open(crate::fixture::host_descriptor()) }.unwrap();
@@ -36,18 +39,18 @@ fn metadata(
     burst: u64,
     voice: Option<u64>,
     mode: u32,
-) -> crate::abi::UrpNativeReceiveMetadata {
+) -> crate::abi::UrpNativeReceiveMetadataV2 {
     let mut metadata = crate::fixture::receive_metadata(admitted, first, count as u32);
-    metadata.raw_receiver_keyed = u32::from(raw);
-    metadata.receiver_keyed = u32::from(admitted);
-    metadata.vad_mode = mode;
-    metadata.rf_burst_id = burst;
-    metadata.vad_preroll_frames = 7680;
-    metadata.vad_voice_sample_index = voice.unwrap_or(u64::MAX);
-    metadata.vad_voice_active = u32::from(voice.is_some_and(|index| index >= first) && admitted);
-    metadata.vad_score = if !raw {
+    metadata.v1.raw_receiver_keyed = u32::from(raw);
+    metadata.v1.receiver_keyed = u32::from(admitted);
+    metadata.v1.vad_mode = mode;
+    metadata.v1.rf_burst_id = burst;
+    metadata.v1.vad_preroll_frames = 7680;
+    metadata.v1.vad_voice_sample_index = voice.unwrap_or(u64::MAX);
+    metadata.v1.vad_voice_active = u32::from(voice.is_some_and(|index| index >= first) && admitted);
+    metadata.v1.vad_score = if !raw {
         0.0
-    } else if metadata.vad_voice_active != 0 {
+    } else if metadata.v1.vad_voice_active != 0 {
         0.9
     } else {
         0.1
@@ -56,14 +59,14 @@ fn metadata(
 }
 fn deliver(
     worker: &RadioWorker,
-    metadata: &crate::abi::UrpNativeReceiveMetadata,
+    metadata: &crate::abi::UrpNativeReceiveMetadataV2,
     samples: &mut [f32],
 ) -> i32 {
     // SAFETY: stable contexts and the complete metadata/PCM spans remain alive for this serial call.
     unsafe {
         receive_callback(
             std::ptr::from_ref(&*worker.receive).cast_mut().cast(),
-            metadata,
+            &metadata.v1,
             samples.as_mut_ptr(),
             samples.len() as u32,
         )
@@ -174,7 +177,7 @@ fn first_pending_voice_marker_survives_preroll_without_early_keying() {
                 let state = unsafe { &*worker.receive.state.get() };
                 assert_eq!(state.elapsed_samples, clock);
                 assert_eq!(state.next_source_sample, clock);
-                assert_eq!(state.source_generation, metadata.generation_id);
+                assert_eq!(state.source_generation, metadata.v1.generation_id);
                 assert_eq!(state.rf_burst_id, 1);
             }
             let mut output = [9.0; 960];
@@ -309,36 +312,36 @@ fn malformed_source_and_identity_free_error_records_cancel_prior_admission() {
         let mut input = [0.25; 960];
         match bad {
             0 => input[0] = f32::NAN,
-            1 => metadata.vad_score = f32::NAN,
-            2 => metadata.struct_size -= 1,
-            3 => metadata.abi_version = 0,
-            4 => metadata.frame_count -= 1,
-            5 => metadata.generation_id = 0,
-            6 => metadata.first_sample_index += 960,
+            1 => metadata.v1.vad_score = f32::NAN,
+            2 => metadata.v1.struct_size -= 1,
+            3 => metadata.v1.abi_version = 0,
+            4 => metadata.v1.frame_count -= 1,
+            5 => metadata.v1.generation_id = 0,
+            6 => metadata.v1.first_sample_index += 960,
             7 => {
-                metadata.status = -1;
-                metadata.generation_id = 0;
-                metadata.frame_count = 0;
-                metadata.first_sample_index = 0;
+                metadata.v1.status = -1;
+                metadata.v1.generation_id = 0;
+                metadata.v1.frame_count = 0;
+                metadata.v1.first_sample_index = 0;
             }
-            8 => metadata.status = 1,
-            9 => metadata.first_sample_index = u64::MAX,
-            10 => metadata.raw_receiver_keyed = 2,
-            11 => metadata.raw_receiver_keyed = 0,
-            12 => metadata.vad_mode = 3,
-            13 => metadata.vad_voice_active = 2,
-            14 => metadata.vad_score = -0.1,
-            15 => metadata.vad_preroll_frames = 0,
-            16 => metadata.rf_burst_id = 0,
-            17 => metadata.vad_voice_sample_index = clock + 960,
-            _ => metadata.vad_score = 1.1,
+            8 => metadata.v1.status = 1,
+            9 => metadata.v1.first_sample_index = u64::MAX,
+            10 => metadata.v1.raw_receiver_keyed = 2,
+            11 => metadata.v1.raw_receiver_keyed = 0,
+            12 => metadata.v1.vad_mode = 3,
+            13 => metadata.v1.vad_voice_active = 2,
+            14 => metadata.v1.vad_score = -0.1,
+            15 => metadata.v1.vad_preroll_frames = 0,
+            16 => metadata.v1.rf_burst_id = 0,
+            17 => metadata.v1.vad_voice_sample_index = clock + 960,
+            _ => metadata.v1.vad_score = 1.1,
         }
         let status = if bad == 7 {
             // SAFETY: negative status is the sized cancellation record; it requires no PCM or identity.
             unsafe {
                 receive_callback(
                     std::ptr::from_ref(&*worker.receive).cast_mut().cast(),
-                    &metadata,
+                    &metadata.v1,
                     std::ptr::null_mut(),
                     0,
                 )
@@ -365,8 +368,8 @@ fn on_hang_admits_zero_pcm_without_an_energy_gate() {
     let mut output = [9.0; 960];
     for _ in 0..20 {
         let mut hang = metadata(clock, 960, true, true, 1, Some(959), 2);
-        hang.vad_voice_active = 0;
-        hang.vad_score = 0.1;
+        hang.v1.vad_voice_active = 0;
+        hang.v1.vad_score = 0.1;
         assert_eq!(deliver(&worker, &hang, &mut [0.0; 960]), 0);
         clock += 960;
         assert_eq!(tx(&worker, &mut output), (0, 1));
@@ -490,14 +493,14 @@ fn old_tx_render_is_cancelled_after_rx_adopts_and_cancels_a_new_handoff() {
         let next = metadata(clock, 960, true, true, 1, Some(clock + 959), 1);
         assert_eq!(deliver(worker, &next, &mut [0.125; 960]), 0);
         let mut cancel = crate::fixture::receive_metadata(false, 0, 0);
-        cancel.status = -1;
-        cancel.generation_id = 0;
+        cancel.v1.status = -1;
+        cancel.v1.generation_id = 0;
         assert_eq!(
             // SAFETY: sized cancellation is valid without a PCM span or source identity.
             unsafe {
                 receive_callback(
                     std::ptr::from_ref(&*worker.receive).cast_mut().cast(),
-                    &cancel,
+                    &cancel.v1,
                     std::ptr::null_mut(),
                     0,
                 )
@@ -615,8 +618,8 @@ fn raw_false_partial_or_zero_credit_is_a_fault_and_recovers_while_still_unkeyed(
         );
         assert_eq!(worker.handoff.token.load(Ordering::Acquire) & 1, 0);
         let mut cancel = crate::fixture::receive_metadata(false, 0, 0);
-        cancel.status = -1;
-        cancel.generation_id = 0;
+        cancel.v1.status = -1;
+        cancel.v1.generation_id = 0;
         assert_eq!(deliver(&worker, &cancel, &mut []), 0);
         assert_eq!(
             worker.handoff.reset_required.load(Ordering::Acquire),
@@ -647,7 +650,7 @@ fn source_generation_change_while_already_unkeyed_requires_quiescent_reset() {
     let first = metadata(0, 960, false, false, 0, None, 1);
     assert_eq!(deliver(&worker, &first, &mut [0.0; 960]), 0);
     let mut changed = metadata(960, 960, false, false, 0, None, 1);
-    changed.generation_id = 2;
+    changed.v1.generation_id = 2;
     assert_eq!(deliver(&worker, &changed, &mut [0.0; 960]), 0);
     let required = worker.handoff.reset_required.load(Ordering::Acquire);
     assert!(
@@ -657,7 +660,7 @@ fn source_generation_change_while_already_unkeyed_requires_quiescent_reset() {
     assert_eq!(tx(&worker, &mut [9.0; 960]), (0, 0));
     assert_eq!(worker.handoff.reset_ack.load(Ordering::Acquire), required);
     let mut healthy = metadata(1920, 960, false, false, 0, None, 1);
-    healthy.generation_id = 2;
+    healthy.v1.generation_id = 2;
     assert_eq!(deliver(&worker, &healthy, &mut [0.0; 960]), 0);
     assert_eq!(
         worker.handoff.write_failed_samples.load(Ordering::Acquire),
@@ -883,10 +886,11 @@ unsafe extern "C" fn cancelling_render(
     let context = CANCEL_DURING_RENDER.replace(std::ptr::null_mut());
     if !context.is_null() {
         let mut cancellation = crate::fixture::receive_metadata(false, 0, 0);
-        cancellation.status = -1;
-        cancellation.generation_id = 0;
+        cancellation.v1.status = -1;
+        cancellation.v1.generation_id = 0;
         // SAFETY: the test keeps the separate RX context alive through this serial cancellation.
-        let result = unsafe { receive_callback(context, &cancellation, std::ptr::null_mut(), 0) };
+        let result =
+            unsafe { receive_callback(context, &cancellation.v1, std::ptr::null_mut(), 0) };
         if result != 0 {
             return result;
         }
@@ -924,7 +928,11 @@ fn same_ring_rx_cancellation_during_render_mutes_the_completed_tx_frame() {
 fn received_echo_dials(speech_latched: bool, explicit_hash: bool) -> (Vec<String>, Vec<String>) {
     use rpt_advanced_core::runtime::{dtmf::DigitOutcome, links::LinkEffect};
 
-    let (mut runtime, worker) = setup();
+    // The EchoLink target requires an enabled port with a free station slot.
+    let (mut runtime, worker) = setup_with_resources(&[(
+        ResourceKind::Echolink,
+        json!({"enabled":true,"callsign":"N0CALL-R","node_number":123456,"max_stations":1}),
+    )]);
     let mut first = 0_u64;
     let mut chunk = |raw: bool, frequencies: Option<(f32, f32)>| {
         let mut pcm = std::array::from_fn::<_, 960, _>(|offset| {

@@ -19,3 +19,4 @@ case "$1" in
 esac
 
 #DEBHELPER#
+#PAIRED_TRANSITION#

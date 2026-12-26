@@ -129,6 +129,7 @@ fn warmed_clock_entry_is_reused_through_validity_then_physically_retired() {
     assert!(cache.lookup(timed, 120).is_some());
     assert!(cache.lookup(timed, 180).is_none());
     cache.expire(180);
+    cache.expire(180); // Repeated control turns can observe the same clock tick.
     assert!(
         cache
             .entries
@@ -196,6 +197,7 @@ fn configured_station_identifiers_share_the_static_letter_and_digit_clips() {
             .collect::<Vec<_>>()
     };
     assert_eq!(parts("K G zero B P"), ["K", "G", "0", "B", "P"]);
+    assert_eq!(parts("K G 0 B P"), ["K", "G", "0", "B", "P"]);
     assert_eq!(parts("KG0BP"), ["K", "G", "0", "B", "P"]);
     assert_eq!(
         parts("K,G,0,B,P,/,R"),
@@ -290,6 +292,11 @@ fn restart_reuses_configured_pcm_and_leaves_transient_audio_in_memory() {
     assert_eq!(&*retained.samples, expected.samples.as_slice());
     assert!(reopened.lookup(clock, 121).is_none());
     assert!(reopened.lookup(live, 121).is_none());
+
+    // A catalog update can change the wording without changing the voice.
+    let revised = Key::new(voice, 100, "revised station name", None);
+    assert!(cache.lookup(revised, 121).is_none());
+    assert!(reopened.lookup(revised, 121).is_none());
 
     let model = root.join("configured-voice.onnx");
     std::fs::write(&model, b"first voice").unwrap();

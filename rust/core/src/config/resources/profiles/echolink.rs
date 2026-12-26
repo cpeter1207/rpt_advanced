@@ -45,6 +45,7 @@ pub(super) const FIELDS: Fields = &[
         Rule::Object(&[
             field!("heartbeat_interval_ms", number),
             field!("heartbeat_timeout_ms", number),
+            field!("receive_silence_timeout_ms", number),
             field!("connect_timeout_ms", number),
             field!("directory_timeout_ms", number),
             field!("registration_refresh_ms", number),
@@ -202,6 +203,10 @@ pub(super) fn resolve(
             &["timing", "heartbeat_interval_ms"][..],
         ),
         ("heartbeat_timeout_ms", &["timing", "heartbeat_timeout_ms"]),
+        (
+            "receive_silence_timeout_ms",
+            &["timing", "receive_silence_timeout_ms"],
+        ),
         ("connect_timeout_ms", &["timing", "connect_timeout_ms"]),
         ("directory_timeout_ms", &["timing", "directory_timeout_ms"]),
         (

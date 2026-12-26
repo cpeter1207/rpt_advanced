@@ -299,6 +299,19 @@ impl crate::lifecycle::Engine {
         self: &Arc<Self>,
         configuration: Arc<RuntimeConfiguration>,
     ) -> Result<RadioTicket, RuntimeError> {
-        self.run(move |host| host.stage_radio_plans(&configuration))
+        let candidate = Arc::clone(&configuration);
+        let (ticket, media, previous) = self.run(move |host| {
+            let ticket = host.stage_radio_plans(&candidate)?;
+            Ok((
+                ticket,
+                host.media.clone(),
+                host.runtime.modular_configuration().cloned(),
+            ))
+        })?;
+        // The caller owns the reservation while the worker decodes. The
+        // station can continue to pump. prepare_core rechecks the ticket and
+        // base revision before adopting any prepared resources.
+        media.validate_message_uploads(&configuration, previous.as_deref())?;
+        Ok(ticket)
     }
 }

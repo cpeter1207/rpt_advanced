@@ -20,6 +20,7 @@ use std::{
 
 #[path = "voice_storage/codec.rs"]
 mod codec;
+#[cfg(test)]
 pub(crate) use codec::{decode_cache, encode_cache};
 pub use codec::{decode_clip, encode_clip};
 

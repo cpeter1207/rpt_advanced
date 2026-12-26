@@ -1158,7 +1158,8 @@ fn partial_voice_write_restores_the_committed_prefix_before_retry() {
             .append_voice(&writer, id, draft.offset, 6, retry)
             .unwrap()
     );
-    guard.commit_voice(&writer, id, 6).unwrap();
+    let held = guard.open_voice_draft(&writer, id, 6).unwrap();
+    guard.commit_voice(&writer, held).unwrap();
     assert_eq!(fs::read(dir.join(VOICE_MODEL)).unwrap(), b"abcdef");
 }
 
@@ -1201,7 +1202,30 @@ fn voice_model_append_is_guarded_and_publishes_only_the_complete_pair() {
     assert!(!model.exists());
     assert!(!guard.voice_upload(id, 128).unwrap().unwrap().ready);
     assert!(guard.append_voice(&lease, id, 6, 6, &[]).unwrap());
-    guard.commit_voice(&lease, id, 6).unwrap();
+    assert!(guard.open_voice_draft(&foreign_lease, id, 6).is_err());
+    let held = guard.open_voice_draft(&lease, id, 6).unwrap();
+    assert!(guard.commit_voice(&foreign_lease, held).is_err());
+    let held = guard.open_voice_draft(&lease, id, 6).unwrap();
+    let other = foreign_store.try_edit().unwrap();
+    assert_eq!(
+        other.commit_voice(&foreign_lease, held),
+        Err(InstallError::Conflict)
+    );
+    let held = guard.open_voice_draft(&lease, id, 6).unwrap();
+    drop(guard);
+    for (file, expected) in [(held.model(), b"abcdef"), (held.config(), b"config")] {
+        use std::os::unix::fs::FileExt;
+        let mut bytes = [0; 6];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, expected);
+        let denied = file.write_at(b"x", 0).unwrap_err();
+        assert_eq!(denied.raw_os_error(), Some(libc::EBADF));
+    }
+    assert_eq!(held.config().metadata().unwrap().nlink(), 2);
+    let guard = files.try_edit().unwrap();
+    guard.commit_voice(&lease, held).unwrap();
+    let config = fs::metadata(model.with_extension("onnx.json")).unwrap();
+    assert_eq!(config.nlink(), 1);
     let ready = guard.voice_upload(id, 128).unwrap().unwrap();
     assert_eq!((ready.offset, ready.ready), (6, true));
     assert_eq!(std::fs::read(&model).unwrap(), b"abcdef");
@@ -1213,6 +1237,113 @@ fn voice_model_append_is_guarded_and_publishes_only_the_complete_pair() {
     guard.remove_voice(&lease, id).unwrap();
     assert!(!model.exists());
     assert!(guard.voice_uploads(128).unwrap().is_empty());
+}
+
+#[test]
+fn voice_draft_requires_the_exact_protected_config_pair_and_model() {
+    use super::{
+        immutable::InstallError,
+        transaction::{STAGED_VOICE_MODEL, VOICE_DIRECTORY, new_identity},
+    };
+
+    let f = Fixture::new();
+    let store = f.open();
+    let lease = store.try_writer_lease().unwrap();
+    let guard = store.try_edit().unwrap();
+    let id = new_identity().unwrap();
+    guard.create_voice(&lease, id, b"name", b"config").unwrap();
+    assert!(matches!(
+        guard.open_voice_draft(&lease, id, 0),
+        Err(InstallError::Conflict)
+    ));
+    assert!(guard.append_voice(&lease, id, 0, 6, b"abcdef").unwrap());
+    let dir = f.root.join(VOICE_DIRECTORY).join(id.to_string());
+    let part = dir.join("voice.part.onnx.json");
+    let model = dir.join(STAGED_VOICE_MODEL);
+    let alias = dir.join("extra");
+    for leaf in [&model, &part] {
+        let held = guard.open_voice_draft(&lease, id, 6).unwrap();
+        mode(leaf, 0o640);
+        assert_eq!(
+            guard.commit_voice(&lease, held),
+            Err(InstallError::Store(CaptureError::UnsafeFile))
+        );
+        assert!(matches!(
+            guard.open_voice_draft(&lease, id, 6),
+            Err(InstallError::Store(CaptureError::UnsafeFile))
+        ));
+        mode(leaf, 0o600);
+        fs::hard_link(leaf, &alias).unwrap();
+        assert!(matches!(
+            guard.open_voice_draft(&lease, id, 6),
+            Err(InstallError::Store(CaptureError::UnsafeFile))
+        ));
+        fs::remove_file(&alias).unwrap();
+    }
+    // Both protected names still have two links, but no longer name the same file.
+    fs::rename(&part, &alias).unwrap();
+    write(&part, b"config");
+    fs::hard_link(&part, dir.join("second")).unwrap();
+    assert!(matches!(
+        guard.open_voice_draft(&lease, id, 6),
+        Err(InstallError::Store(CaptureError::Changed))
+    ));
+}
+
+#[test]
+fn voice_draft_rejects_substitution_and_in_place_changes_during_validation() {
+    use super::{
+        immutable::InstallError,
+        transaction::{STAGED_VOICE_MODEL, VOICE_DIRECTORY, VOICE_MODEL, new_identity},
+    };
+
+    let f = Fixture::new();
+    let store = f.open();
+    let lease = store.try_writer_lease().unwrap();
+    for leaf in [
+        STAGED_VOICE_MODEL,
+        "voice.part.onnx.json",
+        "upload.json",
+        "directory",
+        "removed",
+    ] {
+        let id = new_identity().unwrap();
+        let dir = f.root.join(VOICE_DIRECTORY).join(id.to_string());
+        let guard = store.try_edit().unwrap();
+        guard.create_voice(&lease, id, b"name", b"config").unwrap();
+        assert!(guard.append_voice(&lease, id, 0, 6, b"abcdef").unwrap());
+        let draft = guard.open_voice_draft(&lease, id, 6).unwrap();
+        drop(guard);
+
+        let path = dir.join(leaf);
+        match leaf {
+            "removed" => fs::remove_file(dir.join(STAGED_VOICE_MODEL)).unwrap(),
+            "directory" => {
+                fs::rename(&dir, dir.with_extension("old")).unwrap();
+                directory(&dir);
+            }
+            "voice.part.onnx.json" => {
+                // Same inode and length, including the second hardlink. Force a
+                // distinct timestamp even on a filesystem with coarse resolution.
+                write(&path, b"change");
+                File::open(&path)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+            _ => {
+                let bytes = fs::read(&path).unwrap();
+                fs::remove_file(&path).unwrap();
+                write(&path, &bytes);
+            }
+        }
+        let guard = store.try_edit().unwrap();
+        assert_eq!(
+            guard.commit_voice(&lease, draft),
+            Err(InstallError::Conflict)
+        );
+        assert!(!dir.join(VOICE_MODEL).exists());
+    }
 }
 
 #[test]
@@ -1283,10 +1414,10 @@ fn voice_draft_recovers_its_prefix_and_hides_an_interrupted_initializer() {
         guard.append_voice(&lease, id, 0, 0, &[]),
         Err(InstallError::Conflict)
     );
-    assert_eq!(
-        guard.commit_voice(&lease, id, 6),
+    assert!(matches!(
+        guard.open_voice_draft(&lease, id, 6),
         Err(InstallError::Conflict)
-    );
+    ));
     assert!(!model.exists());
     assert_eq!(
         fs::read(draft_dir.join(STAGED_VOICE_MODEL)).unwrap(),
@@ -1298,7 +1429,8 @@ fn voice_draft_recovers_its_prefix_and_hides_an_interrupted_initializer() {
             .append_voice(&lease, id, draft.offset, 6, b"def")
             .unwrap()
     );
-    guard.commit_voice(&lease, id, 6).unwrap();
+    let held = guard.open_voice_draft(&lease, id, 6).unwrap();
+    guard.commit_voice(&lease, held).unwrap();
     assert_eq!(fs::read(&model).unwrap(), b"abcdef");
     assert_eq!(fs::read(model.with_extension("onnx.json")).unwrap(), config);
     assert_eq!(fs::read(interrupted.join(STAGED_VOICE_MODEL)).unwrap(), b"");

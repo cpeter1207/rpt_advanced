@@ -179,11 +179,12 @@ fn composition_producer_waits_for_the_two_live_segment_consumers() {
     let mut task = std::pin::pin!(produce(
         &mut job,
         1,
-        &session.file,
-        &session.speech,
+        (&session.file, &session.speech),
         &session.stopping,
         &session.lifecycle,
         InboundRing::open,
+        #[cfg(target_os = "linux")]
+        None,
     ));
     let mut cx = std::task::Context::from_waker(Waker::noop());
 
@@ -764,10 +765,13 @@ fn morse_replacement_waits_for_late_primary_consumer() {
         schedule(
             vec![job, marker],
             requests,
-            file,
-            speech,
+            (file, speech),
             stopping,
             Arc::new(Lifecycle::new().unwrap()),
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
         );
     }));
     // The second job confirms that the worker visited the replacement before audio drains ready.
@@ -897,6 +901,7 @@ fn fixture_context(fixture: Fixture, open_file: bool, open_speech: bool) -> Arc<
         step_stream: read_fixture_stream,
         close_stream: close_test_stream,
         open_file: open_file.then_some(open_fixture_file),
+        fixture_prompts: false,
         open_speech: open_speech.then_some(open_fixture_speech),
     })
 }
@@ -1166,6 +1171,7 @@ fn context(
         step_stream: read_test_file,
         close_stream: close_test_stream,
         open_file,
+        fixture_prompts: false,
         open_speech: None,
     })
 }
@@ -1279,6 +1285,7 @@ fn verify_speech_boundary(segments: &[&str], blocked: &'static std::ffi::CStr) {
         )
         .unwrap(),
         destroy: close_context,
+        fixture_prompts: false,
         open_speech: Some(open_speech),
         open_file: None,
         step_stream: read_fixture_stream,
@@ -1390,11 +1397,12 @@ fn composition_late_speech_failure_or_cancellation_emits_no_partial_audio() {
         let mut task = std::pin::pin!(produce(
             &mut job,
             1,
-            &session.file,
-            &session.speech,
+            (&session.file, &session.speech),
             &session.stopping,
             &session.lifecycle,
             InboundRing::open,
+            #[cfg(target_os = "linux")]
+            None,
         ));
         let mut cx = std::task::Context::from_waker(Waker::noop());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1534,7 +1542,17 @@ fn rejected_live_media_registration_leaves_the_next_prompt_playable() {
             // Refuse only the live scheduler's first expansion, after both valid
             // requests have reached its inbox from the station owner.
             crate::fixture::fail_allocation(reserve_bytes, || {
-                schedule(Vec::new(), requests, file, speech, stopping, lifecycle);
+                schedule(
+                    Vec::new(),
+                    requests,
+                    (file, speech),
+                    stopping,
+                    lifecycle,
+                    #[cfg(target_os = "linux")]
+                    None,
+                    #[cfg(target_os = "linux")]
+                    None,
+                );
             });
         }));
 
@@ -1577,10 +1595,13 @@ fn worker_loop_reclaims_consumer_after_stream_generation_is_cancelled() {
         schedule(
             vec![job],
             requests,
-            file,
-            speech,
+            (file, speech),
             worker_stopping,
             Arc::new(Lifecycle::new().unwrap()),
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
         )
     });
 
@@ -1629,6 +1650,34 @@ fn producer_cancelled_during_a_failed_stream_write_is_not_reported_as_failure() 
     assert_eq!(job.control.cancelled.load(Ordering::Acquire), 1);
     assert_eq!(job.control.failed.load(Ordering::Acquire), 0);
     assert_eq!(job.control.completed.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn producer_cancelled_after_a_successful_later_pcm_write_never_completes() {
+    let mut later = fixture(48000, 8, 0.25);
+    later.later_count = 8;
+    let (session, mut job, mut reader) = registered_file_job(later);
+    reader.start();
+    crate::link::ring::tests::set_cancel_on_push(&job.control.cancelled, 1, 1, false);
+
+    run_job(
+        &mut job,
+        1,
+        &session.file,
+        &session.speech,
+        &session.stopping,
+        crate::link::ring::tests::cancel_on_push_open,
+    );
+
+    assert_eq!(job.control.cancelled.load(Ordering::Acquire), 1);
+    assert_eq!(job.control.failed.load(Ordering::Acquire), 0);
+    assert_eq!(job.control.completed.load(Ordering::Acquire), 0);
+    let mut output = [0.0; 64];
+    assert_eq!(reader.render(&mut output), PcmRead::Pending);
+    assert!(output.iter().all(|sample| *sample == 0.0));
+    reader.cancel();
+    reclaim(&job.control, &mut job.retired);
+    assert_eq!(job.control.consumer_outstanding.load(Ordering::Acquire), 0);
 }
 
 #[test]
@@ -1743,11 +1792,12 @@ fn refused_provider_setup_plays_a_tone_and_leaves_the_next_file_playable() {
             let mut open = std::pin::pin!(open_source(
                 &source,
                 (&file, &speech),
-                &control,
+                (&control, 1),
                 &stopping,
-                1,
                 &lifecycle,
                 &mut pcm,
+                #[cfg(target_os = "linux")]
+                None,
             ));
             let mut cx = std::task::Context::from_waker(Waker::noop());
             if refuse {
@@ -1940,7 +1990,7 @@ fn invalid_speech_rate_falls_back_to_morse() {
 fn pad_test_long_reply_streams_speech_and_morse_fallback() {
     let catalog = rpt_advanced_core::messages::MessageCatalog::from_sources(
         "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
+        crate::fixture::english::ENGLISH,
         None,
     )
     .unwrap();
@@ -2197,10 +2247,13 @@ fn media_worker_reclaims_retired_consumer_after_one_shot_playback() {
         schedule(
             vec![job],
             requests,
-            file,
-            speech,
+            (file, speech),
             worker_stopping,
             Arc::new(Lifecycle::new().unwrap()),
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
         )
     });
 
@@ -2719,6 +2772,143 @@ fn producer_reports_a_full_ready_queue_without_leaking_its_consumer() {
 }
 
 #[test]
+fn local_id_stays_due_while_failed_file_pcm_drains() {
+    use rpt_advanced_core::controller::{
+        ControllerSettings, CourtesySettings, Identifier, NodeController, PlaybackPolicy,
+        PreparedMedia, TelemetryPhase,
+    };
+
+    // Drive only work the actual playout reader requested, one producer visit at a time.
+    fn requested<'a>(
+        session: &'a StationSession,
+        job: &'a mut WorkerJob,
+    ) -> impl Future<Output = ()> + 'a {
+        let generation = job.control.requested.load(Ordering::Acquire);
+        assert_eq!(generation, 1);
+        produce(
+            job,
+            generation,
+            (&session.file, &session.speech),
+            &session.stopping,
+            &session.lifecycle,
+            InboundRing::open,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+
+    // Opening the fixture uses the normal lifecycle thread. Wait for publication,
+    // without advancing the station sample clock or assuming an open latency.
+    fn advance(mut task: Pin<&mut impl Future<Output = ()>>, ready: impl Fn() -> bool) {
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !ready() {
+            assert!(std::time::Instant::now() < until);
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            thread::yield_now();
+        }
+    }
+
+    let mut file = fixture(48_000, 480, 0.25);
+    file.later_read_code = 1;
+    let (mut session, mut file_job, message) = registered_file_job(file);
+    let source = MediaSource {
+        morse: Some(composition_morse("N0CALL")),
+        ..MediaSource::default()
+    };
+    let reference = composition_render(vec![source.clone()]);
+    assert_eq!(reference.len(), 73 * 2_880); // 73 dot units at 20 WPM.
+    let id = session.register(source).unwrap();
+    let mut id_job = session.jobs.pop().unwrap();
+    let (mut node, mut control) = NodeController::new(
+        ControllerSettings::default(),
+        vec![Identifier {
+            media: PreparedMedia::new_stream(id).unwrap(),
+            interval_ms: 1_000,
+            priority: 1,
+            first_key_only: false,
+            regardless_of_activity: true,
+            polite_maximum_wait_ms: None,
+        }],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+
+    // The original ID interval expires halfway through the admitted 10 ms file.
+    // Advance the controller exclusively through ordinary 48 kHz audio callbacks.
+    let mut render = |out: &mut [f32]| node.process_audio(false, false, &[], out);
+    assert!(!render(&mut vec![0.0; 48_000 - 241]));
+    let report = PreparedMedia::new_stream(message)
+        .unwrap()
+        .with_playback_policy(PlaybackPolicy::default());
+    assert!(control.queue_prepared_status(report));
+    assert!(!render(&mut [0.0]));
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    let state = Arc::clone(&file_job.control);
+    let mut file_task = std::pin::pin!(requested(&session, &mut file_job));
+    advance(file_task.as_mut(), || {
+        state.consumer_outstanding.load(Ordering::Acquire) == 1
+    });
+    let mut pcm = [0.0; 480];
+    assert!(render(&mut pcm[..120]));
+    assert_eq!(state.failed.load(Ordering::Acquire), 0);
+    advance(file_task.as_mut(), || {
+        state.failed.load(Ordering::Acquire) == 1
+    });
+    assert_eq!(id_job.control.requested.load(Ordering::Acquire), 0);
+    assert!(render(&mut pcm[120..]));
+    assert!(pcm.iter().all(|&s| (s - 0.25).abs() < 0.003));
+    assert_eq!(id_job.control.requested.load(Ordering::Acquire), 0);
+
+    // Report the failed read only after draining. The next tick can start the ID.
+    let mut boundary = [0.0; 2];
+    for sample in &mut boundary {
+        assert!(render(std::slice::from_mut(sample)));
+    }
+    assert_eq!(boundary, [0.0; 2]);
+    assert!(file_task.as_mut().poll(&mut cx).is_ready());
+    let id_state = Arc::clone(&id_job.control);
+    let mut id_task = std::pin::pin!(requested(&session, &mut id_job));
+    advance(id_task.as_mut(), || {
+        id_state.consumer_outstanding.load(Ordering::Acquire) == 1
+    });
+    for expected in reference.chunks(240) {
+        assert!(id_task.as_mut().poll(&mut cx).is_pending());
+        let mut actual = [0.0; 240];
+        assert!(render(&mut actual[..expected.len()]));
+        assert_eq!(&actual[..expected.len()], expected);
+    }
+    let mut release = [0.0; 2_400];
+    assert!(render(&mut release[..2_399]));
+    assert!(!render(&mut release[2_399..]));
+    assert!(release.iter().all(|&s| s == 0.0));
+    assert!(id_task.as_mut().poll(&mut cx).is_ready());
+
+    let events: Vec<_> = std::iter::from_fn(|| control.take_telemetry_observation()).collect();
+    assert!(!control.telemetry_observations_lost());
+    assert_eq!(events.len(), 6);
+    let (report, station) = (events[0].id, events[2].id);
+    assert_ne!(report, station);
+    for (event, (id, category, phase, sample)) in events.iter().zip([
+        (report, "message", TelemetryPhase::Queued, 47_759),
+        (report, "message", TelemetryPhase::Started, 47_760),
+        (station, "id", TelemetryPhase::Queued, 48_000),
+        (report, "message", TelemetryPhase::Failed, 48_240),
+        (station, "id", TelemetryPhase::Started, 48_242),
+        (station, "id", TelemetryPhase::Finished, 48_242 + 210_240),
+    ]) {
+        assert_eq!(
+            (event.id, event.category, event.phase),
+            (id, category, phase)
+        );
+        assert_eq!(event.audience, "local");
+        assert_eq!(event.sample_position, sample);
+    }
+    assert_eq!(events[3].reason, Some("media_source"));
+}
+
+#[test]
 fn producer_marks_late_read_streaming_write_and_padding_failures() {
     type RingOpener =
         fn(
@@ -3164,6 +3354,184 @@ fn dropping_a_reader_before_late_publication_releases_its_one_shot_ring() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_file_setup_passes_the_original_read_only_file_without_a_provider() {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+
+    let lifecycle = Lifecycle::new().unwrap();
+    let control = Arc::new(JobControl::default());
+    control.requested.store(1, Ordering::Release);
+    let path = std::env::current_exe().unwrap();
+    let expected = std::fs::metadata(&path).unwrap();
+    let mut ticket = lifecycle
+        .submit(lifecycle::Request {
+            input: lifecycle::Input::OrdinaryFile(path),
+            control,
+            station: Arc::default(),
+            generation: 1,
+        })
+        .unwrap();
+    assert!(ticket.wait_for_unclaimed_stream(Duration::from_secs(5)));
+    assert!(ticket.take_ready().unwrap());
+    let Some(lifecycle::Opened::OrdinaryFile(file, _)) = ticket.stream.take() else {
+        panic!("expected a regular file");
+    };
+    let actual = file.metadata().unwrap();
+    let identity = (expected.dev(), expected.ino());
+    assert_eq!((actual.dev(), actual.ino()), identity);
+    // SAFETY: F_GETFL reads flags on the live descriptor without modifying it.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+    assert_ne!(flags & libc::O_NONBLOCK, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lifecycle_shutdown_waits_for_outstanding_file_retirement() {
+    let lifecycle = Lifecycle::new().unwrap();
+    let control = Arc::new(JobControl::default());
+    control.requested.store(1, Ordering::Release);
+    let ticket = lifecycle
+        .submit(lifecycle::Request {
+            input: lifecycle::Input::OrdinaryFile(std::env::current_exe().unwrap()),
+            control,
+            station: Arc::default(),
+            generation: 1,
+        })
+        .unwrap();
+    assert!(ticket.wait_for_unclaimed_stream(Duration::from_secs(5)));
+    let (started, beginning) = std::sync::mpsc::channel();
+    let (finished, end) = std::sync::mpsc::channel();
+    let shutdown = thread::spawn(move || {
+        started.send(()).unwrap();
+        drop(lifecycle);
+        finished.send(()).unwrap();
+    });
+    beginning.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        end.recv_timeout(Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    );
+    drop(ticket);
+    end.recv_timeout(Duration::from_secs(5)).unwrap();
+    shutdown.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scoped_file_and_upload_refusals_use_authored_tone_without_local_decoding() {
+    use crate::fixture::station::{LOCAL, prepare};
+    use rpt_advanced_core::{
+        config::resources::candidate::ResourceKind,
+        media::{SpeechSource, UploadedSound},
+    };
+    use serde_json::json;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let profile = prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[(
+            LOCAL,
+            ResourceKind::Interface,
+            "",
+            json!({"audio":{"device_identifier":"usb"}}),
+        )],
+    );
+    let mut host = crate::host::tests::prewarm_station(profile);
+    let current = Arc::clone(host.runtime.modular_configuration().unwrap());
+    let owner = host
+        .runtime
+        .confirm_station_replacements_with_media(&current)
+        .unwrap()
+        .next()
+        .unwrap()
+        .clone();
+    let file = fixture_context(fixture(48_000, 32, 0.25), true, false);
+    let speech = fixture_context(fixture(48_000, 32, 0.25), false, true);
+    let publisher = crate::media::speech_control::Publisher::default();
+    let peer = crate::media::OrdinaryFilePeer {
+        path: std::env::temp_dir().join(format!("absent-{}", uuid::Uuid::new_v4())),
+        uid: rptadv_station_ipc::service_uid(),
+        pid: i32::try_from(std::process::id()).unwrap(),
+        source_rate: Default::default(),
+    };
+    let mut session = StationSession::new(LOCAL.into(), owner.generation(), file, speech)
+        .unwrap()
+        .with_ordinary_authority(Some(owner.clone()), 3000, publisher.client())
+        .with_ordinary_file_peer(Some(peer));
+    let selected = crate::media::speech_control::ConfirmedSet::capture(
+        std::iter::once(&owner),
+        Arc::clone(&current),
+    )
+    .unwrap();
+    publisher.publish(Some(selected));
+    session.start().unwrap();
+    let mut retained = Vec::new();
+    for uploaded in [false, true] {
+        let mut source = composition_tone(500);
+        if uploaded {
+            source.upload = Some(UploadedSound::from_base64("ZkxhQ2ludmFsaWQgYXVkaW8=").unwrap());
+        } else {
+            source.file = Some(std::env::temp_dir());
+        }
+        // No voice ACK, so the next authored alternative must be the tone.
+        source.speech = Some(SpeechSource {
+            text: "fallback".into(),
+            model: "voice.onnx".into(),
+            speed_percent: 100,
+            level_db: -6,
+        });
+        retained.push(source.clone());
+        let mut reader = session.register_once(source).unwrap();
+        reader.start();
+        let samples = collect_samples(reader.as_mut(), &mut [0.0; 64]);
+        assert!(samples.iter().any(|sample| *sample < -0.2));
+    }
+    for context in [&session.file, &session.speech] {
+        // SAFETY: fixture_context owns this Fixture until the session drops.
+        let native = unsafe { context.handle.cast::<Fixture>().as_ref() };
+        assert_eq!(native.reads.load(Ordering::Acquire), 0);
+    }
+
+    // Retire the real station while requests still hold its route. Neither
+    // transport failure nor a stale producer may turn these into a local tone.
+    let route = session.ordinary.as_ref().unwrap();
+    let control = Arc::new(JobControl::default());
+    control.requested.store(2, Ordering::Release);
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    assert!(host.fixture_stop(20));
+    let mut spoken = retained[0].clone();
+    spoken.file = None;
+    retained.push(spoken);
+    for (generation, source) in retained.iter().map(|s| (2, s)).chain([(1, &retained[0])]) {
+        let mut pcm = [0.0; STREAM_CHUNK];
+        let mut open = std::pin::pin!(open_source(
+            source,
+            (&session.file, &session.speech),
+            (&control, generation),
+            &session.stopping,
+            &session.lifecycle,
+            &mut pcm,
+            Some(route),
+        ));
+        assert!(matches!(open.as_mut().poll(&mut cx), Poll::Ready(None)));
+    }
+    let mut late = std::pin::pin!(route.open(
+        retained[0].file.as_deref().unwrap(),
+        &control,
+        &session.stopping,
+        2,
+        &session.lifecycle,
+    ));
+    assert!(matches!(
+        late.as_mut().poll(&mut cx),
+        Poll::Ready(Err(MediaError::Cancelled))
+    ));
+}
+
 #[test]
 fn cancelled_file_open_settles_before_the_next_generation_opens() {
     let (session, job, mut reader) = registered_file_job(fixture(48_000, 8, 0.25));
@@ -3171,8 +3539,7 @@ fn cancelled_file_open_settles_before_the_next_generation_opens() {
         let mut ticket = session
             .lifecycle
             .submit(lifecycle::Request {
-                context: session.file.clone(),
-                input: lifecycle::Input::File("test.wav".into()),
+                input: lifecycle::Input::File(session.file.clone(), "test.wav".into()),
                 control: job.control.clone(),
                 station: session.stopping.clone(),
                 generation,
@@ -3208,8 +3575,7 @@ fn dropping_unclaimed_opened_media_releases_the_provider_without_a_reader() {
     let ticket = session
         .lifecycle
         .submit(lifecycle::Request {
-            context: session.file.clone(),
-            input: lifecycle::Input::File("test.wav".into()),
+            input: lifecycle::Input::File(session.file.clone(), "test.wav".into()),
             control: job.control.clone(),
             station: session.stopping.clone(),
             generation: 1,
@@ -3235,11 +3601,12 @@ fn provider_eof_retires_its_handle_while_reader_tail_is_still_pending() {
     let mut task = Box::pin(produce(
         &mut job,
         1,
-        &session.file,
-        &session.speech,
+        (&session.file, &session.speech),
         &session.stopping,
         &session.lifecycle,
         InboundRing::open,
+        #[cfg(target_os = "linux")]
+        None,
     ));
     let mut cx = std::task::Context::from_waker(Waker::noop());
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -3266,4 +3633,246 @@ fn provider_eof_retires_its_handle_while_reader_tail_is_still_pending() {
         retired,
         "provider retirement must finish before FIR padding can drain"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prepared_prefix_copies_only_once_and_preserves_remaining_pcm() {
+    let control = JobControl::default();
+    control.requested.store(1, Ordering::Release);
+    let stopping = AtomicBool::new(false);
+    let cancellation = Cancellation {
+        control: &control,
+        stopping: &stopping,
+        generation: 1,
+    };
+
+    let mut source = vec![0.25; STREAM_CHUNK];
+    source.extend([0.5, -0.5]);
+    let audio = PreparedAudio::new(48_000, source).unwrap();
+    let mut first = [0.0; STREAM_CHUNK];
+    let (mut stream, count) = prepared_prefix(audio, &mut first, None);
+    assert_eq!(count, STREAM_CHUNK);
+    assert_eq!(first, [0.25; STREAM_CHUNK]);
+    let mut rest = [0.0; 4];
+    assert_eq!(stream.read(&mut rest, &cancellation).await, Ok(2));
+    assert_eq!(rest, [0.5, -0.5, 0.0, 0.0]);
+    assert_eq!(stream.read(&mut rest, &cancellation).await, Ok(0));
+
+    let audio = PreparedAudio::new(48_000, vec![0.125; 3]).unwrap();
+    first.fill(0.0);
+    let (mut stream, count) = prepared_prefix(audio, &mut first, None);
+    assert_eq!(count, 3);
+    assert_eq!(&first[..3], &[0.125; 3]);
+    assert!(first[3..].iter().all(|sample| *sample == 0.0));
+    assert_eq!(stream.read(&mut rest, &cancellation).await, Ok(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelled_pending_ordinary_file_does_not_start_authored_fallback() {
+    ordinary_grant_cancelled_before_publication(false, true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_file_cancelled_during_first_pcm_write_never_publishes() {
+    ordinary_grant_cancelled_before_publication(false, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prepared_upload_cancelled_during_first_pcm_write_never_publishes() {
+    ordinary_grant_cancelled_before_publication(true, false);
+}
+
+#[cfg(target_os = "linux")]
+fn ordinary_grant_cancelled_before_publication(uploaded: bool, pending: bool) {
+    use crate::fixture::station::{LOCAL, prepare};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use rpt_advanced_core::{config::resources::candidate::ResourceKind, media::UploadedSound};
+    use rptadv_media_ipc::{Audio, Channel, Input, PcmWriter, admit, reply};
+    use serde_json::json;
+    use std::os::unix::fs::MetadataExt;
+    use tokio::{net::UnixListener, time::timeout};
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = crate::host::tests::prewarm_station(prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[(
+            LOCAL,
+            ResourceKind::Interface,
+            "",
+            json!({"audio":{"device_identifier":"usb"}}),
+        )],
+    ));
+    let current = Arc::clone(host.runtime.modular_configuration().unwrap());
+    let owner = host
+        .runtime
+        .confirm_station_replacements_with_media(&current)
+        .unwrap()
+        .next()
+        .unwrap()
+        .clone();
+    let dir = std::env::temp_dir().join(format!("rpt-c-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("s"));
+            let _ = std::fs::remove_file(self.0.join("source.wav"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    // SAFETY: geteuid reads the real fixture process identity.
+    let uid = unsafe { libc::geteuid() };
+    let pid = i32::try_from(std::process::id()).unwrap();
+    let peer = crate::media::OrdinaryFilePeer {
+        path: dir.join("s"),
+        uid,
+        pid,
+        source_rate: Default::default(),
+    };
+    let listener = std::os::unix::net::UnixListener::bind(&peer.path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let publisher = crate::media::speech_control::Publisher::default();
+    let mut session = StationSession::new(
+        LOCAL.into(),
+        owner.generation(),
+        fixture_context(fixture(48_000, 8, 0.25), true, false),
+        context(None),
+    )
+    .unwrap()
+    .with_ordinary_authority(Some(owner.clone()), 3000, publisher.client())
+    .with_ordinary_file_peer(Some(peer));
+    let path = dir.join("source.wav");
+    let mut wave = Vec::from(*b"RIFF");
+    wave.extend(996_u32.to_le_bytes());
+    wave.extend(b"WAVEfmt ");
+    wave.extend(16_u32.to_le_bytes());
+    wave.extend(1_u16.to_le_bytes());
+    wave.extend(1_u16.to_le_bytes());
+    wave.extend(48_000_u32.to_le_bytes());
+    wave.extend(96_000_u32.to_le_bytes());
+    wave.extend(2_u16.to_le_bytes());
+    wave.extend(16_u16.to_le_bytes());
+    wave.extend(b"data");
+    wave.extend(960_u32.to_le_bytes());
+    for _ in 0..480 {
+        wave.extend(8192_i16.to_le_bytes());
+    }
+    std::fs::write(&path, &wave).unwrap();
+    let expected = std::fs::metadata(&path).unwrap();
+    let mut source = composition_tone(500);
+    if uploaded {
+        source.upload = Some(UploadedSound::from_base64(&STANDARD.encode(&wave)).unwrap());
+    } else {
+        source.file = Some(path);
+    }
+    let mut reader = session.register(source).unwrap();
+    let mut job = session.jobs.pop().unwrap();
+    reader.start();
+    let control = Arc::clone(&job.control);
+    let expected_station = owner.port().uuid();
+    let expected_catalog = owner.catalog_correlation().unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let listener = UnixListener::from_std(listener).unwrap();
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let credentials = stream.peer_cred().unwrap();
+            assert_eq!(credentials.uid(), uid);
+            assert_eq!(credentials.pid(), Some(pid));
+            let mut channel = Channel::negotiate(stream, uid).await.unwrap();
+            let (grant, input) = admit(&mut channel, uuid::Uuid::new_v4()).await.unwrap();
+            assert_eq!(grant.station, expected_station);
+            assert_eq!(grant.catalog, expected_catalog);
+            if uploaded {
+                assert!(matches!(input, Input::File(_, true)));
+                assert!(!grant.streaming());
+                let audio = Audio::prepare(48_000, &[0.25; 480]).unwrap();
+                reply(&mut channel, grant, "ready", Some(audio))
+                    .await
+                    .unwrap();
+            } else {
+                let Input::OrdinaryFile(file) = input else {
+                    panic!("expected the authored regular file");
+                };
+                let observed = file.metadata().unwrap();
+                assert_eq!(
+                    (observed.dev(), observed.ino()),
+                    (expected.dev(), expected.ino())
+                );
+                let admitted = PcmWriter::admit_ordinary(&mut channel, grant)
+                    .await
+                    .unwrap();
+                if pending {
+                    // Cancel while the valid grant is waiting for its first PCM.
+                    control.cancelled.store(1, Ordering::Release);
+                } else {
+                    let mut output = admitted.start(48_000).await.unwrap();
+                    output.write(&[0.25; 480]).await.unwrap();
+                    // The producer may close the channel as soon as its first write is cancelled.
+                    let _ = output.finish(true).await;
+                }
+            }
+        };
+        if !pending {
+            crate::link::ring::tests::set_cancel_on_push(&control.cancelled, 1, 0, false);
+        }
+        let open: fn(
+            u32,
+            InboundPolicy,
+        )
+            -> Result<(InboundProducer, InboundConsumer), crate::link::ring::RingError> = if pending
+        {
+            InboundRing::open
+        } else {
+            crate::link::ring::tests::cancel_on_push_open
+        };
+        timeout(Duration::from_secs(5), async {
+            let mut producer = Box::pin(produce(
+                &mut job,
+                1,
+                (&session.file, &session.speech),
+                &session.stopping,
+                &session.lifecycle,
+                open,
+                session.ordinary.as_ref(),
+            ));
+            let drive = async {
+                loop {
+                    let visit = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(producer.as_mut().poll(cx))
+                    })
+                    .await;
+                    if visit.is_ready() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::join!(drive, serve);
+        })
+        .await
+        .expect("cancelled authenticated fixture did not settle");
+    });
+
+    assert_eq!(control.cancelled.load(Ordering::Acquire), 1);
+    assert_eq!(control.consumer_outstanding.load(Ordering::Acquire), 0);
+    assert_eq!(control.failed.load(Ordering::Acquire), 0);
+    assert_eq!(control.completed.load(Ordering::Acquire), 0);
+    let mut output = [0.0; 64];
+    assert_eq!(reader.render(&mut output), PcmRead::Pending);
+    assert!(output.iter().all(|sample| *sample == 0.0));
+    session.lifecycle.drain_station(&session.stopping);
+    assert!(host.fixture_stop(20));
 }

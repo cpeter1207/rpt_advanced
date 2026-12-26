@@ -44,13 +44,20 @@ impl std::fmt::Display for ForegroundError {
 
 impl std::error::Error for ForegroundError {}
 
+#[cfg(target_os = "linux")]
+fn service_identity(effective_uid: libc::uid_t) -> Result<(), ForegroundError> {
+    if effective_uid == 0 {
+        Err(ForegroundError::RootUser)
+    } else {
+        Ok(())
+    }
+}
+
 /// Run the modular service until signal shutdown, retaining all owners while stop is pending.
 #[cfg(target_os = "linux")]
 pub fn run_managed(path: &Path) -> Result<std::process::ExitCode, ForegroundError> {
     // SAFETY: geteuid takes no arguments and returns the process identity.
-    if unsafe { libc::geteuid() } == 0 {
-        return Err(ForegroundError::RootUser);
-    }
+    service_identity(unsafe { libc::geteuid() })?;
     let provisioning = rptadv_peer_support::working_files::read_service_provisioning(path)
         .map_err(|e| ForegroundError::Configuration(e.to_string()))?;
     install_signal_handlers()?;
@@ -200,6 +207,11 @@ mod tests {
 
     #[test]
     fn foreground_mode_refuses_root_before_loading_runtime_providers() {
+        assert!(matches!(
+            super::service_identity(0),
+            Err(ForegroundError::RootUser)
+        ));
+        assert!(super::service_identity(1000).is_ok());
         if unsafe { libc::geteuid() } != 0 {
             return;
         }

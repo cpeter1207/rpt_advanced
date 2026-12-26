@@ -43,19 +43,26 @@ where independent, before the native Debian 13 platform matrix. Run platform
 tests concurrently. Keep failures tied to real validation failures, not fragile
 environmental or timing assumptions.
 
-For isolated timing trials, `make platform-verify INTEGRATION_JOBS=2` and
-`make coverage INTEGRATION_JOBS=2` overlap the serial Asterisk fixture group
-with the standalone reviewer. The default is one job; test selection and
-coverage requirements do not change.
 Coverage selects the instrumented workspace reviewer immediately after the
 workspace tests, before installation fixtures can change build inputs.
 Standalone and managed EchoLink then execute that same pinned binary
 without calling Cargo again.
-The isolated TURN and managed EchoLink reviewers also need the real catalog
-path used by the controller. Stage the catalog from the same signed
-`rpt-advanced-defaults` archive installed in the coverage job, under
-`/usr/share/rpt-advanced` in each sibling. The extracted SDK alone does not
-provide that runtime path.
+Install a compatible `rpt-advanced-lang-en-us` from signed APT before
+compiling test targets or running Clippy on all targets. The test-only
+fixture reads `/usr/share/rpt-advanced/messages/v1/en-US.ftl` at compile
+time. Isolated loader tests seed private package and override directories
+from that fixture. Runtime binaries read only the installed data.
+Stage both the language pack and `rpt-advanced-defaults` from the same
+verified archives in the isolated TURN and managed EchoLink reviewers.
+The extracted SDK alone does not provide those files.
+
+Before releasing this consumer, confirm the language package has passed
+its own release gate and has the same hash in the signed Debian 13 amd64
+and arm64 indexes. Check a clean Standalone install and an upgrade. Verify
+the shared data file belongs only to the language package. Hold controller
+and media binaries fixed through a data upgrade and downgrade. Check the
+running catalog, separate activation, all three output forms and speech
+cache invalidation on changed wording.
 
 `make check` runs the Rust workspace tests. `make rust-check` runs Rustfmt,
 Clippy with warnings denied, Rustdoc with warnings denied, and the workspace
@@ -127,12 +134,10 @@ production workflow can be repaired without a circular gate dependency.
 The reusable workflows are active. Branch protection requires the full
 pull-request quality gate, pull requests, linear history, and resolved review
 conversations, and prohibits force pushes and branch deletion. The gate runs
-applicable checks for the source types present. Ruff checks the Python Asterisk
-integration runner; ShellCheck applies when shell source is introduced.
-The metadata shim uses GNU C as required by Asterisk's headers. Clang analysis
-enables the block syntax present in those headers. Cppcheck, Clang-Tidy, and
-Doxygen apply only to that shim and any C-compatible public adapter header;
-Rustfmt, Clippy, and Rustdoc cover the Rust product.
+applicable checks for the source types present. Ruff covers the Python
+fixtures, Cppcheck covers the remaining C-native checks, and Doxygen validates
+public adapter headers. Rustfmt, Clippy, Rustdoc, and 100% line and branch
+coverage cover the surviving Rust production code.
 
 See [implementation status](doc/implementation-status.md) for the distinction
 between tested components and the remaining module, container, release, and

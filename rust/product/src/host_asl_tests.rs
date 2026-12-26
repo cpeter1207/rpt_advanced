@@ -152,6 +152,7 @@ fn product_finishes_acl_withdrawal_after_the_rejected_peer_detaches() {
         originate: Some(originate),
         prepare_with_codecs: None,
         peer_codec: None,
+        peer_radio_ingress: None,
     };
     // The independently bound frontend and product both use the same checked C header.
     let mut table = unsafe {
@@ -647,6 +648,7 @@ fn configured_asl_reloads_distinguish_native_and_directory_changes() {
             "lookup_method": "file",
             "status_post": {"url":""},
             "deny_nodes": [],
+            "allow_nodes": [],
             "directory_file": "fixture-directory-a",
             "directory_file_contents": "[extnodes]\n2001 = radio@127.0.0.1:4572/2001,127.0.0.1\n",
             "iax": {
@@ -767,6 +769,7 @@ fn configured_asl_reloads_distinguish_native_and_directory_changes() {
             json!("[extnodes]\n2001 = radio@127.0.0.1:4573/2001,127.0.0.1\n"),
         ),
         ("/port/deny_nodes", json!(["3000"])),
+        ("/port/allow_nodes", json!(["2000", "2001", "3001"])),
         ("/port/static_nodes/2000/port", json!(4571)),
         (
             "/port/static_nodes",

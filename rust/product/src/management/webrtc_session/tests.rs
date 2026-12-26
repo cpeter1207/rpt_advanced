@@ -19,22 +19,21 @@ impl Drop for Temp {
     }
 }
 
-struct BrowserFixture {
+pub(super) struct BrowserFixture {
     listener: Listener,
     inbox: CoordinatorInbox,
     temp: Temp,
 }
 
-fn browser_fixture() -> BrowserFixture {
+pub(super) fn browser_fixture() -> BrowserFixture {
     let path = Command::new("mktemp").arg("-d").output().unwrap();
     assert!(path.status.success());
     let temp = Temp(String::from_utf8(path.stdout).unwrap().trim().into());
     assert!(
         Command::new("sh")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../peer-support/tests/https-pki.sh"
-            ))
+            .arg("-c")
+            .arg(include_str!("../../../../peer-support/tests/https-pki.sh"))
+            .arg("https-pki.sh")
             .arg(&temp.0)
             .output()
             .unwrap()
@@ -82,7 +81,7 @@ fn browser_fixture() -> BrowserFixture {
 }
 
 impl BrowserFixture {
-    fn request<T>(
+    pub(super) fn request<T>(
         &mut self,
         identity: Option<(&str, &str)>,
         method: &str,
@@ -90,9 +89,41 @@ impl BrowserFixture {
         body: Option<&str>,
         handle: impl FnOnce(AdmittedRequest) -> T,
     ) -> T {
+        self.response(identity, method, path, body, handle).0
+    }
+
+    pub(super) fn response<T>(
+        &mut self,
+        identity: Option<(&str, &str)>,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        handle: impl FnOnce(AdmittedRequest) -> T,
+    ) -> (T, u16) {
+        let (curl, request) = self.begin(identity, method, path, body);
+        let result = handle(request);
+        let output = curl.wait_with_output().unwrap();
+        assert!(output.status.success());
+        (
+            result,
+            std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        identity: Option<(&str, &str)>,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (std::process::Child, AdmittedRequest) {
         let mut curl = Command::new("curl");
         curl.args([
             "--silent",
+            "--show-error",
             "--max-time",
             "5",
             "--noproxy",
@@ -129,7 +160,8 @@ impl BrowserFixture {
                 "https://localhost:{}{path}",
                 self.listener.local_addr().port()
             ))
-            .stdout(Stdio::null())
+            .args(["--output", "/dev/null", "--write-out", "%{http_code}"])
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -137,16 +169,20 @@ impl BrowserFixture {
             if let Some(request) = self.inbox.try_recv() {
                 break request;
             }
-            assert!(curl.try_wait().unwrap().is_none());
+            if let Some(status) = curl.try_wait().unwrap() {
+                let output = curl.wait_with_output().unwrap();
+                panic!(
+                    "fixture request {method} {path} exited before admission: {status}; HTTP status {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            }
             assert!(
                 Instant::now() < deadline,
                 "browser principal did not arrive"
             );
             thread::sleep(Duration::from_millis(2));
         };
-        let result = handle(request);
-        assert!(curl.wait().unwrap().success());
-        result
+        (curl, request)
     }
 }
 
@@ -1284,4 +1320,75 @@ fn check_webrtc_port_grants(retain_listener: bool) {
     } else {
         assert_eq!(provider.closed, provider.offers[..1]);
     }
+}
+
+#[test]
+fn native_gap82_management_returns_unavailable_for_disconnected_browser_worker() {
+    use crate::configuration_transaction::tests::{
+        RuntimeFixture, with_confirmed_management_store,
+    };
+    use crate::management::{Coordinator, ProfileInputs};
+    use rptadv_peer_support::sealed_records::KeyId;
+    use std::sync::{Arc, Weak};
+    with_confirmed_management_store(|store| {
+        let transport = super::transport::Sessions::new(
+            Weak::new(),
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            None,
+        )
+        .unwrap();
+        let mut coordinator = Coordinator::for_service_with_access(
+            store,
+            KeyId::new("example").unwrap(),
+            Arc::new(RuntimeFixture::default()),
+            ProfileInputs::installed(),
+            Some(Provider::Embedded(Box::new(transport))),
+            None,
+            None,
+        )
+        .unwrap();
+        coordinator.browser_gateway = Some(super::gateway::Gateway::disconnected_for_test());
+        let mut client = browser_fixture();
+        let path = format!(
+            "/api/v1/webrtc/ports/{}/sessions/",
+            crate::fixture::station::LOCAL
+        );
+        let (_, code) = client.response(Some(("alice", "alice")), "GET", &path, None, |req| {
+            coordinator.serve(req);
+        });
+        assert_eq!(code, 503);
+        eprintln!("ACTUAL_BROWSER_WORKER_DISCONNECT_RETURNS_UNAVAILABLE");
+    });
+}
+
+#[test]
+fn native_gap83_disabled_gateway_has_no_registered_browser_routes() {
+    use crate::configuration_transaction::tests::{
+        RuntimeFixture, with_confirmed_management_store,
+    };
+    use crate::management::{Coordinator, ProfileInputs};
+    use rptadv_peer_support::sealed_records::KeyId;
+    use std::sync::Arc;
+    with_confirmed_management_store(|store| {
+        let coordinator = Coordinator::with_profile_inputs(
+            store,
+            KeyId::new("example").unwrap(),
+            "/api/v1",
+            Arc::new(RuntimeFixture::default()),
+            ProfileInputs::installed(),
+        )
+        .unwrap();
+        let path = format!(
+            "/api/v1/webrtc/ports/{}/sessions/",
+            crate::fixture::station::LOCAL
+        );
+        assert!(coordinator.api.lookup(&path).is_err());
+        assert!(coordinator.browser_gateway.is_none());
+        let mut client = browser_fixture();
+        let (_, status) = client.response(Some(("alice", "alice")), "GET", &path, None, |req| {
+            coordinator.serve(req);
+        });
+        assert_eq!(status, 404);
+        eprintln!("ACTUAL_DISABLED_GATEWAY_ROUTE_NOT_REGISTERED");
+    });
 }

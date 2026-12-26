@@ -1,5 +1,9 @@
 //! Bounded, origin-ordered local speech production, independent of link forwarding.
 
+#[cfg(target_os = "linux")]
+#[path = "text_literal.rs"]
+mod literal;
+
 use super::{
     NativeMediaPreparer,
     finite::{SegmentConsumer, SegmentProgress},
@@ -9,7 +13,7 @@ use crossbeam_queue::ArrayQueue;
 use rpt_advanced_core::{
     link::HumanMessage,
     link::TextOrigin,
-    media::{Cancellation, MediaError, SpeechRequest, SpeechSource},
+    media::{MediaError, SpeechSource},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
@@ -38,6 +42,8 @@ pub enum Admission {
 }
 
 struct Origin {
+    #[cfg(target_os = "linux")]
+    port: Option<rpt_advanced_core::config::resources::candidate::ResourceId>,
     statistics: Arc<Statistics>,
     identity: Arc<TextOrigin>,
     node_pending: Arc<AtomicUsize>,
@@ -80,6 +86,8 @@ impl Drop for Ticket {
     }
 }
 struct Job {
+    #[cfg(target_os = "linux")]
+    offer: Option<literal::Offer>,
     origin: Arc<Origin>,
     ticket: Arc<Ticket>,
     sequence: u64,
@@ -100,6 +108,11 @@ struct State {
     jobs: ArrayQueue<Job>,
     origins: Mutex<BTreeMap<TextOrigin, Arc<Origin>>>,
     stopping: AtomicBool,
+    #[cfg(target_os = "linux")]
+    timeout_ms: u32,
+    #[cfg(target_os = "linux")]
+    activity: Arc<super::prewarm::Activity>,
+    #[cfg(test)]
     preparer: NativeMediaPreparer,
 }
 
@@ -155,6 +168,11 @@ pub struct TextOriginObservation {
 
 /// Two ordinary-priority workers. Creation, admission and shutdown are off audio.
 pub struct TextExecutor {
+    #[cfg(target_os = "linux")]
+    configuration:
+        Option<Arc<rpt_advanced_core::config::resources::generation::RuntimeConfiguration>>,
+    #[cfg(target_os = "linux")]
+    speech: super::speech_control::Client,
     state: Arc<State>,
     workers: Vec<JoinHandle<()>>,
     nodes: BTreeMap<String, Arc<AtomicUsize>>,
@@ -190,10 +208,19 @@ impl TextExecutor {
             jobs: ArrayQueue::new(capacity),
             origins: Mutex::new(BTreeMap::new()),
             stopping: AtomicBool::new(false),
-            preparer,
+            #[cfg(target_os = "linux")]
+            timeout_ms: preparer.timeout_ms,
+            #[cfg(target_os = "linux")]
+            activity: Arc::clone(&preparer.activity),
+            #[cfg(test)]
+            preparer: preparer.clone(),
         });
         Ok(Self {
             state,
+            #[cfg(target_os = "linux")]
+            configuration: None,
+            #[cfg(target_os = "linux")]
+            speech: preparer.speech_selection.client(),
             workers: Vec::new(),
             nodes: BTreeMap::new(),
             node_count,
@@ -201,6 +228,18 @@ impl TextExecutor {
     }
     /// Start after the previous executor pair has joined on serialized control.
     pub fn start(&mut self) -> Result<(), MediaError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.start_with(literal::producer)
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.start_with(|| Ok(|_: &State, _: &Job| Err(MediaError::Unavailable)))
+    }
+
+    fn start_with<P>(&mut self, make: impl Fn() -> Result<P, MediaError>) -> Result<(), MediaError>
+    where
+        P: Fn(&State, &Job) -> Result<(), MediaError> + Send + 'static,
+    {
         if self.state.stopping.load(Ordering::Acquire) {
             return Err(MediaError::Cancelled);
         }
@@ -212,11 +251,12 @@ impl TextExecutor {
             return Err(MediaError::Io);
         }
         for index in 0..2 {
+            let produce = make()?;
             let state = Arc::clone(&self.state);
             self.workers.push(
                 thread::Builder::new()
                     .name(format!("rpt-text-{index}"))
-                    .spawn(move || worker(&state))
+                    .spawn(move || worker(&state, produce))
                     .map_err(|_| MediaError::Io)?,
             );
         }
@@ -242,6 +282,8 @@ impl TextExecutor {
         let (ready_tx, ready) = RingBuffer::new(4);
         let (retired, retired_rx) = RingBuffer::new(4);
         let origin = Arc::new(Origin {
+            #[cfg(target_os = "linux")]
+            port: local.parse().ok(),
             statistics: Arc::clone(&self.state.statistics),
             identity: Arc::new(identity.clone()),
             node_pending,
@@ -263,7 +305,7 @@ impl TextExecutor {
             completed_sequence: 0,
         })
     }
-    /// Admit literal text without waiting for Piper or affecting protocol forwarding.
+    /// Admit literal text without waiting for synthesis or affecting protocol forwarding.
     pub fn admit(&self, message: HumanMessage, speech: SpeechSource) -> Admission {
         if self.state.stopping.load(Ordering::Acquire) {
             return self.record(Admission::Stopping);
@@ -299,6 +341,8 @@ impl TextExecutor {
         self.state
             .jobs
             .push(Job {
+                #[cfg(target_os = "linux")]
+                offer: self.select_voice(&origin, &speech),
                 origin,
                 ticket,
                 sequence,
@@ -388,6 +432,8 @@ impl TextExecutor {
     /// Join bounded work before speech contexts can unload; does not touch hardware.
     pub fn stop(&mut self) {
         self.state.stopping.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        self.bind_configuration(None);
         for origin in self.state.origins.lock().unwrap().values() {
             origin.cancel();
         }
@@ -504,7 +550,7 @@ fn reclaim(state: &State) {
         !origin.cancelled.load(Ordering::Acquire) || Arc::strong_count(origin) != 1
     });
 }
-fn worker(state: &State) {
+fn worker(state: &State, produce: impl Fn(&State, &Job) -> Result<(), MediaError>) {
     loop {
         reclaim(state);
         if state.stopping.load(Ordering::Acquire) {
@@ -544,39 +590,55 @@ fn worker(state: &State) {
         origin.running.store(false, Ordering::Release);
     }
 }
-fn produce(state: &State, job: &Job) -> Result<(), MediaError> {
-    let deadline = Instant::now() + Duration::from_millis(u64::from(state.preparer.timeout_ms));
-    let cancelled = || {
+
+impl Job {
+    fn text(&self) -> &str {
+        // The host may supply localized attribution. Forwarding retains the original body.
+        if self.speech.text.is_empty() {
+            &self.message.body
+        } else {
+            &self.speech.text
+        }
+    }
+
+    fn cancelled(&self, state: &State, deadline: Instant) -> bool {
         state.stopping.load(Ordering::Acquire)
-            || job.origin.cancelled.load(Ordering::Acquire)
-            || job.ticket.failed.load(Ordering::Acquire)
+            || self.origin.cancelled.load(Ordering::Acquire)
+            || self.ticket.failed.load(Ordering::Acquire)
             || Instant::now() >= deadline
-    };
-    let token = Cancellation::default();
-    // The host may supply a localized attribution; forwarding retains the
-    // original message body. Direct executor users may submit literal text.
-    let text = if job.speech.text.is_empty() {
-        job.message.body.as_ref()
-    } else {
-        &job.speech.text
-    };
-    let mut stream = state.preparer.open_speech_stream(&SpeechRequest {
-        text,
-        model: &job.speech.model,
-        speed_percent: job.speech.speed_percent,
-        level_db: job.speech.level_db,
-        cancellation: &token,
-    })?;
+    }
+}
+
+/// The text worker consumes one source clock. Only the inbound ring resamples.
+trait Source {
+    fn rate(&self) -> u32;
+    fn read(
+        &mut self,
+        chunk: &mut [f32; 4096],
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<usize, MediaError>;
+}
+
+fn relay(
+    job: &Job,
+    mut stream: impl Source,
+    cancelled: impl Fn() -> bool,
+    current: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    let withdrawn = || cancelled() || !current();
     let mut chunk = [0.0; 4096];
-    let first = stream.read(&mut chunk, &cancelled)?;
-    let rate = stream.sample_rate_hz();
+    let first = stream.read(&mut chunk, &withdrawn)?;
+    if first == 0 {
+        return Err(MediaError::InvalidOutput);
+    }
+    let rate = stream.rate();
     let (producer, ring) =
         InboundRing::open(rate, InboundPolicy::Media).map_err(|_| MediaError::Io)?;
     let progress = Arc::new(SegmentProgress::default());
     *job.origin.observer.lock().unwrap() = Some(producer.observer());
     let mut writer = super::finite::FiniteWriter::new(producer, Arc::clone(&progress), rate)?;
     let delay = writer.delay();
-    writer.write(&chunk[..first], &cancelled)?;
+    writer.write(&chunk[..first], &withdrawn)?;
     let reader = SegmentConsumer {
         ring,
         progress,
@@ -589,12 +651,15 @@ fn produce(state: &State, job: &Job) -> Result<(), MediaError> {
         delay,
         reader,
     };
-    job.origin
-        .ready
-        .lock()
-        .unwrap()
-        .push(ready)
-        .map_err(|_| MediaError::Io)?;
+    {
+        let mut pending = job.origin.ready.lock().unwrap();
+        if withdrawn() {
+            return Err(MediaError::Cancelled);
+        }
+        pending.push(ready).map_err(|_| MediaError::Io)?;
+    }
+    // After the first handoff the same checked stream owns the transfer.
+    // Never reconnect a partial utterance or relabel a failure as clean EOF.
     loop {
         let count = stream.read(&mut chunk, &cancelled)?;
         if count == 0 {

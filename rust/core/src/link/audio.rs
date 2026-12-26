@@ -1,9 +1,11 @@
 //! Generation-owned peer audio composition; no channel operations or locks.
+mod crosspoint;
 use super::{AdmissionError, Mode, PeerSignals, ReceivePolicy, ReceiveState};
 use crate::{
     audio::{AudioSpan, LinkAudioProducer},
     controller::{NodeController, ParrotOutput, PeerReplySample, PublicTelemetry},
 };
+pub use crosspoint::{RadioInputSignalRoute, SourceSignalLevels, SourceSignalSpan};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{
     Arc,
@@ -176,6 +178,11 @@ pub trait PeerInput: Send {
     fn observe_station_mix(&mut self, _samples: &[f32], _admitted: bool) {}
     /// Render native F32, returning real samples (not concealment), or None on failure.
     fn render(&mut self, output: &mut [f32]) -> Option<usize>;
+    /// Render only provable already-admitted originals after a sample lease
+    /// expires. Adapters without a proof consume and authorize nothing here.
+    fn render_admitted_tail(&mut self, _output: &mut [f32]) -> Option<usize> {
+        None
+    }
     /// Whether processed output belongs to the current operational receive epoch.
     fn receive_audio_current(&self) -> bool {
         true
@@ -203,6 +210,7 @@ enum AudioOrigin {
         transceive: bool,
         admitted: Arc<AtomicBool>,
         courtesy_keyed: bool,
+        watchdog_epoch: Option<u64>,
     },
     Phone {
         call: super::PeerReply,
@@ -277,6 +285,7 @@ pub struct AudioPeer<P: PeerInput> {
     group: Option<(GroupSelection, std::num::NonZeroUsize)>,
     group_index: Option<usize>,
     reported_active: bool,
+    asl_qualified_epoch: Option<u64>,
 }
 impl<P: PeerInput> AudioPeer<P> {
     /// Allocate scratch before publication; no endpoint is cloneable.
@@ -323,6 +332,7 @@ impl<P: PeerInput> AudioPeer<P> {
                 transceive,
                 admitted,
                 courtesy_keyed: false,
+                watchdog_epoch: None,
             },
             if transceive {
                 Mode::TRANSCEIVE
@@ -413,6 +423,7 @@ impl<P: PeerInput> AudioPeer<P> {
             group: None,
             group_index: None,
             reported_active: false,
+            asl_qualified_epoch: None,
         })
     }
     /// Mark this peer as a one-based member of a configured priority group.
@@ -437,6 +448,9 @@ pub struct LinkAudio<P: PeerInput> {
     peers: Vec<AudioPeer<P>>,
     local: Vec<f32>,
     mix: Vec<f32>,
+    peer_sum: crosspoint::PeerSum,
+    forward_sum: crosspoint::PeerSum,
+    transmitter_signal: crosspoint::PeerSum,
     parrot_mix: Vec<f32>,
     parrot_output: Vec<f32>,
     reply_output: Vec<PeerReplySample>,
@@ -468,7 +482,7 @@ pub struct LocalMedia<'a> {
 }
 
 /// Position supplied by the existing native stream clock, not generation preparation time.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SourcePosition {
     /// Active immutable configuration generation.
     pub generation: u64,
@@ -519,6 +533,7 @@ struct ProgramBlock {
 /// Sole peer-audio loopback consumer and producer of all per-peer transmit queues.
 /// It performs no codec/channel I/O and runs outside both radio workers.
 pub struct LinkDispatcher {
+    crosspoint: crosspoint::Provider,
     media_isolation: Option<Arc<super::MediaIsolation>>,
     incoming: Consumer<ProgramBlock>,
     recycle: Producer<ProgramBlock>,
@@ -579,12 +594,17 @@ impl LinkDispatcher {
                     .is_none_or(|gate| gate.epoch() == epoch);
             if destination.eligible && current {
                 let offset = (index + 1) * self.scratch.len();
-                for (frame, sample) in self.scratch[..block.frames].iter_mut().enumerate() {
-                    *sample = if destination.enabled {
-                        block.audio[frame] - block.audio[offset + frame]
-                    } else {
-                        0.0
-                    };
+                let output = &mut self.scratch[..block.frames];
+                if destination.enabled {
+                    self.crosspoint.mix_minus(
+                        &block.audio[..block.frames],
+                        &block.audio[offset..offset + block.frames],
+                        output,
+                    );
+                } else {
+                    output.fill(0.0);
+                }
+                for (frame, sample) in output.iter_mut().enumerate() {
                     if let Some(telemetry) = destination.public_telemetry(&block.replies[frame]) {
                         *sample += telemetry;
                     }
@@ -652,6 +672,9 @@ impl<P: PeerInput> LinkAudio<P> {
             peer.group_index = Some(index);
         }
         let selected_groups = vec![0; groups.len()];
+        let peer_sum = crosspoint::PeerSum::prepare(peers.len())?;
+        let forward_sum = crosspoint::PeerSum::prepare(peers.len() + 1)?;
+        let transmitter_signal = crosspoint::PeerSum::prepare(1)?;
         let mut outbound = Vec::new();
         for peer in &mut peers {
             // Control-only construction consumes each freshly prepared peer exactly once.
@@ -676,6 +699,7 @@ impl<P: PeerInput> LinkAudio<P> {
                 .expect("new loopback pool");
         }
         let dispatcher = LinkDispatcher {
+            crosspoint: peer_sum.api(),
             media_isolation: None,
             incoming,
             recycle,
@@ -696,6 +720,9 @@ impl<P: PeerInput> LinkAudio<P> {
                 peers,
                 local: vec![0.0; maximum],
                 mix: vec![0.0; maximum],
+                peer_sum,
+                forward_sum,
+                transmitter_signal,
                 parrot_mix: vec![0.0; maximum],
                 parrot_output: vec![0.0; maximum],
                 reply_output: vec![PeerReplySample::default(); maximum],
@@ -801,7 +828,6 @@ impl<P: PeerInput> LinkAudio<P> {
                 output.station_input.fill(0.0);
             }
         }
-        self.mix[..count].fill(0.0);
         let block_end_ns = source
             .born_ns
             .and_then(|start| start.checked_add((count as u64) * 1_000_000_000 / 48_000));
@@ -817,7 +843,19 @@ impl<P: PeerInput> LinkAudio<P> {
                 )
             };
             let mut render_attempted = false;
-            let audio_active = match peer.input.finite_playout() {
+            let finite_playout = peer.input.finite_playout();
+            let signals = peer.input.signals();
+            let admitted_tail = finite_playout.is_none()
+                && !ended
+                && mute_epoch & 1 == 0
+                && !(outgoing_isolation && peer.origin.public_peer())
+                && matches!(&peer.origin, AudioOrigin::Application {
+                    transceive: true, watchdog_epoch, ..
+                } if *watchdog_epoch == Some(mute_epoch))
+                && signals.output_radio_keyed(mute_epoch)
+                && !signals.webrtc_deadline_allows(block_end_ns)
+                && signals.webrtc_silent_loss_allows(block_end_ns);
+            let audio_active = match finite_playout {
                 Some(pending) => {
                     // An explicit finite boundary bypasses ordinary startup and
                     // PLC grace. Preserve the last real block even when rendering
@@ -837,11 +875,18 @@ impl<P: PeerInput> LinkAudio<P> {
                         .should_render(pcm_epoch, available, ended, count)
                         && {
                             render_attempted = true;
-                            let real = peer
-                                .input
-                                .render(&mut peer.audio[..count])
-                                .map(|n| peer.input.native_real_count(n));
-                            peer.receive.rendered(real, count)
+                            if admitted_tail {
+                                let real =
+                                    peer.input.render_admitted_tail(&mut peer.audio[..count]);
+                                peer.receive.rendered(real, count);
+                                real.is_some_and(|n| n != 0)
+                            } else {
+                                let real = peer
+                                    .input
+                                    .render(&mut peer.audio[..count])
+                                    .map(|n| peer.input.native_real_count(n));
+                                peer.receive.rendered(real, count)
+                            }
                         }
                 }
             };
@@ -856,19 +901,54 @@ impl<P: PeerInput> LinkAudio<P> {
             if !audio_active || blocked || epoch_changed {
                 peer.audio[..count].fill(0.0);
             }
-            let active = !ended && (audio_active || peer.input.signals().radio_keyed());
+            let active = !ended
+                && (audio_active
+                    || (finite_playout.is_none() && peer.input.signals().radio_keyed()));
             let qualified = peer.input.signals().output_radio_keyed(mute_epoch);
             let current = peer.origin.current() && !ended;
+            let asl = matches!(peer.origin, AudioOrigin::Direct(_))
+                .then(|| peer.input.signals().asl_watchdog())
+                .flatten();
             let eligible = match &mut peer.origin {
                 AudioOrigin::Application {
                     binding,
                     transceive,
                     courtesy_keyed,
+                    watchdog_epoch,
                     ..
                 } => {
-                    let keyed =
-                        qualified && peer.input.signals().webrtc_deadline_allows(block_end_ns);
-                    let eligible = keyed && audio_active && peer.input.receive_audio_current();
+                    let signals = peer.input.signals();
+                    let media_keyed = qualified
+                        && (finite_playout.is_some()
+                            || admitted_tail
+                            || signals.webrtc_deadline_allows(block_end_ns));
+                    let media_eligible =
+                        media_keyed && audio_active && peer.input.receive_audio_current();
+                    if !*transceive
+                        || finite_playout.is_some()
+                        || !current
+                        || blocked
+                        || epoch_changed
+                        || !qualified
+                    {
+                        *watchdog_epoch = None;
+                    } else if media_eligible {
+                        *watchdog_epoch = Some(receive_epoch);
+                    }
+                    let held = *watchdog_epoch == Some(receive_epoch)
+                        && signals.webrtc_silent_loss_allows(block_end_ns);
+                    if !media_eligible {
+                        // PTT continuity never authorizes retained or expired audio.
+                        peer.audio[..count].fill(0.0);
+                        if !held && block_end_ns.is_some() {
+                            *watchdog_epoch = None;
+                        }
+                    }
+                    let keyed = if finite_playout.is_some() {
+                        media_eligible
+                    } else {
+                        media_keyed || held
+                    };
                     if *transceive {
                         if !current || blocked {
                             *courtesy_keyed = false;
@@ -879,7 +959,7 @@ impl<P: PeerInput> LinkAudio<P> {
                                 if !*courtesy_keyed {
                                     controller.update_webrtc_courtesy(*binding, false);
                                 }
-                                *courtesy_keyed |= eligible;
+                                *courtesy_keyed |= media_eligible;
                             } else if *courtesy_keyed && (!qualified || block_end_ns.is_some()) {
                                 // A missing audio block or timestamp alone does not release a key.
                                 *courtesy_keyed = false;
@@ -887,16 +967,32 @@ impl<P: PeerInput> LinkAudio<P> {
                             }
                         }
                     }
-                    eligible
+                    media_eligible || held
                 }
                 AudioOrigin::Direct(_) => {
-                    qualified || (audio_active && peer.input.receive_audio_current())
+                    let real = audio_active && peer.input.receive_audio_current();
+                    if finite_playout.is_some() {
+                        peer.asl_qualified_epoch = None;
+                        real
+                    } else if let Some(deadline) = asl {
+                        let allowed = current
+                            && !blocked
+                            && !epoch_changed
+                            && block_end_ns.is_some_and(|end| end < deadline);
+                        let eligible =
+                            allowed && (real || peer.asl_qualified_epoch == Some(receive_epoch));
+                        peer.asl_qualified_epoch = eligible.then_some(receive_epoch);
+                        eligible
+                    } else {
+                        peer.asl_qualified_epoch = None;
+                        qualified || real
+                    }
                 }
                 AudioOrigin::Phone { .. } => qualified,
             };
             peer.active = current && !blocked && !epoch_changed && eligible;
             peer.input.signals().set_active(
-                if matches!(peer.origin, AudioOrigin::Application { .. }) {
+                if asl.is_some() || matches!(peer.origin, AudioOrigin::Application { .. }) {
                     peer.active
                 } else {
                     active
@@ -948,12 +1044,13 @@ impl<P: PeerInput> LinkAudio<P> {
             }
             peer.reported_active = active;
             peer.input.observe_station_mix(&peer.audio[..count], active);
-            if active {
-                for (mixed, input) in self.mix[..count].iter_mut().zip(&peer.audio) {
-                    *mixed += input;
-                }
-            }
         }
+        self.peer_sum.render(
+            self.peers
+                .iter()
+                .map(|peer| peer.reported_active.then_some(&peer.audio[..count])),
+            &mut self.mix[..count],
+        )?;
         let linked_active = self.peers.iter().any(|peer| {
             peer.active
                 && peer.group_index.is_none_or(|group| {
@@ -1037,6 +1134,7 @@ impl<P: PeerInput> LinkAudio<P> {
                 },
             },
         );
+        let keyed = self.transmitter_signal.transmit_key(keyed)?;
         if count == 0 || self.peers.is_empty() {
             return Ok(keyed);
         }
@@ -1146,22 +1244,28 @@ impl<P: PeerInput> LinkAudio<P> {
         block.isolation_epoch = isolation_epoch;
         block.routing.copy_from_slice(&self.routing);
         block.replies[..count].copy_from_slice(&self.reply_output[..count]);
-        block.audio[..count].fill(0.0);
-        if receiving {
-            for (frame, output) in block.audio[..count].iter_mut().enumerate() {
-                if !self.reply_output[frame].suppress_repeat {
-                    *output += self.local[frame];
-                }
+        let peers = &self.peers;
+        let local = &self.local[..count];
+        let forward_sources = (0..peers.len() + 1).map(|index| {
+            if index == 0 {
+                receiving.then_some(local)
+            } else {
+                let peer = &peers[index - 1];
+                (peer.active && peer.mode.forwards() && is_selected(peer))
+                    .then_some(&peer.audio[..count])
             }
-        }
-        for peer in &self.peers {
-            if peer.active && peer.mode.forwards() && is_selected(peer) {
-                for (frame, output) in block.audio[..count].iter_mut().enumerate() {
-                    if !self.reply_output[frame].suppress_repeat {
-                        *output += peer.audio[frame];
-                    }
-                }
-            }
+        });
+        let suppressed = self.reply_output[..count]
+            .iter()
+            .map(|reply| reply.suppress_repeat);
+        if let Err(error) =
+            self.forward_sum
+                .render_masked(forward_sources, suppressed, &mut block.audio[..count])
+        {
+            // Recover this two-slot queue block without admitting any destination on an invalid provider result.
+            block.routing.fill(Destination::default());
+            let _ = self.publish.push(block);
+            return Err(error.into());
         }
         if !local_parrot {
             for (output, parrot) in block.audio[..count]

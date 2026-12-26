@@ -1,6 +1,9 @@
 # ADR 0001: Reload without an Asterisk restart
 
-Status: Implemented
+Status: The Asterisk host is retired. The publication and rollback guarantees
+remain in force for Standalone. See
+[ADR 0026](0026-generational-real-time-runtime-lifecycle.md) for device handoff
+and [ADR 0049](0049-station-reload.md) for service reload.
 
 ## Context
 

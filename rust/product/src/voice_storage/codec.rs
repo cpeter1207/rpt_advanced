@@ -82,7 +82,8 @@ impl Drop for Instance {
 
 /// Decoded storage audio with pre-skip and tail removed.
 pub struct Decoded {
-    /// PCM rate, in Hz.
+    // Only cache fixtures decode at a variable rate. Voicemail is always 48 kHz.
+    #[cfg(test)]
     pub rate: u32,
     /// Normalized mono PCM ready for the audio owner.
     pub samples: Vec<f32>,
@@ -94,6 +95,7 @@ pub fn encode_clip(rate: u32, samples: &[f32]) -> Result<Vec<u8>, Error> {
 }
 
 /// Persist an opaque record binding alongside the codec headers.
+#[cfg(test)]
 pub(crate) fn encode_cache(rate: u32, samples: &[f32], key: &[u8; 32]) -> Result<Vec<u8>, Error> {
     encode(rate, samples, Some(key))
 }
@@ -206,6 +208,7 @@ pub fn decode_clip(data: &[u8], max_frames: usize) -> Result<Decoded, Error> {
 }
 
 /// Decode a persisted cache entry only if its opaque key matches the expected file.
+#[cfg(test)]
 pub(crate) fn decode_cache(
     data: &[u8],
     max_frames: usize,
@@ -324,6 +327,7 @@ fn decode(data: &[u8], max_frames: usize, key: Option<&[u8; 32]>) -> Result<Deco
                 return Err(Error::Invalid);
             }
             return Ok(Decoded {
+                #[cfg(test)]
                 rate,
                 samples: decoded,
             });

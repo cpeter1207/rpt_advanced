@@ -188,6 +188,7 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         step_stream: read,
         close_stream: close,
         open_file: None,
+        fixture_prompts: false,
         open_speech: Some(open),
     });
     let warm = SpeechSource {
@@ -254,7 +255,28 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     assert_eq!(checks.load(Ordering::Relaxed), 3);
     assert_eq!(CLOSED.load(Ordering::Relaxed), before + 1);
 
-    let scheduler = prewarm::Prewarm::start(preparer.clone()).unwrap();
+    let serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let profile = prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[
+            (
+                LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            ),
+            (
+                LOCAL,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"scheduler.onnx"}}),
+            ),
+        ],
+    );
+    let (scheduler, mut station, owner) =
+        prewarm::Prewarm::with_provider_fixture(preparer.clone(), profile);
     let source = |text| SpeechSource {
         text: format!("\u{2067}{text}\u{2069}"),
         model: "scheduler.onnx".into(),
@@ -274,7 +296,8 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         }
     };
     preparer.expire_speech(10);
-    scheduler.schedule(vec![(source("tick"), (0, 60))]);
+    scheduler.observe_clock(10);
+    scheduler.schedule(vec![(owner.clone(), source("tick"), (0, 60))]);
     until(
         "scheduler did not begin warming the first clock clip",
         &|| WARM_BLOCKED.load(Ordering::Acquire) == 1,
@@ -293,29 +316,31 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     );
 
     preparer.expire_speech(60);
+    scheduler.observe_clock(60);
     assert!(!cached("tick", (0, 60), 60));
     assert!(!cached("tick", (0, 60), 10));
-    scheduler.schedule(vec![(source("expiry"), (60, 120))]);
+    scheduler.schedule(vec![(owner.clone(), source("expiry"), (60, 120))]);
     until("scheduler did not begin the next clock clip", &|| {
         WARM_BLOCKED.load(Ordering::Acquire) == 3
     });
     preparer.expire_speech(120);
+    scheduler.observe_clock(120);
     until("invalid clock clip was not cancelled at expiry", &|| {
         WARM_CANCELLED.load(Ordering::Acquire) == 3
     });
     assert!(!cached("expiry", (60, 120), 120));
     assert!(!cached("expiry", (60, 120), 119));
-    scheduler.schedule(vec![(source("successor"), (120, 180))]);
+    scheduler.schedule(vec![(owner.clone(), source("successor"), (120, 180))]);
     until(
         "scheduler did not advance past the expired clock clip",
         &|| cached("successor", (120, 180), 120),
     );
-    let replacement = crate::fixture::station::prepare(&[], &[]);
-    scheduler.schedule(vec![(source("reselected"), (120, 180))]);
+    scheduler.schedule(vec![(owner.clone(), source("reselected"), (120, 180))]);
     until("clock clip did not start before reselecting", &|| {
         WARM_BLOCKED.load(Ordering::Acquire) == 5
     });
-    scheduler.select(Arc::clone(replacement.runtime()));
+    scheduler.select(Arc::clone(station.runtime.modular_configuration().unwrap()));
+    scheduler.schedule(vec![(owner.clone(), source("reselected"), (120, 180))]);
     until(
         "current clock clip was not retried after reselecting",
         &|| WARM_BLOCKED.load(Ordering::Acquire) == 6,
@@ -327,14 +352,20 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
         scheduler.is_finished()
     });
     drop(scheduler);
+    assert!(station.fixture_stop(20));
     assert_eq!(WARM_CANCELLED.load(Ordering::Acquire), 6);
     assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 6);
     assert!(!cached("reselected", (120, 180), 120));
 
-    let scheduler = prewarm::Prewarm::start(preparer.clone()).unwrap();
     let configuration = prepare(
         &[(LOCAL, "1000", json!({}))],
         &[
+            (
+                LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            ),
             (
                 LOCAL,
                 ResourceKind::TelemetrySettings,
@@ -358,7 +389,8 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     }));
     let voice = speech_disk::DiskCache::voice_key(model);
     let key = speech::Key::new(voice, 100, "Static notice.", None);
-    scheduler.select(Arc::clone(configuration.runtime()));
+    let (scheduler, mut station, _) =
+        prewarm::Prewarm::with_provider_fixture(preparer.clone(), configuration);
     for attempt in [7, 8] {
         until("static identifier synthesis did not start", &|| {
             WARM_BLOCKED.load(Ordering::Acquire) == attempt
@@ -376,6 +408,8 @@ fn finite_speech_stream_retains_context_and_returns_source_pcm_incrementally() {
     });
     assert_eq!(WARM_ATTEMPTS.load(Ordering::Acquire), 9);
     drop(scheduler);
+    assert!(station.fixture_stop(20));
+    drop(serial);
 
     let render = |text: &str| {
         let source = SpeechSource {
@@ -564,6 +598,8 @@ fn incompatible_media_tables_are_rejected_before_context_creation() {
     for (ffmpeg, piper, timeout) in [
         (Path::new("bad\0path"), path, 1),
         (path, Path::new("bad\0piper"), 1),
+        (Path::new(""), path, 1),
+        (path, Path::new(""), 1),
         (path, path, 0),
     ] {
         assert!(matches!(
@@ -874,6 +910,7 @@ fn stream_preserves_provider_clock_and_rejects_invalid_sample_events() {
         step_stream: step,
         close_stream: no_op,
         open_file: None,
+        fixture_prompts: false,
         open_speech: None,
     });
     let cancellation = Cancellation::default();
@@ -1016,6 +1053,7 @@ fn malformed_and_failed_outputs_release_handles_once_and_keep_error_meaning() {
         step_stream: eof,
         close_stream: close,
         open_file: None,
+        fixture_prompts: false,
         open_speech: None,
     });
     let token = Cancellation::default();
@@ -1168,8 +1206,69 @@ fn descriptor_file_decode_uses_host_reaper_and_retains_no_temporary_files() {
     fs::remove_dir(directory).unwrap();
 }
 
+pub(super) struct Scratch(pub(super) std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(target_os = "linux")]
-const WAVE: &str = "UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA=";
+impl Scratch {
+    pub(super) fn private() -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let path = std::env::temp_dir().join(format!("rpt-m-{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_voice_keys_require_the_committed_unchanged_pair() {
+    use super::voice_identity::{ManagedPair, voice_key};
+    use rptadv_peer_support::working_files::{
+        WorkingFiles,
+        transaction::{VOICE_DIRECTORY, VOICE_MODEL, new_identity},
+    };
+
+    let root = Scratch::private();
+    let store = WorkingFiles::provision(&root.0, new_identity().unwrap()).unwrap();
+    let lease = store.provisioning_writer_lease().unwrap();
+    let guard = store.try_edit().unwrap();
+    let id = new_identity().unwrap();
+    let directory = root.0.join(VOICE_DIRECTORY).join(id.to_string());
+    let model = directory.join(VOICE_MODEL);
+    let config = br#"{"audio":{"sample_rate":16000}}"#;
+    guard.create_voice(lease, id, b"name", config).unwrap();
+    assert!(guard.append_voice(lease, id, 0, 6, b"abcdef").unwrap());
+    let draft = guard.open_voice_draft(lease, id, 6).unwrap();
+    let pair = ManagedPair::pin(&draft).unwrap();
+    let pending = voice_key(&model);
+    // Both JSON names still exist until the storage transaction commits.
+    assert!(pair.keys(&model).is_none());
+    guard.commit_voice(lease, draft).unwrap();
+    let committed = voice_key(&model);
+    assert_ne!(pending, committed);
+    assert_eq!(pair.keys(&model), Some((pending, committed)));
+
+    // A same-length sidecar edit must invalidate the pin even on coarse clocks.
+    let sidecar = directory.join("voice.onnx.json");
+    fs::write(&sidecar, br#"{"audio":{"sample_rate":22050}}"#).unwrap();
+    fs::File::open(sidecar)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(pair.keys(&model).is_none());
+
+    fs::write(&model, b"abc").unwrap();
+    assert!(pair.keys(&model).is_none());
+}
+
+#[cfg(target_os = "linux")]
+pub(super) const WAVE: &str = "UklGRoQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YWAAAAAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADA=";
 
 #[test]
 #[cfg(target_os = "linux")]
@@ -1213,6 +1312,155 @@ fn uploaded_sound_can_retry_after_process_descriptor_exhaustion() {
     assert_eq!(uploaded.unwrap(), upload.bytes());
 }
 
+#[cfg(target_os = "linux")]
+fn upload_adapter(decoder: &Path) -> NativeMediaPreparer {
+    // SAFETY: the linked descriptors and this test's reaper code outlive the adapter.
+    unsafe {
+        NativeMediaPreparer::from_descriptors(
+            rptadv_file_adapter_descriptor().cast(),
+            rptadv_speech_adapter_descriptor().cast(),
+            decoder,
+            Path::new("missing-piper"),
+            30_000,
+            (no_reaper, no_reaper),
+        )
+    }
+    .unwrap()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn upload_validation_distinguishes_worker_outage_from_invalid_content_and_reuses_bytes() {
+    use crate::fixture::station::{LOCAL, SITE, prepare};
+    use crate::lifecycle::tests::{fixture_engine_with_media, fixture_stop};
+    use crate::{fixture, lifecycle::SKIP_TICKER_THREAD};
+    use rpt_advanced_core::{
+        config::{ConfigError, resources::candidate::ResourceKind},
+        runtime::RuntimeError,
+    };
+    use rptadv_media_ipc::{Audio, Channel, Input, admit, reply};
+    use serde_json::json;
+    use std::{sync::mpsc, time::Duration};
+    use tokio::{net::UnixListener, time::timeout};
+
+    let _serial = fixture::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(fixture_stop(), 0);
+    let (admitted, blocked) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let path = std::env::temp_dir().join(format!("rpt-up-{}", uuid::Uuid::new_v4().simple()));
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // SAFETY: geteuid only reads this process's credentials.
+    let uid = unsafe { libc::geteuid() };
+    let worker = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = UnixListener::from_std(listener).unwrap();
+            for status in ["busy", "failed", "ready"] {
+                let (stream, _) = timeout(Duration::from_secs(3), listener.accept())
+                    .await
+                    .ok()?
+                    .unwrap();
+                let mut channel = Channel::negotiate(stream, uid).await.unwrap();
+                let (grant, input) = admit(&mut channel, uuid::Uuid::new_v4()).await.unwrap();
+                assert!(matches!(input, Input::File(_, true)));
+                if status == "failed" {
+                    admitted.send(()).ok()?;
+                    wait.recv_timeout(Duration::from_secs(3)).ok()?;
+                }
+                let audio = (status == "ready").then(|| Audio::prepare(8000, &[0.25; 48]).unwrap());
+                reply(&mut channel, grant, status, audio).await.unwrap();
+            }
+            Some(())
+        })
+    };
+    let adapter = upload_adapter(Path::new("ffmpeg")).with_ordinary_file_peer(OrdinaryFilePeer {
+        path: path.clone(),
+        uid,
+        pid: i32::try_from(std::process::id()).unwrap(),
+        source_rate: Default::default(),
+    });
+    let clip = |name| {
+        prepare(
+            &[],
+            &[(
+                SITE,
+                ResourceKind::Announcement,
+                "native-clip",
+                json!({"name":name,"file_contents":WAVE}),
+            )],
+        )
+    };
+    let accepted = clip("Accepted");
+    let renamed = clip("Renamed");
+    let validate = || adapter.validate_message_uploads(accepted.runtime(), None);
+    let current = prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[(
+            LOCAL,
+            ResourceKind::Interface,
+            "",
+            json!({"audio":{"device_identifier":"usb"}}),
+        )],
+    );
+    let incumbent = Arc::clone(current.runtime());
+    SKIP_TICKER_THREAD.store(true, Ordering::Release);
+    // SAFETY: the linked fixture descriptors and callbacks outlive fixture_stop.
+    let engine = unsafe {
+        fixture_engine_with_media(
+            current,
+            fixture::host_descriptor(),
+            fixture::control_descriptor(),
+            None,
+            None,
+            Some(adapter.clone()),
+        )
+    }
+    .unwrap();
+    let revision = engine.fixture_revision();
+    let candidate = Arc::clone(accepted.runtime());
+    let stage = || engine.prepare_radio_plans(Arc::clone(&candidate)).map(drop);
+    let worker = std::thread::spawn(worker);
+    let busy = stage();
+    let (progress, invalid) = std::thread::scope(|scope| {
+        let pending = scope.spawn(stage);
+        // The peer withholds its terminal reply until the ordinary station tick
+        // has run. Validation may retain its reservation but never the host lock.
+        let progress = blocked.recv_timeout(Duration::from_secs(3)).is_ok()
+            && engine.fixture_schedule_tick().is_ok()
+            && matches!(
+                engine.prepare_radio_plans(Arc::clone(&incumbent)),
+                Err(RuntimeError::Busy)
+            );
+        let resumed = resume.send(()).is_ok();
+        (progress && resumed, pending.join().unwrap())
+    });
+    let unchanged = engine.run(move |host| host.runtime.check_station_confirmation(&incumbent));
+    let retained = engine.fixture_revision();
+    let ready = stage();
+    assert_eq!(fixture_stop(), 0);
+    let served = worker.join().unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(progress, "tick stalled or upload ticket lost");
+    unchanged.unwrap();
+    assert_eq!(retained, revision);
+    assert!(matches!(busy, Err(RuntimeError::Preparation)));
+    assert!(matches!(
+        invalid,
+        Err(RuntimeError::Config(ConfigError::Structure { ref section, ref message }))
+            if section == "message" && message == "invalid uploaded sound"
+    ));
+    ready.unwrap();
+    assert_eq!(served, Some(()));
+    adapter
+        .validate_message_uploads(renamed.runtime(), Some(accepted.runtime()))
+        .unwrap();
+    assert!(matches!(validate(), Err(RuntimeError::Preparation)));
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn uploaded_sound_decodes_and_plays_through_the_native_file_provider() {
@@ -1225,21 +1473,7 @@ fn uploaded_sound_decodes_and_plays_through_the_native_file_provider() {
         runtime::{NativeMediaPreparer as _, RuntimeError},
     };
     use serde_json::json;
-    let open = |decoder: &Path| {
-        // SAFETY: the linked descriptors and this test's reaper code outlive the adapter.
-        unsafe {
-            NativeMediaPreparer::from_descriptors(
-                rptadv_file_adapter_descriptor().cast(),
-                rptadv_speech_adapter_descriptor().cast(),
-                decoder,
-                Path::new("missing-piper"),
-                30_000,
-                (no_reaper, no_reaper),
-            )
-        }
-        .unwrap()
-    };
-    let adapter = open(Path::new("ffmpeg"));
+    let adapter = upload_adapter(Path::new("ffmpeg"));
     let upload = UploadedSound::from_base64(WAVE).unwrap();
     let configuration = |name| {
         prepare(
@@ -1255,25 +1489,25 @@ fn uploaded_sound_decodes_and_plays_through_the_native_file_provider() {
     let accepted = configuration("Accepted clip");
     let renamed = configuration("Renamed clip");
     adapter
-        .validate_message_uploads(accepted.runtime(), None)
+        .validate_fixture_uploads(accepted.runtime(), None)
         .unwrap();
 
     // A misconfigured decoder is reported when a new selection needs its
     // bytes checked. The already validated audio survives metadata-only edits.
-    let unavailable = open(Path::new("/dev/null/ffmpeg"));
+    let unavailable = upload_adapter(Path::new("/dev/null/ffmpeg"));
     assert_eq!(
         unavailable.validate_uploaded_sound(&upload),
         Err(MediaError::Io)
     );
     assert_eq!(
-        unavailable.validate_message_uploads(renamed.runtime(), None),
+        unavailable.validate_fixture_uploads(renamed.runtime(), None),
         Err(RuntimeError::Preparation)
     );
     unavailable
-        .validate_message_uploads(renamed.runtime(), Some(accepted.runtime()))
+        .validate_fixture_uploads(renamed.runtime(), Some(accepted.runtime()))
         .unwrap();
     adapter
-        .validate_message_uploads(renamed.runtime(), None)
+        .validate_fixture_uploads(renamed.runtime(), None)
         .unwrap();
     let corrupt = UploadedSound::from_base64("ZkxhQ2ludmFsaWQgYXVkaW8=").unwrap();
     assert!(adapter.validate_uploaded_sound(&corrupt).is_err());
@@ -1342,14 +1576,6 @@ mod pending_provider {
         thread,
         time::{Duration, Instant},
     };
-
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn setup(
         name: &str,
@@ -1605,4 +1831,30 @@ fn recorded_announcement_decodes_through_the_native_file_provider() {
         * 2.0
         / stable.len() as f32;
     assert!((0.10..0.15).contains(&amplitude), "amplitude {amplitude}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an isolated installed paired-systemd media companion fixture"]
+async fn installed_upload_uses_authenticated_media_service() {
+    use rpt_advanced_core::media::UploadedSound;
+    use std::time::Duration;
+
+    let upload = UploadedSound::from_base64(WAVE).unwrap();
+    let (rate, samples) = super::upload::prepare(
+        None,
+        rptadv_media_ipc::Identity::new(),
+        &upload,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("installed media service must accept an authenticated upload")
+    .expect("valid authored WAV must be decoded");
+    assert!(rate > 0 && !samples.is_empty());
+    assert!(
+        samples
+            .iter()
+            .all(|sample| sample.is_finite() && sample.abs() <= 1.0)
+    );
+    assert!(samples.iter().any(|sample| sample.abs() > 0.001));
 }

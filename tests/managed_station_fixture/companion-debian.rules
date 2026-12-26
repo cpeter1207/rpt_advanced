@@ -1,0 +1,55 @@
+#!/usr/bin/make -f
+# Test-only alternate Debian rules. DO NOT select this through dpkg's -R alone:
+# debhelper compat 13 recursively invokes debian/rules. A reviewed driver must
+# use this file as debian/rules ONLY in /fixture/companion-package-tree, an
+# independent disposable copy. The normal source/release debian/rules remains
+# untouched. No target here provisions or starts installed services.
+SHELL := /bin/sh
+export RPTADV_GATEWAY_PCM_INCLUDE := /usr/include
+DEB_HOST_MULTIARCH ?= $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
+DEB_HOST_GNU_CPU ?= $(shell dpkg-architecture -qDEB_HOST_GNU_CPU)
+PRIVATE_LIB_DIRS := $(CURDIR)/debian/librptadv-jitter-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-resolver-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-product3/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-file-adapter2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-speech-adapter2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced:$(CURDIR)/debian/librptadv-control-standalone-adapter1/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced
+VERIFIER := python3 -B tests/managed_station_fixture/companion_packaging.py
+
+.PHONY: companion-guard
+companion-guard:
+	$(VERIFIER) stage
+
+%: companion-guard
+	dh $@
+
+# Preserve the normal package metadata and generated maintainer-script hooks.
+override_dh_installsystemd: companion-guard
+	dh_installsystemd -Xrpt-advanced.service
+	dh_installsystemd -prpt-advanced --no-start --no-stop-on-upgrade rpt-advanced.service
+
+override_dh_installdeb: companion-guard
+	dh_installdeb --define PAIRED_TRANSITION=@debian/paired-transition
+
+# The exact prior validated coverage-stage receipt is mandatory. No compiler,
+# ordinary test suite, or Make install target is called by these overrides.
+override_dh_auto_configure override_dh_auto_build override_dh_auto_test override_dh_auto_clean: companion-guard
+	@true
+
+override_dh_auto_install: companion-guard
+	test ! -e debian/tmp || test -d debian/tmp
+	test ! -L debian/tmp
+	mkdir -p debian/tmp
+	test -z "$$(ls -A debian/tmp)"
+	cp -a /fixture/companion-validated-stage/. debian/tmp/
+	$(VERIFIER) copied-stage
+
+override_dh_missing: companion-guard
+	dh_missing --fail-missing
+
+# Preserve all instrumented object bytes. Normal release rules remain unchanged.
+override_dh_dwz override_dh_strip: companion-guard
+	@true
+
+override_dh_shlibdeps: companion-guard
+	dh_shlibdeps -l$(PRIVATE_LIB_DIRS):$(CURDIR)/debian/librptadv-speech-adapter2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced/sherpa/sherpa-runtime
+
+# Standard debhelper compat-13 pre-command hook: independently require every
+# declared coverage-bearing ELF and station unit byte hash before archiving.
+execute_before_dh_builddeb: companion-guard
+	$(VERIFIER) package-tree

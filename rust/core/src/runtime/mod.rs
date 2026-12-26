@@ -11,8 +11,10 @@ pub use aggregate::{
     PreparedConfigurationTransition, Runtime, RuntimeAudioOwners, RuntimeClock, RuntimeNode,
     RuntimeTransmit,
 };
-pub use prepare::{NativeFilePreparer, NativeMediaPreparer, NativeSpeechPreparer, RuntimeError};
-pub(crate) use render::morse as morse_text;
+pub use prepare::{
+    NativeFilePreparer, NativeMediaPreparer, NativeSpeechPreparer, OrdinaryMediaAuthority,
+    RuntimeError,
+};
 pub use render::telemetry_speech;
 mod generation;
 pub mod link_schedule;

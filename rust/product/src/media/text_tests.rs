@@ -1,7 +1,8 @@
 use super::*;
+use crate::media::SpeechStream;
 use rpt_advanced_core::{
     link::{HumanMessage, TextAudience, TextOrigin},
-    media::SpeechSource,
+    media::{Cancellation, SpeechRequest, SpeechSource},
 };
 use std::{
     ffi::{CStr, c_void},
@@ -147,9 +148,14 @@ pub(crate) fn preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
         step_stream: read,
         close_stream: close,
         open_file: None,
+        fixture_prompts: false,
         open_speech: Some(open),
     });
     preparer
+}
+
+pub(crate) fn prompt_preparer(state: Arc<SpeechFixture>) -> NativeMediaPreparer {
+    preparer(state).with_prompt_fixture()
 }
 
 fn message(peer: usize, body: String) -> HumanMessage {
@@ -177,7 +183,7 @@ fn speech() -> SpeechSource {
 
 #[test]
 fn text_admission_counts_utf8_bytes_and_reserves_origin_and_node_quotas() {
-    let mut executor = TextExecutor::new(1, preparer(Arc::default())).unwrap();
+    let mut executor = TextExecutor::fixture(1, preparer(Arc::default())).unwrap();
     executor.start().unwrap();
     // Keep consumers alive without rendering: admitted includes queued/active PCM.
     let mut readers = Vec::new();
@@ -256,7 +262,7 @@ fn until(mut ready: impl FnMut() -> bool) {
 #[test]
 fn text_admission_fairness_keeps_same_origin_order_while_another_stalls() {
     let state = Arc::new(SpeechFixture::default());
-    let mut executor = TextExecutor::new(1, preparer(Arc::clone(&state))).unwrap();
+    let mut executor = TextExecutor::fixture(1, preparer(Arc::clone(&state))).unwrap();
     let mut first = executor
         .register("1000", message(1, String::new()).origin)
         .unwrap();
@@ -311,7 +317,7 @@ fn text_admission_fairness_keeps_same_origin_order_while_another_stalls() {
 fn text_admission_full_ring_obeys_process_budget_and_releases_quota_after_retirement() {
     let mut preparer = preparer(Arc::default());
     preparer.timeout_ms = 20;
-    let mut executor = TextExecutor::new(1, preparer).unwrap();
+    let mut executor = TextExecutor::fixture(1, preparer).unwrap();
     let mut reader = executor
         .register("1000", message(1, String::new()).origin)
         .unwrap();
@@ -356,7 +362,7 @@ fn text_admission_full_ring_obeys_process_budget_and_releases_quota_after_retire
 
 #[test]
 fn text_lifecycle_ready_endpoint_does_not_retain_its_own_origin() {
-    let mut executor = TextExecutor::new(1, preparer(Arc::default())).unwrap();
+    let mut executor = TextExecutor::fixture(1, preparer(Arc::default())).unwrap();
     let reader = executor
         .register("1000", message(1, String::new()).origin)
         .unwrap();
@@ -377,7 +383,7 @@ fn text_lifecycle_ready_endpoint_does_not_retain_its_own_origin() {
 
 #[test]
 fn text_generation_fences_reject_wrong_origin_and_observe_only_metadata() {
-    let mut executor = TextExecutor::new(1, preparer(Arc::default())).unwrap();
+    let mut executor = TextExecutor::fixture(1, preparer(Arc::default())).unwrap();
     let mut reader = executor
         .register("1000", message(1, String::new()).origin)
         .unwrap();
@@ -413,7 +419,7 @@ fn text_generation_fences_reject_wrong_origin_and_observe_only_metadata() {
 #[test]
 fn text_reader_fences_stale_cancelled_delayed_empty_and_failed_segments() {
     for case in 0..5 {
-        let mut executor = TextExecutor::new(1, preparer(Arc::default())).unwrap();
+        let mut executor = TextExecutor::fixture(1, preparer(Arc::default())).unwrap();
         let mut reader = executor
             .register("1000", message(1, String::new()).origin)
             .unwrap();
@@ -490,7 +496,7 @@ fn text_producer_cancellation_and_empty_speech_do_not_publish_pcm() {
 
 #[test]
 fn text_cancelled_jobs_release_admission_without_failure_reports() {
-    for started in [false, true] {
+    for (started, buffered) in [(false, false), (true, false), (true, true)] {
         let state = Arc::new(SpeechFixture::default());
         let mut executor = TextExecutor::prepare(1, preparer(Arc::clone(&state))).unwrap();
         let reader = executor
@@ -501,12 +507,22 @@ fn text_cancelled_jobs_release_admission_without_failure_reports() {
             Admission::Accepted
         );
         if started {
-            executor.start().unwrap();
+            executor.start_with(|| Ok(produce)).unwrap();
             until(|| !state.opened.lock().unwrap().is_empty());
         }
+        // Hold the handoff until the first source sample has actually reached the ring.
+        // A retired origin must not publish even an already buffered prefix.
+        let handoff = buffered.then(|| {
+            let pending = reader.origin.ready.lock().unwrap();
+            state.release.store(true, Ordering::Release);
+            until(|| executor.origins()[0].occupancy_samples > 0);
+            pending
+        });
         executor.cancel(reader.origin());
-        executor.start().unwrap();
+        drop(handoff);
+        executor.start_with(|| Ok(produce)).unwrap();
         until(|| reader.origin.pending.load(Ordering::Acquire) == 0);
+        assert!(reader.ready.is_empty());
         assert_eq!(executor.observation().failures, 0);
         assert!(executor.take_failure().is_none());
         if !started {
@@ -532,4 +548,360 @@ fn text_job_claim_waits_for_both_sequence_and_previous_worker_release() {
     reader.origin.running.store(false, Ordering::Release);
     assert!(reader.origin.claim(2));
     executor.stop();
+}
+
+// The existing FFI fixture still exercises quotas, ordering, cancellation and
+// finite playout. Only this test module can substitute it for a remote producer.
+impl Source for SpeechStream {
+    fn rate(&self) -> u32 {
+        self.sample_rate_hz()
+    }
+
+    fn read(
+        &mut self,
+        chunk: &mut [f32; 4096],
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<usize, MediaError> {
+        SpeechStream::read(self, chunk, cancelled)
+    }
+}
+
+fn produce(state: &State, job: &Job) -> Result<(), MediaError> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(state.preparer.timeout_ms));
+    let stream = state.preparer.open_speech_stream(&SpeechRequest {
+        text: job.text(),
+        model: &job.speech.model,
+        speed_percent: job.speech.speed_percent,
+        level_db: job.speech.level_db,
+        cancellation: &Cancellation::default(),
+    })?;
+    relay(job, stream, || job.cancelled(state, deadline), || true)
+}
+
+impl TextExecutor {
+    fn fixture(count: usize, media: NativeMediaPreparer) -> Result<Self, MediaError> {
+        let mut executor = Self::prepare(count, media)?;
+        executor.start_with(|| Ok(produce))?;
+        Ok(executor)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn use_confirmed_fixture(
+        &mut self,
+        set: Arc<crate::media::speech_control::ConfirmedSet>,
+    ) {
+        // Exercise the first real adoption's binding, without a live service.
+        let configuration = self.configuration.clone().expect("initial station");
+        let media = self.state.preparer.clone();
+        let bindings = set.bindings().unwrap();
+        media.speech_selection.publish(Some(Arc::clone(&set)));
+        media.speech_selection.acknowledge_for_test(Some(set));
+        assert!(self.state.origins.lock().unwrap().is_empty());
+        self.stop();
+        *self = Self::prepare(self.node_count, media).unwrap();
+        self.bind_configuration(Some(&configuration));
+        self.start_with(|| {
+            let bindings = Arc::clone(&bindings);
+            Ok(move |state: &State, job: &Job| {
+                literal::issue(state, job, |scope, model, request, _, _| {
+                    let row = bindings
+                        .iter()
+                        .find(|voice| voice.model == model && voice.port == scope.port)
+                        .unwrap();
+                    assert!(request.literal && !request.prewarm);
+                    assert_eq!(request.valid_from, None);
+                    state.preparer.open_speech_stream(&SpeechRequest {
+                        text: request.text.as_str(),
+                        model: &row.selector,
+                        speed_percent: request.speed_percent,
+                        level_db: request.level_db,
+                        cancellation: &Cancellation::default(),
+                    })
+                })
+            })
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linked_text_uses_the_registered_port_and_a_single_ack_through_first_pcm() {
+    use crate::{
+        fixture::station::{LOCAL, SECOND_LOCAL, SITE, prepare},
+        media::speech_control::ConfirmedSet,
+    };
+    use rpt_advanced_core::config::resources::candidate::ResourceKind;
+    use serde_json::json;
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let profile = prepare(
+        &[(LOCAL, "one", json!({})), (SECOND_LOCAL, "two", json!({}))],
+        &[
+            (
+                LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            ),
+            (
+                SECOND_LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"other"}}),
+            ),
+            (
+                SITE,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"voice.onnx","level_db":-6}}),
+            ),
+        ],
+    );
+    let mut host = crate::host::tests::prewarm_station(profile);
+    let configuration = Arc::clone(host.runtime.modular_configuration().unwrap());
+    let owners = host
+        .runtime
+        .confirm_station_replacements_with_media(&configuration)
+        .unwrap();
+    let set = ConfirmedSet::capture(owners, Arc::clone(&configuration)).unwrap();
+    let bindings = set.bindings().unwrap();
+    let port = SECOND_LOCAL.parse().unwrap();
+    let owner = set.origin(port).unwrap();
+    let publisher = &host.media.speech_selection;
+    publisher.publish(Some(Arc::clone(&set)));
+    let reack = || {
+        publisher.acknowledge_for_test(None);
+        publisher.acknowledge_for_test(Some(Arc::clone(&set)));
+    };
+    reack();
+    let mut executor = TextExecutor::prepare(2, host.media.clone()).unwrap();
+    executor.bind_configuration(Some(&configuration));
+    let mut incoming = message(3, "unaltered wire body".into());
+    incoming.origin.station_generation = u64::MAX;
+    let mut reader = executor
+        .register(SECOND_LOCAL, incoming.origin.clone())
+        .unwrap();
+
+    struct Samples<F> {
+        on_read: Option<F>,
+        first_chunk: bool,
+    }
+    impl<F: FnOnce()> Source for Samples<F> {
+        fn rate(&self) -> u32 {
+            22_050
+        }
+
+        fn read(
+            &mut self,
+            chunk: &mut [f32; 4096],
+            _: &impl Fn() -> bool,
+        ) -> Result<usize, MediaError> {
+            if std::mem::take(&mut self.first_chunk) {
+                chunk[..147].fill(0.25);
+                return Ok(147);
+            }
+            let Some(on_read) = self.on_read.take() else {
+                return Ok(0);
+            };
+            on_read();
+            chunk[..294].fill(0.25);
+            Ok(294)
+        }
+    }
+
+    // A late ACK cannot activate a missing or retired offer. The bounded
+    // IPC reader also permits an explicit empty EOF, invalid for speech.
+    for (model, withdraw, expected) in [
+        ("./voice.onnx", false, MediaError::Unavailable),
+        ("voice.onnx", true, MediaError::Cancelled),
+        ("voice.onnx", false, MediaError::InvalidOutput),
+    ] {
+        let mut source = speech();
+        source.model = model.into();
+        assert_eq!(
+            executor.admit(incoming.clone(), source),
+            Admission::Accepted
+        );
+        let job = executor.state.jobs.pop().unwrap();
+        if withdraw {
+            reack();
+        }
+        let result = literal::issue(&executor.state, &job, |_, _, _, _, _| {
+            assert_eq!(expected, MediaError::InvalidOutput);
+            Ok(Samples::<fn()> {
+                on_read: None,
+                first_chunk: false,
+            })
+        });
+        assert_eq!(result, Err(expected));
+        assert!(reader.ready.is_empty());
+    }
+
+    // Withdraw before publication, between chunks, or only after EOF.
+    for (withdraw, mid_stream) in [(true, false), (false, true), (false, false)] {
+        let mut source = speech();
+        source.text = "Localized attribution, 1.25.".into();
+        assert_eq!(
+            executor.admit(incoming.clone(), source),
+            Admission::Accepted
+        );
+        let job = executor.state.jobs.pop().unwrap();
+        let result = literal::issue(&executor.state, &job, |scope, model, request, budget, _| {
+            assert_eq!(scope.port, port.uuid());
+            assert_eq!(scope.generation, owner.generation());
+            assert_eq!(scope.catalog, owner.catalog_correlation().unwrap());
+            assert!(
+                bindings
+                    .iter()
+                    .any(|b| b.port == scope.port && b.model == model)
+            );
+            assert_eq!(request.text.as_str(), "Localized attribution, 1.25.");
+            assert_eq!((request.speed_percent, request.level_db), (100, -6));
+            assert!(request.literal && !request.prewarm && request.valid_from.is_none());
+            assert!(!budget.is_zero() && budget <= Duration::from_secs(1));
+            Ok(Samples {
+                on_read: Some(|| {
+                    assert_eq!(reader.ready.is_empty(), withdraw);
+                    if withdraw || mid_stream {
+                        let permit = &job.offer.as_ref().unwrap().2;
+                        assert!(permit.current());
+                        reack();
+                        assert!(!permit.current());
+                    }
+                }),
+                first_chunk: !withdraw,
+            })
+        });
+        if withdraw {
+            assert_eq!(result, Err(MediaError::Cancelled));
+            assert!(reader.ready.is_empty());
+        } else {
+            result.unwrap();
+            // A completed finite reply is already local. A later ACK must
+            // neither discard its tail nor replay it under the new selection.
+            reack();
+            assert_eq!(executor.origins()[0].source_rate_hz, 22_050);
+            let mut ready = reader.ready.pop().unwrap();
+            let mut rendered = 0;
+            while !ready.reader.finished(false) {
+                assert!(ready.reader.render_sample().unwrap().is_some());
+                rendered += 1;
+                assert!(rendered < 2_000);
+            }
+            assert_eq!(rendered, ready.delay + 960);
+            assert!(reader.ready.is_empty());
+        }
+    }
+
+    // An acknowledged offer cannot outlive its queued link origin.
+    assert_eq!(
+        executor.admit(incoming.clone(), speech()),
+        Admission::Accepted
+    );
+    let job = executor.state.jobs.pop().unwrap();
+    assert!(job.offer.as_ref().unwrap().2.current());
+    executor.cancel(&incoming.origin);
+    let result = literal::issue::<Samples<fn()>>(&executor.state, &job, |_, _, _, _, _| {
+        panic!("opened speech after link cancellation")
+    });
+    assert_eq!(result, Err(MediaError::Cancelled));
+    assert!(reader.ready.is_empty());
+    drop(job);
+    assert_eq!(executor.observation().pending, 0);
+    executor.stop();
+    assert!(executor.configuration.is_none());
+    assert!(host.fixture_stop(20));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires separate installed paired-systemd speech companion fixture"]
+fn installed_linked_text_uses_literal_service_transport() {
+    use crate::{
+        fixture::station::{LOCAL, SITE, prepare},
+        media::speech_control::ConfirmedSet,
+    };
+    use rpt_advanced_core::config::resources::candidate::ResourceKind;
+    use serde_json::json;
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let model = "/usr/share/rpt-advanced/voices/amy-low/amy-low.sherpa.onnx";
+    assert!(Path::new(model).is_file());
+    let profile = prepare(
+        &[(LOCAL, "1000", json!({}))],
+        &[
+            (
+                LOCAL,
+                ResourceKind::Interface,
+                "",
+                json!({"audio":{"device_identifier":"usb"}}),
+            ),
+            (
+                SITE,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":model,"level_db":-6}}),
+            ),
+        ],
+    );
+    let mut host = crate::host::tests::prewarm_station(profile);
+    let configuration = Arc::clone(host.runtime.modular_configuration().unwrap());
+    let set = ConfirmedSet::capture(
+        host.runtime
+            .confirm_station_replacements_with_media(&configuration)
+            .unwrap(),
+        Arc::clone(&configuration),
+    )
+    .unwrap();
+    let publisher = host.media.speech_selection.clone();
+    publisher.publish(Some(set));
+    let mut connection = publisher.start(Duration::from_secs(3)).unwrap();
+    let mut client = publisher.client();
+    let until = Instant::now() + Duration::from_secs(5);
+    while client.acknowledged(&configuration).is_none() {
+        assert!(
+            Instant::now() < until,
+            "real speech companion did not acknowledge selection"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut preparer = host.media.clone();
+    preparer.timeout_ms = 5_000;
+    let mut executor = TextExecutor::prepare(1, preparer).unwrap();
+    executor.bind_configuration(Some(&configuration));
+    executor.start().unwrap();
+    let text = message(1, "Hello.".into());
+    let mut reader = executor.register(LOCAL, text.origin.clone()).unwrap();
+    let mut source = speech();
+    source.model = model.into();
+    assert_eq!(executor.admit(text, source), Admission::Accepted);
+
+    // Advance the actual local PCM consumer at its natural 48 kHz cadence.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut peak = 0.0_f32;
+    let mut rendered = 0;
+    while executor.observation().pending != 0 {
+        let mut block = [0.0_f32; 480];
+        if reader.render(&mut block) {
+            rendered += block.len();
+            peak = block.iter().fold(peak, |max, sample| max.max(sample.abs()));
+            assert!(block.iter().all(|sample| sample.is_finite()));
+        }
+        assert_eq!(executor.observation().failures, 0);
+        assert!(
+            Instant::now() < deadline,
+            "installed linked text did not finish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(rendered >= 480 && peak > 0.0001 && peak <= 1.0);
+    assert_eq!(executor.observation().failures, 0);
+    executor.stop();
+    connection.request_stop();
+    drop(connection);
+    assert!(host.fixture_stop(20));
 }

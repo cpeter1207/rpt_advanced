@@ -1334,7 +1334,7 @@ fn refused_receiver_link_dial_plays_one_local_terminal_notice() {
             tests::{fixture_engine_with_media, fixture_stop},
         },
         management::status::edges::Payload,
-        media::text::tests::{SpeechFixture, preparer},
+        media::text::tests::{SpeechFixture, prompt_preparer},
     };
     use std::sync::atomic::Ordering;
 
@@ -1379,7 +1379,7 @@ fn refused_receiver_link_dial_plays_one_local_terminal_notice() {
             fixture::control_descriptor(),
             None,
             None,
-            Some(preparer(Arc::clone(&speech))),
+            Some(prompt_preparer(Arc::clone(&speech))),
         )
     }
     .unwrap();
@@ -1437,4 +1437,63 @@ fn refused_receiver_link_dial_plays_one_local_terminal_notice() {
             .iter()
             .any(|text| text == UNAVAILABLE)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn receiver_mapped_disconnect_retires_only_the_selected_local_fixture_link() {
+    use rpt_advanced_core::{
+        config::resources::candidate::ResourceScope, management::routes::Target,
+    };
+
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut host = host();
+    let port: ResourceId = LOCAL.parse().unwrap();
+    let owners = std::collections::BTreeMap::from([(port, host.handoff_owner(LOCAL).unwrap())]);
+    let removed = attach(&mut host, "2000", LinkAction::Transceive, Mode::TRANSCEIVE);
+    let retained = attach(&mut host, "4000", LinkAction::Transceive, Mode::TRANSCEIVE);
+    let reply = |host: &Host, remote: &str| {
+        host.peers
+            .iter()
+            .find(|peer| peer.remote == remote)
+            .unwrap()
+            .control
+            .reply_target()
+    };
+    let removed_reply = reply(&host, "2000");
+    let retained_reply = reply(&host, "4000");
+    assert!(!removed_reply.ended() && !retained_reply.ended());
+
+    // The default receiver mapping for a single ordinary link disconnect is
+    // not a protected command. Use the actual collector and mapped host route.
+    let mut outcome = None;
+    for digit in "*12000#".chars() {
+        outcome = host
+            .runtime
+            .digit(LOCAL, DigitEvent::Digit { digit, now_ms: 10 });
+    }
+    let Some(DigitOutcome::Mapped(input)) = outcome else {
+        panic!("expected the receiver's mapped link disconnect");
+    };
+    assert!(matches!(
+        host.mapped_effect(LOCAL, input, at(10)).unwrap(),
+        LinkEffect::None
+    ));
+    assert_eq!(host.peers.len(), 1);
+    assert_eq!(host.peers[0].remote, "4000");
+    assert!(removed_reply.ended());
+    assert!(!retained_reply.ended());
+    let domain = host.live_domain(&owners, at(10)).unwrap();
+    assert_eq!(domain.ports[&port].peers.len(), 1);
+    let fields = domain.fixture_status_fields(ResourceScope::Port(port), None, Target::Metadata);
+    assert_eq!(
+        fields["last_disconnect"],
+        json!({"selected_count":1,"removed_count":1,"peer_nodes":["2000"]})
+    );
+    assert!(host.fixture_stop(20));
+    assert!(retained_reply.ended());
+    assert_eq!(removed.lock().unwrap().drops, 1);
+    assert_eq!(retained.lock().unwrap().drops, 1);
 }

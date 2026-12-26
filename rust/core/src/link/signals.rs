@@ -60,6 +60,7 @@ struct WebRtcSource {
     session: uuid::Uuid,
     receive_epoch: AtomicU64,
     deadline_ns: AtomicU64,
+    silent_loss_deadline_ns: AtomicU64,
     closed: Arc<AtomicBool>,
 }
 
@@ -73,6 +74,8 @@ struct ReplyState {
     peer_callsign: OnceLock<Arc<str>>,
     rx_muted: Arc<AtomicU64>,
     media_isolation: OnceLock<Arc<MediaIsolation>>,
+    asl_receive_fence: OnceLock<Arc<AtomicU64>>,
+    asl_watchdog: OnceLock<Arc<AtomicU64>>,
     ended: AtomicBool,
     radio_keyed: AtomicBool,
     radio_key_epoch: AtomicU64,
@@ -248,6 +251,7 @@ impl PeerSignals {
             session,
             receive_epoch: AtomicU64::new(0),
             deadline_ns: AtomicU64::new(0),
+            silent_loss_deadline_ns: AtomicU64::new(0),
             closed,
         }));
         signals
@@ -292,6 +296,12 @@ impl PeerSignals {
         if let Some(source) = previous.0.webrtc.get() {
             let _ = next.reply.0.webrtc.set(Arc::clone(source));
         }
+        if let Some(fence) = previous.0.asl_receive_fence.get() {
+            let _ = next.reply.0.asl_receive_fence.set(Arc::clone(fence));
+        }
+        if let Some(watchdog) = previous.0.asl_watchdog.get() {
+            let _ = next.reply.0.asl_watchdog.set(Arc::clone(watchdog));
+        }
         if let Some(callsign) = previous.0.peer_callsign.get() {
             let _ = next.reply.0.peer_callsign.set(Arc::clone(callsign));
         }
@@ -321,6 +331,8 @@ impl PeerSignals {
                 peer_callsign: OnceLock::new(),
                 rx_muted,
                 media_isolation: OnceLock::new(),
+                asl_receive_fence: OnceLock::new(),
+                asl_watchdog: OnceLock::new(),
                 ended: AtomicBool::new(false),
                 radio_keyed: AtomicBool::new(false),
                 radio_key_epoch: AtomicU64::new(0),
@@ -390,13 +402,81 @@ impl PeerSignals {
             .webrtc
             .get()
             .map_or(0, |source| source.receive_epoch.load(Ordering::Acquire));
-        (muted & !1).wrapping_add(isolated & !1).wrapping_add(lease) | ((muted | isolated) & 1)
+        let asl = self
+            .reply
+            .0
+            .asl_receive_fence
+            .get()
+            .map_or(0, |fence| fence.load(Ordering::Acquire));
+        (muted & !1)
+            .wrapping_add(isolated & !1)
+            .wrapping_add(lease)
+            .wrapping_add(asl & !1)
+            | ((muted | isolated | asl) & 1)
     }
+    /// Retire the short transport sample lease, not the accepted local PCM epoch.
+    pub fn expire_webrtc_pcm(&self) {
+        if let Some(source) = self.reply.0.webrtc.get() {
+            source.deadline_ns.store(0, Ordering::Release);
+        }
+    }
+    /// The accepted local PCM epoch changes only on a real receive fence.
+    pub fn pcm_receive_epoch(&self) -> u64 {
+        self.receive_epoch()
+    }
+
+    /// Prepare the authoritative ASL fence before exposing this peer's graph.
+    /// Only the serial control owner may change it; audio reads one atomic.
+    pub fn prepare_asl_receive_fence(&self) {
+        self.reply
+            .0
+            .asl_receive_fence
+            .get_or_init(|| Arc::new(AtomicU64::new(0)));
+    }
+
+    /// Fence an authoritative explicit release independently of PCM polling.
+    /// Unfencing requires separate proof of a current accepted key and fresh PCM.
+    pub fn set_asl_receive_fenced(&self, fenced: bool) {
+        let Some(state) = self.reply.0.asl_receive_fence.get() else {
+            return;
+        };
+        let current = state.load(Ordering::Relaxed);
+        if (current & 1 != 0) != fenced {
+            state.store(
+                (current & !1).wrapping_add(2) | u64::from(fenced),
+                Ordering::Release,
+            );
+            if fenced {
+                self.set_radio_keyed(false);
+            }
+        }
+    }
+
+    /// Select an optional authoritative ASL receive deadline in the station clock.
+    /// None restores ordinary PCM policy; zero enables it without permission.
+    pub fn set_asl_watchdog(&self, deadline_ns: Option<u64>) {
+        if let Some(deadline) = deadline_ns {
+            self.reply
+                .0
+                .asl_watchdog
+                .get_or_init(|| Arc::new(AtomicU64::new(0)))
+                .store(deadline.min(u64::MAX - 1), Ordering::Release);
+        } else if let Some(watchdog) = self.reply.0.asl_watchdog.get() {
+            watchdog.store(u64::MAX, Ordering::Release);
+        }
+    }
+
+    pub(super) fn asl_watchdog(&self) -> Option<u64> {
+        let deadline = self.reply.0.asl_watchdog.get()?.load(Ordering::Acquire);
+        (deadline != u64::MAX).then_some(deadline)
+    }
+
     /// Release the qualified source and invalidate PCM retained under its old
     /// grant, including during an acknowledged graph redirection.
     pub fn revoke_webrtc_receive(&self) {
         if let Some(source) = self.reply.0.webrtc.get() {
             source.deadline_ns.store(0, Ordering::Release);
+            source.silent_loss_deadline_ns.store(0, Ordering::Release);
             source.receive_epoch.fetch_add(2, Ordering::AcqRel);
             self.set_radio_keyed(false);
         }
@@ -415,6 +495,25 @@ impl PeerSignals {
             .get()
             .zip(block_end_ns)
             .is_some_and(|(source, end)| end < source.deadline_ns.load(Ordering::Acquire))
+    }
+    /// Publish the independent PTT watchdog deadline for an admitted current talker.
+    pub fn set_webrtc_silent_loss_deadline(&self, deadline_ns: u64) {
+        if let Some(source) = self.reply.0.webrtc.get() {
+            source
+                .silent_loss_deadline_ns
+                .store(deadline_ns, Ordering::Release);
+        }
+    }
+    /// This deadline can hold PTT, never authorize a sample.
+    pub(super) fn webrtc_silent_loss_allows(&self, block_end_ns: Option<u64>) -> bool {
+        self.reply
+            .0
+            .webrtc
+            .get()
+            .zip(block_end_ns)
+            .is_some_and(|(source, end)| {
+                end < source.silent_loss_deadline_ns.load(Ordering::Acquire)
+            })
     }
     /// Whether the source is operationally muted.
     pub fn rx_muted(&self) -> bool {

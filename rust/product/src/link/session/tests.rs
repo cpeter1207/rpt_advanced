@@ -26,6 +26,8 @@ pub(crate) struct State {
     pub(crate) fail_text: bool,
     pub(crate) fail_read: bool,
     remote_hangup: bool,
+    asl_observation: Option<AslObservation>,
+    asl_queued: VecDeque<AslObservation>,
     pub(crate) fail_ready: bool,
     pub(crate) ready_without_input: bool,
     pub(crate) fail_write: bool,
@@ -53,7 +55,7 @@ pub(crate) struct State {
     encoded_calls: usize,
     encoded_bytes: Option<usize>,
     encode_position: u64,
-    encode_unit: Option<usize>,
+    pub(in crate::link) encode_unit: Option<usize>,
     encode_full: bool,
     encode_failure: bool,
     encode_pending: Vec<f32>,
@@ -70,6 +72,7 @@ pub(crate) struct State {
     retire_before_audio: Option<PeerReply>,
     source_keyed: bool,
     pub(crate) source_closed: bool,
+    close_after_credit: bool,
     source_finish: bool,
     source_interleave: bool,
     source_acknowledgements: usize,
@@ -706,6 +709,67 @@ fn closed_echo_source_ends_the_peer_without_acknowledging_unplayed_audio() {
 }
 
 #[test]
+fn closed_echo_source_plays_the_sealed_tail_before_ending_without_admitting_late_audio() {
+    let (io, state) = source_peer();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    let (mut session, mut control) =
+        PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
+    let (inbound, mut consumer) = InboundRing::open(8000, InboundPolicy::Echo).unwrap();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    control
+        .send(Command::Redirect {
+            inbound,
+            ingress_graph_generation: 0,
+            dtmf_muting: true,
+            outbound,
+        })
+        .ok()
+        .unwrap();
+    state
+        .lock()
+        .unwrap()
+        .input
+        .push_back(Input::Audio(vec![0.25; 640]));
+    session.step(0).unwrap();
+    assert!(consumer.signals().radio_keyed());
+    assert_eq!(consumer.finite_playout(), Some(true));
+    let accepted = consumer.signals().pcm_epoch();
+    {
+        let mut peer = state.lock().unwrap();
+        peer.source_closed = true;
+        // Should never be accepted from the peer after the terminal indication.
+        peer.input.push_back(Input::Audio(vec![-0.75; 640]));
+    }
+    assert!(
+        session.step(10).is_ok(),
+        "confirmed close must leave the admitted tail in playout"
+    );
+    assert!(!control.ended());
+    assert!(consumer.signals().radio_keyed());
+    assert_eq!(consumer.signals().pcm_epoch(), accepted);
+    let mut audible_tail = false;
+    for _ in 0..10 {
+        let mut output = [0.0; 960];
+        assert!(consumer.signals().radio_keyed());
+        consumer.render(&mut output).unwrap();
+        audible_tail |= output.iter().any(|sample| *sample > 0.1);
+        assert!(!output.iter().any(|sample| *sample < -0.3));
+        if consumer.finite_playout() == Some(false) {
+            break;
+        }
+    }
+    assert!(audible_tail);
+    assert_eq!(consumer.finite_playout(), Some(false));
+    assert!(matches!(session.step(20), Err(Error::Hangup)));
+    assert!(control.ended());
+    assert_eq!(state.lock().unwrap().source_credits, [(0, 640)]);
+}
+
+#[test]
 fn echo_source_distinguishes_remote_bye_from_liveness_timeout() {
     for cause in [abi::RPTADV_PEER_OBSERVATION_ECHO_REMOTE_BYE, 4] {
         let (io, state) = source_peer();
@@ -1271,6 +1335,205 @@ fn newkey1_disables_radio_key_control_but_unkey_is_always_honored() {
     state.lock().unwrap().input.push_back(Input::RadioKey);
     session.step(6).unwrap();
     assert!(!session.inbound.signals().radio_keyed());
+}
+
+fn observed_asl_peer() -> (PeerIo, Shared) {
+    unsafe extern "C" fn observe(peer: *const c_void, out: *mut AslObservation) -> i32 {
+        let mut state = unsafe { state(peer) }.lock().unwrap();
+        if let Some(observation) = state.asl_queued.pop_front() {
+            unsafe { out.write(observation) };
+            return 1;
+        }
+        if state.remote_hangup {
+            return abi::RPTADV_PEER_REMOTE_HANGUP;
+        }
+        if let Some(observation) = state.asl_observation {
+            unsafe { out.write(observation) };
+            1
+        } else {
+            0
+        }
+    }
+    make_peer_configuring_table(48000, false, false, None, false, None, |table| {
+        table.asl_provider = Box::leak(Box::new(abi::rptadv_asl_provider_v2 {
+            peer_radio_ingress: Some(observe),
+            ..crate::fixture::asl::PROVIDER
+        }));
+    })
+}
+
+fn report_asl(
+    state: &Shared,
+    now: u64,
+    release: u64,
+    keyed: bool,
+    through: u64,
+    block: Option<(u64, u64)>,
+) {
+    let mut state = state.lock().unwrap();
+    let (position, birth) = block.unwrap_or_default();
+    state.asl_observation = Some(AslObservation {
+        struct_size: size_of::<AslObservation>() as u32,
+        abi_version: 1,
+        now_ns: now,
+        release_serial: release,
+        key_serial: if keyed { release } else { u64::MAX },
+        voice_serial: if keyed { release } else { u64::MAX },
+        tagged_through: through,
+        pcm_position: position,
+        pcm_frames: if block.is_some() { 160 } else { 0 },
+        pcm_born_ns: birth,
+        pcm_expires: now + 200_000_000,
+    });
+    if block.is_some() {
+        state.input.push_back(Input::Audio(vec![0.125; 160]));
+    }
+}
+
+#[test]
+fn authoritative_asl_owner_drains_only_admitted_pcm_and_rearms_only_bound_original() {
+    let (io, state) = observed_asl_peer();
+    assert!(matches!(io.asl_radio_ingress(), Ok(None)));
+    report_asl(&state, 30, 0, true, 160, None);
+    let mut snapshot = state.lock().unwrap().asl_observation.unwrap();
+    let size = size_of::<AslObservation>() as u32;
+    for (extent, version) in [(size - 1, 1), (size, 2)] {
+        snapshot.struct_size = extent;
+        snapshot.abi_version = version;
+        state.lock().unwrap().asl_observation = Some(snapshot);
+        assert!(matches!(io.asl_radio_ingress(), Err(Error::Operation)));
+    }
+    state.lock().unwrap().asl_observation = None;
+    let (_output, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    let (mut session, mut control) =
+        PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
+    let (inbound, mut renderer) =
+        InboundRing::redirected(48000, InboundPolicy::Peer, &control.reply_target()).unwrap();
+    let (_output, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    control
+        .send(Command::Redirect {
+            inbound,
+            ingress_graph_generation: 0,
+            dtmf_muting: false,
+            outbound,
+        })
+        .ok()
+        .unwrap();
+
+    report_asl(&state, 30, 0, true, 160, None);
+    state
+        .lock()
+        .unwrap()
+        .input
+        .push_back(Input::Text(b"!NEWKEY!"));
+    session.step(0).unwrap();
+    assert!(session.asl_radio.enabled);
+    report_asl(&state, 40, 0, true, 160, Some((0, 35)));
+    session.step(1).unwrap();
+    assert_eq!(session.asl_radio.deadline, 35 + ASL_SILENCE_NS);
+    let prior_epoch = session.inbound.signals().receive_epoch();
+    assert_eq!(prior_epoch & 1, 0);
+    session.pending_input = Some(PendingInput::Audio {
+        next: 0,
+        len: 160,
+        epoch: prior_epoch,
+        asl: Some(AslPcm {
+            serial: 0,
+            born: 35,
+            expires: 900,
+        }),
+    });
+
+    // Close future intake immediately, but retain actual PCM admitted to the ring.
+    report_asl(&state, 50, 1, false, 0, None);
+    session.step(2).unwrap();
+    assert!(session.pending_input.is_none());
+    assert_eq!(
+        renderer.finite_playout(),
+        Some(true),
+        "authoritative unkey must seal the admitted tail rather than revoking it"
+    );
+    assert_eq!(session.inbound.signals().receive_epoch(), prior_epoch);
+    assert_eq!(session.asl_radio.deadline, 0);
+    let mut audible = false;
+    for _ in 0..8 {
+        let mut output = [0.0; 960];
+        renderer.render(&mut output).unwrap();
+        audible |= output.iter().any(|sample| sample.abs() > 0.04);
+        if renderer.finite_playout() == Some(false) {
+            break;
+        }
+    }
+    assert!(audible);
+    assert_eq!(renderer.finite_playout(), Some(false));
+    session.step(2).unwrap();
+    let before = session.inbound.signals().pcm_epoch();
+
+    // An old birth and a later PCM block beyond the ordered proof both fail.
+    report_asl(&state, 70, 1, true, 320, Some((160, 45)));
+    session.step(3).unwrap();
+    report_asl(&state, 80, 1, true, 320, Some((320, 75)));
+    session.step(4).unwrap();
+    assert_eq!(session.inbound.signals().pcm_epoch(), before);
+    assert_eq!(session.asl_radio.deadline, 0, "old input cannot rearm PTT");
+
+    report_asl(&state, 90, 1, true, 480, Some((320, 85)));
+    session.step(5).unwrap();
+    assert_eq!(session.inbound.signals().receive_epoch() & 1, 0);
+    let deadline = 85 + ASL_SILENCE_NS;
+    assert_eq!(session.asl_radio.deadline, deadline);
+    report_asl(&state, 100, 1, true, 640, Some((480, 85)));
+    session.step(6).unwrap();
+    assert_eq!(
+        session.asl_radio.deadline, deadline,
+        "a split is not new ingress"
+    );
+
+    report_asl(&state, deadline - 1, 1, true, 640, None);
+    session.step(999).unwrap();
+    assert_eq!(session.inbound.signals().receive_epoch() & 1, 0);
+    report_asl(&state, deadline, 1, true, 640, None);
+    session.step(1000).unwrap();
+    assert_eq!(
+        renderer.finite_playout(),
+        Some(true),
+        "quiet expiry also seals existing accepted PCM"
+    );
+    for _ in 0..8 {
+        renderer.render(&mut [0.0; 960]).unwrap();
+        if renderer.finite_playout() == Some(false) {
+            break;
+        }
+    }
+    assert_eq!(renderer.finite_playout(), Some(false));
+    session.step(1000).unwrap();
+
+    state
+        .lock()
+        .unwrap()
+        .input
+        .push_back(Input::Text(b"!NEWKEY1!"));
+    session.step(1001).unwrap();
+    assert!(!session.asl_radio.enabled);
+    let before_legacy = session.inbound.signals().pcm_epoch();
+    report_asl(&state, deadline + 10, 2, false, 0, None);
+    state
+        .lock()
+        .unwrap()
+        .input
+        .push_back(Input::Audio(vec![0.125; 160]));
+    session.step(1002).unwrap();
+    assert!(session.inbound.signals().pcm_epoch() > before_legacy);
+    assert_eq!(session.inbound.signals().receive_epoch() & 1, 0);
+
+    state.lock().unwrap().remote_hangup = true;
+    assert!(matches!(session.step(1003), Err(Error::RemoteHangup)));
+    assert!(control.ended());
+    assert!(session.inbound.signals().ended());
 }
 
 #[test]
@@ -1929,6 +2192,9 @@ unsafe extern "C" fn read_source(
         };
         state.source_position += accepted as u64;
         state.source_credits.push((start, accepted));
+        if state.close_after_credit && state.input.is_empty() && accepted == offered {
+            state.source_closed = true;
+        }
         if accepted < offered {
             state.input.push_front(remaining);
         }
@@ -2480,7 +2746,7 @@ fn egress_rejection_count_survives_generation_redirect() {
     let (_producer, replacement) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
         .unwrap()
         .into_endpoints();
-    session.outbound.redirect(replacement).unwrap();
+    session.outbound.redirect(replacement, None).unwrap();
     session.step(1_001).unwrap();
     assert_eq!(
         control.snapshot().unwrap().egress.rejected_native_samples,
@@ -2659,6 +2925,133 @@ fn late_public_station_handoff_keeps_the_codec_and_fir_contiguous() {
         let on_time = run(0);
         assert!(on_time[0].windows(2).any(|s| s[0] != s[1]));
         assert_eq!(run(3), on_time);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn public_echo_route_refresh_preserves_contiguous_station_pcm() {
+    use crate::fixture::station::LOCAL;
+    let _serial = crate::fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut host = crate::host::tests::host();
+    let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+    // Only the graph changes. The station source, Echo connection, talk and
+    // isolation epoch stay live. No old queue item or blocked packet is replayed.
+    let tone: Vec<_> = (0..12 * 960)
+        .map(|i| 0.5 + 0.4 * (std::f32::consts::TAU * 375.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    let run = |refresh: Option<usize>, original_burst| {
+        let (io, state) = source_peer();
+        state.lock().unwrap().encode_unit = Some(640);
+        let queue = || {
+            rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+                .unwrap()
+                .into_endpoints()
+        };
+        let (mut output, initial) = queue();
+        let (mut session, mut control) =
+            PeerSession::prepare(io, initial, "1000", "2000", true).unwrap();
+        let clock = Arc::new(SourceClock::default());
+        clock.restart();
+        session.bind_clock(Arc::clone(&clock));
+        session.bind_media_isolation(Arc::new(rpt_advanced_core::link::MediaIsolation::default()));
+        let connection = control.connection_generation();
+        let mut readers = Vec::new();
+        for (block, pcm) in tone.chunks_exact(960).enumerate() {
+            let born = 1000 + block as u64 * 20;
+            let redirect = (block == 0 || refresh == Some(block)).then(|| {
+                let previous = control.reply_target();
+                let (inbound, reader) =
+                    InboundRing::redirected(8000, control.inbound_policy(), &previous).unwrap();
+                readers.push(reader);
+                let expected = inbound.observer();
+                let (next, outbound) = queue();
+                output = next;
+                let graph = readers.len() as u64;
+                control.bind_text_generation(graph);
+                assert!(
+                    control
+                        .send_for_station(
+                            Command::Redirect {
+                                inbound,
+                                outbound,
+                                ingress_graph_generation: graph,
+                                dtmf_muting: true,
+                            },
+                            Some(&owner)
+                        )
+                        .is_ok()
+                );
+                (previous, expected)
+            });
+            let mut span = timed_span(block as u64 * 960, born);
+            span.stream = clock.stream();
+            span.generation = readers.len() as u64;
+            // A fresh LinkAudio starts its own destination burst count at one.
+            span.burst = if readers.len() == 1 {
+                original_burst
+            } else {
+                1
+            };
+            assert_eq!(output.write(span, pcm), 0);
+            state.lock().unwrap().call_elapsed = born as u32;
+            session.step(born).unwrap();
+            session.step(born + 1).unwrap();
+            if let Some((previous, expected)) = redirect {
+                assert!(
+                    matches!(control.event(), Some(Event::Redirected(ack)) if ack.same_generation(&expected))
+                );
+                assert!(previous.ended() && !control.reply_target().ended());
+                assert_eq!(control.connection_generation(), connection);
+            }
+        }
+        for now in 1240..1440 {
+            session.step(now).unwrap();
+        }
+        let stats = control.snapshot().unwrap().egress;
+        assert_eq!(stats.blocked, 0);
+        assert_eq!(stats.expired_native_samples, 0);
+        assert_eq!(stats.rejected_native_samples, 0);
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.prepared_frames,
+            [640, 640, 640, 0],
+            "refresh {refresh:?}"
+        );
+        state.prepared.clone()
+    };
+
+    // The fixture reports 640 packet frames even for a short, padded flush.
+    // Each retained byte represents one real codec-rate input sample.
+    let reference = run(None, 1);
+    let layout = |packets: &[(Vec<u8>, u32)]| {
+        packets
+            .iter()
+            .map(|(bytes, time)| (bytes.len(), time.wrapping_sub(packets[0].1)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        layout(&reference),
+        [(640, 0), (640, 80), (640, 160), (0, 240)]
+    );
+    // Exercise each 20 ms handoff phase after the first complete 80 ms packet.
+    for cut in 5..=8 {
+        let actual = run(Some(cut), 1);
+        assert_eq!(
+            layout(&actual),
+            layout(&reference),
+            "refresh after block {cut}"
+        );
+        assert!(
+            actual == reference,
+            "changed PCM or clock after block {cut}"
+        );
+        assert!(
+            run(Some(cut), 2) == reference,
+            "second talk changed after block {cut}"
+        );
     }
 }
 
@@ -4720,4 +5113,624 @@ fn retiring_an_outgoing_call_during_media_delivery_before_station_attachment_sto
             .measurement
             .is_none()
     );
+}
+
+#[test]
+fn asl_watch_binds_the_original_packet_to_both_serials_and_its_receive_window() {
+    let packet = AslObservation {
+        struct_size: size_of::<AslObservation>() as u32,
+        abi_version: 1,
+        now_ns: 40,
+        release_serial: 3,
+        key_serial: 3,
+        voice_serial: 3,
+        tagged_through: 160,
+        pcm_position: 0,
+        pcm_frames: 160,
+        pcm_born_ns: 30,
+        pcm_expires: 200_000_030,
+    };
+    let mut watch = AslWatch::default();
+    assert!(watch.admit(packet, 160).is_none());
+    assert!(watch.observe(AslObservation {
+        now_ns: 20,
+        ..packet
+    }));
+    assert_eq!(watch.cutoff, 20);
+    for count in [0, 159] {
+        assert!(watch.admit(packet, count).is_none());
+    }
+    for invalid in [
+        AslObservation {
+            pcm_born_ns: 41,
+            ..packet
+        },
+        AslObservation {
+            key_serial: 2,
+            ..packet
+        },
+        AslObservation {
+            voice_serial: 2,
+            ..packet
+        },
+        AslObservation {
+            now_ns: packet.pcm_expires,
+            ..packet
+        },
+    ] {
+        assert!(watch.admit(invalid, 160).is_none());
+        assert_eq!(watch.end, 0);
+    }
+    let pcm = watch.admit(packet, 160).unwrap();
+    assert!(watch.admit(packet, 160).is_none());
+    assert!(!pcm.current(AslObservation {
+        release_serial: 4,
+        ..packet
+    }));
+    for (key_serial, voice_serial) in [(3, 2), (2, 3)] {
+        let mut live = AslWatch::default();
+        live.observe(AslObservation {
+            now_ns: 20,
+            ..packet
+        });
+        assert!(live.accepted(pcm).is_some());
+        assert!(live.observe(AslObservation {
+            key_serial,
+            voice_serial,
+            ..packet
+        }));
+        assert_eq!(live.deadline, 0);
+    }
+}
+
+fn keyed_asl_without_audio() -> (
+    PeerSession,
+    PeerControl,
+    Shared,
+    crate::link::ring::InboundConsumer,
+) {
+    let (io, state) = observed_asl_peer();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    let (mut session, mut control) =
+        PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
+    let (inbound, renderer) =
+        InboundRing::redirected(48000, InboundPolicy::Peer, &control.reply_target()).unwrap();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    control
+        .send(Command::Redirect {
+            inbound,
+            ingress_graph_generation: 0,
+            dtmf_muting: false,
+            outbound,
+        })
+        .ok()
+        .unwrap();
+    report_asl(&state, 20, 1, true, 160, None);
+    state
+        .lock()
+        .unwrap()
+        .input
+        .push_back(Input::Text(b"!NEWKEY!"));
+    session.step(0).unwrap();
+    (session, control, state, renderer)
+}
+
+fn active_asl() -> (
+    PeerSession,
+    PeerControl,
+    Shared,
+    crate::link::ring::InboundConsumer,
+) {
+    let (mut session, control, state, renderer) = keyed_asl_without_audio();
+    report_asl(&state, 40, 1, true, 160, Some((0, 30)));
+    session.step(1).unwrap();
+    assert_eq!(session.asl_radio.deadline, ASL_SILENCE_NS + 30);
+    (session, control, state, renderer)
+}
+
+#[test]
+fn asl_key_without_audio_disconnects_without_a_finite_tail() {
+    let (mut session, control, state, renderer) = keyed_asl_without_audio();
+    assert!(session.sync_asl_radio().unwrap().is_some());
+    assert!(session.asl_radio.enabled);
+    assert_eq!(session.asl_radio.deadline, 0);
+    assert_eq!(renderer.finite_playout(), None);
+    state.lock().unwrap().remote_hangup = true;
+    assert_eq!(session.step(1), Err(Error::RemoteHangup));
+    assert!(control.ended());
+    assert_eq!(renderer.finite_playout(), None);
+}
+
+#[test]
+fn asl_disconnect_from_snapshot_or_read_seals_only_the_accepted_prefix() {
+    // Disconnect at the first poll, at the pre-read refresh, or in the read.
+    for polls in 0..=2 {
+        let (mut session, control, state, mut renderer) = active_asl();
+        {
+            let mut peer = state.lock().unwrap();
+            let live = peer.asl_observation.unwrap();
+            peer.asl_queued.extend(std::iter::repeat_n(live, polls));
+            peer.remote_hangup = true;
+            peer.input.push_back(Input::Audio(vec![-0.5; 160]));
+        }
+        session.step(2).unwrap();
+        assert!(session.source_terminal);
+        assert!(!control.ended());
+        assert_eq!(renderer.finite_playout(), Some(true));
+        let mut audible = false;
+        for _ in 0..8 {
+            let mut output = [0.0; 960];
+            renderer.render(&mut output).unwrap();
+            audible |= output.iter().any(|s| *s > 0.04);
+            if renderer.finite_playout() == Some(false) {
+                break;
+            }
+        }
+        assert!(audible);
+        assert_eq!(renderer.finite_playout(), Some(false));
+        assert_eq!(session.step(3), Err(Error::RemoteHangup));
+        assert!(control.ended());
+        assert_eq!(state.lock().unwrap().input.len(), 1);
+    }
+}
+
+#[test]
+fn asl_rechecks_release_after_text_or_pcm_and_fences_regressed_observations() {
+    for input in [Input::Text(b"!NEWKEY!"), Input::Audio(vec![0.5; 160])] {
+        let (mut session, _control, state, renderer) = active_asl();
+        let before = session.inbound.signals().pcm_epoch();
+        {
+            let mut peer = state.lock().unwrap();
+            let live = peer.asl_observation.unwrap();
+            peer.asl_queued.extend([live, live]);
+            peer.input.push_back(input);
+        }
+        report_asl(&state, 60, 2, false, 160, None);
+        session.step(2).unwrap();
+        assert_eq!(renderer.finite_playout(), Some(true));
+        assert_eq!(session.inbound.signals().pcm_epoch(), before);
+    }
+
+    let (mut session, control, state, _renderer) = active_asl();
+    let before = session.inbound.signals().pcm_epoch();
+    state
+        .lock()
+        .unwrap()
+        .input
+        .extend([Input::Gap(160), Input::RadioUnkey, Input::RadioKey]);
+    for turn in 2..=4 {
+        session.step(turn).unwrap();
+        assert_eq!(session.inbound.signals().pcm_epoch(), before);
+        assert_eq!(session.asl_radio.deadline, ASL_SILENCE_NS + 30);
+    }
+    report_asl(&state, 100, 0, true, 160, None);
+    assert_eq!(session.step(5), Err(Error::InvalidFrame));
+    assert!(session.inbound.signals().ended());
+    assert!(control.ended());
+}
+
+#[test]
+fn asl_redirect_or_local_fence_cannot_transfer_an_old_receive_grant() {
+    let (mut session, mut control, state, _renderer) = active_asl();
+    let (inbound, _next) =
+        InboundRing::redirected(48000, InboundPolicy::Peer, &control.reply_target()).unwrap();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    control
+        .send(Command::Redirect {
+            inbound,
+            ingress_graph_generation: 1,
+            dtmf_muting: false,
+            outbound,
+        })
+        .ok()
+        .unwrap();
+    session.step(2).unwrap();
+    assert_eq!(session.asl_radio.deadline, 0);
+    assert_ne!(session.inbound.signals().receive_epoch() & 1, 0);
+    report_asl(&state, 60, 1, true, 320, Some((160, 55)));
+    session.step(3).unwrap();
+    assert_eq!(session.asl_radio.deadline, ASL_SILENCE_NS + 55);
+    session.inbound.signals().set_asl_receive_fenced(true);
+    report_asl(&state, 70, 2, false, 320, None);
+    session.step(4).unwrap();
+    assert!(session.asl_tail_epoch.is_none());
+    assert_eq!(session.asl_radio.deadline, 0);
+}
+
+#[test]
+fn terminal_echo_retries_mute_credit_and_propagates_a_failed_finish_without_ack() {
+    for failed in [false, true] {
+        let (io, state) = source_peer();
+        let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+            .unwrap()
+            .into_endpoints();
+        let (mut session, mut control) =
+            PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
+        let (inbound, mut renderer) = if failed {
+            crate::link::ring::tests::failed_finish_status_endpoints()
+        } else {
+            crate::link::ring::tests::delayed_mute_endpoints(false)
+        };
+        let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+            .unwrap()
+            .into_endpoints();
+        control
+            .send(Command::Redirect {
+                inbound,
+                ingress_graph_generation: 0,
+                dtmf_muting: true,
+                outbound,
+            })
+            .ok()
+            .unwrap();
+        {
+            let mut peer = state.lock().unwrap();
+            peer.close_after_credit = true;
+            if failed {
+                peer.input.push_back(Input::Audio(vec![0.25; 640]));
+            } else {
+                peer.input
+                    .extend([Input::Audio(five_tone(256)), Input::Gap(160)]);
+            }
+        }
+        if failed {
+            assert_eq!(session.step(0), Err(Error::Write));
+        } else {
+            session.step(0).unwrap();
+            assert!(session.source_terminal && session.source_dirty);
+            assert!(session.source_finish.is_none());
+            assert!(renderer.signals().dtmf_muted());
+            session.step(10).unwrap();
+            assert!(session.source_finish.is_some());
+            assert!(!renderer.signals().dtmf_muted());
+            for _ in 0..16 {
+                renderer.render(&mut [0.0; 960]).unwrap();
+                if renderer.finite_playout() == Some(false) {
+                    break;
+                }
+            }
+            assert_eq!(renderer.finite_playout(), Some(false));
+            assert_eq!(session.step(20), Err(Error::Hangup));
+        }
+        assert!(control.ended());
+        assert_eq!(state.lock().unwrap().source_acknowledgements, 0);
+    }
+}
+
+#[test]
+fn asl_pending_suffix_needs_the_same_epoch_serial_and_unexpired_proof() {
+    let (mut session, _control, state, renderer) = active_asl();
+    let epoch = session.inbound.signals().receive_epoch();
+    let before = session.inbound.signals().pcm_epoch();
+    let mut snapshot = state.lock().unwrap().asl_observation.unwrap();
+    let pending = |serial, epoch| PendingInput::Audio {
+        next: 80,
+        len: 160,
+        epoch,
+        asl: Some(AslPcm {
+            serial,
+            born: 30,
+            expires: 200,
+        }),
+    };
+    session.pending_input = Some(pending(1, epoch));
+    snapshot.now_ns = 200;
+    session.flush_pending_input(2, Some(snapshot)).unwrap();
+    assert!(session.pending_input.is_none());
+    for (serial, queued) in [(0, epoch), (1, epoch - 2)] {
+        session.pending_input = Some(pending(serial, queued));
+        session.begin_asl_tail(Some(1), 200, false);
+        assert!(session.pending_input.is_none());
+    }
+    session.pending_input = Some(pending(1, epoch));
+    session.begin_asl_tail(Some(1), 200, false);
+    assert!(session.pending_input.is_some());
+    session.inbound.signals().set_asl_receive_fenced(true);
+    session.poll_asl_tail(3).unwrap();
+    assert!(session.pending_input.is_none());
+    assert_eq!(session.inbound.signals().pcm_epoch(), before);
+    assert_eq!(renderer.finite_playout(), Some(true));
+}
+
+#[test]
+fn asl_tail_started_after_a_local_fence_cannot_reopen_receive() {
+    let (mut session, _control, _state, renderer) = active_asl();
+    session.inbound.signals().set_asl_receive_fenced(true);
+    let epoch = session.inbound.signals().receive_epoch();
+    assert_ne!(epoch & 1, 0);
+    let before = session.inbound.signals().pcm_epoch();
+    session.begin_asl_tail(Some(1), u64::MAX, true);
+    assert_eq!(session.asl_tail_epoch, Some(epoch));
+    session.poll_asl_tail(2).unwrap();
+    assert!(session.pending_input.is_none());
+    assert_eq!(session.inbound.signals().pcm_epoch(), before);
+    assert_ne!(session.inbound.signals().receive_epoch() & 1, 0);
+    assert_eq!(renderer.finite_playout(), Some(true));
+}
+
+#[test]
+fn asl_terminal_waits_for_ring_space_and_never_treats_a_failed_token_as_drained() {
+    let (mut session, _control, _state, mut renderer) = active_asl();
+    let epoch = session.inbound.signals().receive_epoch();
+    let room = renderer.observe().unwrap().capacity_samples;
+    let mut filled = renderer.observe().unwrap().available_samples;
+    while filled < room {
+        let count = (room - filled).min(960) as usize;
+        assert_eq!(session.inbound.write(&[0.125; 960][..count]), Ok(count));
+        filled += count as u64;
+    }
+    session.pending_pcm[..160].fill(-0.25);
+    session.pending_input = Some(PendingInput::Audio {
+        next: 0,
+        len: 160,
+        epoch,
+        asl: Some(AslPcm {
+            serial: 1,
+            born: 30,
+            expires: 200_000_030,
+        }),
+    });
+    session.begin_asl_tail(Some(1), u64::MAX, true);
+    session.poll_asl_tail(2).unwrap();
+    assert!(session.pending_input.is_some());
+    assert_eq!(renderer.finite_playout(), None);
+    for _ in 0..8 {
+        renderer.render(&mut [0.0; 960]).unwrap();
+        session.poll_asl_tail(3).unwrap();
+        if session.pending_input.is_none() {
+            break;
+        }
+    }
+    assert!(session.pending_input.is_none());
+    assert_eq!(renderer.finite_playout(), Some(true));
+
+    let (mut session, _control, _, _) = make_session("1000");
+    let (writer, _reader) = crate::link::ring::tests::failed_peer_finish_endpoints(false);
+    session.inbound = writer;
+    assert_eq!(session.inbound.write(&[0.25; 160]), Ok(160));
+    session.begin_asl_tail(Some(1), u64::MAX, true);
+    assert_eq!(session.poll_asl_tail(0), Err(Error::Write));
+}
+
+#[test]
+fn asl_local_stop_during_accepted_audio_does_not_become_a_remote_tail() {
+    let (mut session, control, state, renderer) = active_asl();
+    assert!(session.asl_radio.enabled);
+    assert_ne!(session.asl_radio.deadline, 0);
+    assert_eq!(renderer.finite_playout(), None);
+    session.stop();
+    state.lock().unwrap().remote_hangup = true;
+    assert_eq!(session.step(2), Err(Error::Hangup));
+    assert!(control.ended());
+    assert!(!control.remote_hung_up());
+    assert!(session.asl_tail_epoch.is_none());
+    assert!(session.source_finish.is_none());
+}
+
+#[test]
+fn asl_unkey_then_disconnect_waits_for_the_existing_playout_boundary() {
+    let (mut session, control, state, mut renderer) = active_asl();
+    report_asl(&state, 60, 2, false, 160, None);
+    session.step(2).unwrap();
+    assert_eq!(renderer.finite_playout(), Some(true));
+    assert!(!session.source_terminal);
+    state.lock().unwrap().remote_hangup = true;
+    let start = Instant::now();
+    session.step(2).unwrap();
+    assert!(!control.ended());
+    let mut audible = false;
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(20));
+        let mut output = [0.0; 960];
+        renderer.render(&mut output).unwrap();
+        audible |= output.iter().any(|s| *s > 0.04);
+        let now_ms = 2 + start.elapsed().as_millis() as u64;
+        if renderer.finite_playout() == Some(false) {
+            session.step(now_ms).unwrap();
+            assert!(session.asl_tail_epoch.is_none());
+            assert!(!control.ended());
+            assert_eq!(session.step(now_ms), Err(Error::RemoteHangup));
+            break;
+        }
+        session.step(now_ms).unwrap();
+        assert!(!control.ended());
+    }
+    assert!(audible);
+    assert!(control.ended());
+    assert!(control.remote_hung_up());
+}
+
+#[test]
+fn asl_transport_failure_drains_accepted_audio_but_not_an_empty_key() {
+    let (mut session, control, state, renderer) = keyed_asl_without_audio();
+    assert!(session.asl_radio.enabled);
+    assert_eq!(session.asl_radio.deadline, 0);
+    state.lock().unwrap().fail_ready = true;
+    assert_eq!(session.step(2), Err(Error::Hangup));
+    assert!(control.ended());
+    assert_eq!(renderer.finite_playout(), None);
+
+    let (mut session, control, state, mut renderer) = active_asl();
+    state.lock().unwrap().fail_ready = true;
+    let start = Instant::now();
+    session.step(2).unwrap();
+    assert!(!control.ended());
+    assert!(session.source_terminal);
+    assert_eq!(renderer.finite_playout(), Some(true));
+    let mut audible = false;
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(20));
+        let mut output = [0.0; 960];
+        renderer.render(&mut output).unwrap();
+        audible |= output.iter().any(|sample| *sample > 0.04);
+        let now_ms = 2 + start.elapsed().as_millis() as u64;
+        if renderer.finite_playout() == Some(false) {
+            assert_eq!(session.step(now_ms), Err(Error::RemoteHangup));
+            break;
+        }
+        session.step(now_ms).unwrap();
+        assert!(!control.ended());
+    }
+    assert!(audible);
+    assert!(control.ended());
+    assert_eq!(renderer.finite_playout(), Some(false));
+}
+
+#[test]
+fn asl_disconnect_before_first_snapshot_does_not_start_a_tail() {
+    let (io, state) = observed_asl_peer();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    let (mut session, control) = PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
+    assert!(!session.asl_radio.enabled);
+    state.lock().unwrap().remote_hangup = true;
+    assert_eq!(session.step(0), Err(Error::RemoteHangup));
+    assert!(control.ended());
+    assert!(session.asl_tail_epoch.is_none());
+    assert!(session.source_finish.is_none());
+}
+
+#[test]
+fn asl_graph_retired_before_transport_failure_cannot_open_a_new_tail() {
+    let (mut session, control, state, renderer) = active_asl();
+    assert!(session.asl_radio.enabled);
+    assert_ne!(session.asl_radio.deadline, 0);
+    assert_eq!(renderer.finite_playout(), None);
+    assert!(!session.stop.load(Ordering::Acquire));
+    // The graph may retire the selected receive owner independently of the
+    // protocol stop request. An I/O failure must not revive the retired graph's audio.
+    let accepted = session.inbound.signals().pcm_epoch();
+    session.inbound.signals().end();
+    assert!(session.inbound.signals().ended());
+    state.lock().unwrap().fail_ready = true;
+    assert_eq!(session.step(2), Err(Error::Hangup));
+    assert!(control.ended());
+    assert!(session.asl_tail_epoch.is_none());
+    assert!(session.source_finish.is_none());
+    assert_eq!(renderer.finite_playout(), None);
+    assert_eq!(session.inbound.signals().pcm_epoch(), accepted);
+}
+
+#[test]
+fn asl_control_retirement_wins_over_pending_transport_failure() {
+    let (mut session, control, state, renderer) = active_asl();
+    assert!(session.asl_radio.enabled);
+    assert_ne!(session.asl_radio.deadline, 0);
+    assert_eq!(renderer.finite_playout(), None);
+    let accepted = session.inbound.signals().pcm_epoch();
+    state.lock().unwrap().fail_ready = true;
+    // The separate Product control owner stops the peer out of band before
+    // the next serialized transport iteration, with accepted PCM pending.
+    control.stop();
+    assert!(session.stop.load(Ordering::Acquire));
+    assert_eq!(session.step(2), Err(Error::Hangup));
+    assert!(control.ended());
+    assert!(!control.remote_hung_up());
+    assert!(session.asl_tail_epoch.is_none());
+    assert!(session.source_finish.is_none());
+    assert_eq!(renderer.finite_playout(), None);
+    assert_eq!(session.inbound.signals().pcm_epoch(), accepted);
+}
+
+#[test]
+fn asl_graph_retirement_wins_over_remote_eof_from_the_actual_read_turn() {
+    let (mut session, control, state, renderer) = active_asl();
+    let accepted = session.inbound.signals().pcm_epoch();
+    session.inbound.signals().end();
+    {
+        let mut peer = state.lock().unwrap();
+        let live = peer.asl_observation.unwrap();
+        peer.asl_queued.extend([live, live]);
+        peer.ready_without_input = true;
+        peer.remote_hangup = true;
+    }
+    // The two real snapshots are still current; EOF is first reported by
+    // the following provider read, after the actual graph has retired.
+    assert_eq!(session.step(2), Err(Error::RemoteHangup));
+    assert!(control.ended());
+    assert!(session.asl_tail_epoch.is_none());
+    assert!(session.source_finish.is_none());
+    assert_eq!(renderer.finite_playout(), None);
+    assert_eq!(session.inbound.signals().pcm_epoch(), accepted);
+}
+
+#[test]
+fn asl_control_stop_during_ready_turn_wins_over_late_remote_eof() {
+    let (mut session, control, state, renderer) = active_asl();
+    let accepted = session.inbound.signals().pcm_epoch();
+    let pause = Arc::new(std::sync::Barrier::new(2));
+    {
+        let mut peer = state.lock().unwrap();
+        let live = peer.asl_observation.unwrap();
+        peer.asl_queued.extend([live, live]);
+        peer.ready_without_input = true;
+        peer.remote_hangup = true;
+        peer.pause = Some(pause.clone());
+    }
+    let owner = thread::spawn(move || {
+        let result = session.step(2);
+        (session, result)
+    });
+    pause.wait();
+    control.stop();
+    pause.wait();
+    let (session, result) = owner.join().unwrap();
+    assert_eq!(result, Err(Error::RemoteHangup));
+    assert!(control.ended());
+    assert!(!control.remote_hung_up());
+    assert!(session.asl_tail_epoch.is_none());
+    assert!(session.source_finish.is_none());
+    assert_eq!(renderer.finite_playout(), None);
+    assert_eq!(session.inbound.signals().pcm_epoch(), accepted);
+}
+
+#[test]
+fn native_gap83_closed_empty_echo_turn_preserves_its_started_finish() {
+    let (io, state) = source_peer();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    let (mut session, mut control) =
+        PeerSession::prepare(io, outbound, "1000", "2000", true).unwrap();
+    let (inbound, mut renderer) = InboundRing::open(8000, InboundPolicy::Echo).unwrap();
+    let (_, outbound) = rpt_advanced_core::audio::LinkAudioQueue::new(9600, 64)
+        .unwrap()
+        .into_endpoints();
+    control
+        .send(Command::Redirect {
+            inbound,
+            ingress_graph_generation: 0,
+            dtmf_muting: true,
+            outbound,
+        })
+        .ok()
+        .unwrap();
+    // The external protocol owner reports an empty finite turn, not PCM.
+    state.lock().unwrap().source_finish = true;
+    session.step(0).unwrap();
+    assert!(!session.source_dirty);
+    assert!(session.source_finish.is_some());
+    state.lock().unwrap().source_closed = true;
+    let result = session.step(1);
+    if result.is_ok() {
+        assert!(session.source_terminal);
+        for now in 2..20 {
+            renderer.render(&mut [0.0; 480]).unwrap();
+            if session.step(now).is_err() {
+                break;
+            }
+        }
+    } else {
+        assert_eq!(result, Err(Error::Hangup));
+    }
+    assert!(control.ended());
+    assert_eq!(state.lock().unwrap().source_acknowledgements, 0);
+    eprintln!("ACTUAL_EMPTY_FINITE_ECHO_TURN_RETIRED_WITHOUT_ACK");
 }

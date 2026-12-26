@@ -185,6 +185,38 @@ impl ProcessedPeer<crate::link::ring::InboundConsumer> {
     }
 }
 
+impl<P: rpt_advanced_core::link::PeerInput> ProcessedPeer<P> {
+    /// Apply the same metering, DSP and final mute to either ring read.
+    /// Keep the ring's admitted count separate from native converter progress.
+    fn process_rendered(&mut self, output: &mut [f32], real: Option<usize>) -> Option<usize> {
+        let span = self.observation_span;
+        let Some(real) = real else {
+            if let Some(meters) = &mut self.native_ingress {
+                meters.unavailable();
+            }
+            output.fill(0.0);
+            return None;
+        };
+        if let Some(meters) = &mut self.native_ingress {
+            meters.ring(span, output);
+        }
+        if !self.process(output) {
+            if let Some(meters) = &mut self.native_ingress {
+                meters.dsp_failed();
+            }
+            output.fill(0.0);
+            return None;
+        }
+        if let Some(meters) = &mut self.native_ingress {
+            meters.dsp(span, output);
+        }
+        if self.input.signals().dtmf_muted() {
+            output.fill(0.0);
+        }
+        Some(real)
+    }
+}
+
 impl<P: rpt_advanced_core::link::PeerInput> rpt_advanced_core::link::PeerInput
     for ProcessedPeer<P>
 {
@@ -243,31 +275,12 @@ impl<P: rpt_advanced_core::link::PeerInput> rpt_advanced_core::link::PeerInput
         }
     }
     fn render(&mut self, output: &mut [f32]) -> Option<usize> {
-        let span = self.observation_span;
-        let Some(real) = self.input.render(output) else {
-            if let Some(meters) = &mut self.native_ingress {
-                meters.unavailable();
-            }
-            output.fill(0.0);
-            return None;
-        };
-        if let Some(meters) = &mut self.native_ingress {
-            meters.ring(span, output);
-        }
-        if !self.process(output) {
-            if let Some(meters) = &mut self.native_ingress {
-                meters.dsp_failed();
-            }
-            output.fill(0.0);
-            return None;
-        }
-        if let Some(meters) = &mut self.native_ingress {
-            meters.dsp(span, output);
-        }
-        if self.input.signals().dtmf_muted() {
-            output.fill(0.0);
-        }
-        Some(real)
+        let real = self.input.render(output);
+        self.process_rendered(output, real)
+    }
+    fn render_admitted_tail(&mut self, output: &mut [f32]) -> Option<usize> {
+        let real = self.input.render_admitted_tail(output);
+        self.process_rendered(output, real)
     }
     fn observe_station_mix(&mut self, samples: &[f32], admitted: bool) {
         let span = self.observation_span.take();
@@ -993,6 +1006,10 @@ impl Radio {
         }
     }
 
+    pub(crate) fn has_physical_input(&self) -> bool {
+        self.physical().is_some()
+    }
+
     /// Read the configured receive reserve before activation or after a live edit.
     pub(crate) fn receive_policy(&mut self) -> Result<ReceivePolicy, i32> {
         let Some(radio) = self.physical() else {
@@ -1380,6 +1397,35 @@ impl PeerIo {
         let len = unsafe { read(self.handle.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
         let selector = std::str::from_utf8(bytes.get(..len)?).ok()?;
         (!selector.is_empty()).then(|| selector.to_owned())
+    }
+
+    pub(crate) fn asl_radio_ingress(
+        &self,
+    ) -> Result<Option<abi::rptadv_asl_radio_ingress_v1>, Error> {
+        if self.identity.protocol() != ProtocolId::AllStarLink {
+            return Ok(None);
+        }
+        let Some(read) = self
+            .services
+            .asl_provider()
+            .ok()
+            .and_then(|ops| ops.peer_radio_ingress)
+        else {
+            return Ok(None);
+        };
+        let mut out: abi::rptadv_asl_radio_ingress_v1 = unsafe { std::mem::zeroed() };
+        out.struct_size = size_of::<abi::rptadv_asl_radio_ingress_v1>() as u32;
+        out.abi_version = 1;
+        match unsafe { read(self.handle.as_ptr(), &mut out) } {
+            0 => Ok(None),
+            1 if out.struct_size == size_of::<abi::rptadv_asl_radio_ingress_v1>() as u32
+                && out.abi_version == 1 =>
+            {
+                Ok(Some(out))
+            }
+            abi::RPTADV_PEER_REMOTE_HANGUP => Err(Error::RemoteHangup),
+            _ => Err(Error::Operation),
+        }
     }
 
     /// Canonical protocol-qualified identity copied before taking ownership.

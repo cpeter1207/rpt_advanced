@@ -5,6 +5,8 @@ mod commissioning;
 mod equipment_inventory;
 mod live_status;
 mod maintenance;
+#[cfg(target_os = "linux")]
+mod managed_voice_promotion;
 mod native;
 mod station;
 use crate::management::{ManagedStore, ProfileInputs};
@@ -39,6 +41,9 @@ mod cases {
         };
     }
 
+    #[cfg(target_os = "linux")]
+    isolated!(managed_voice_promotion);
+
     isolated!(
         retired_restore,
         reload_preserves_late_working_macro,
@@ -70,6 +75,9 @@ mod cases {
         sparse_protocol_defaults,
         ignored_public_mailbox_does_not_hide_usable_configuration,
         speech_voices,
+        speech_voice_queue_shutdown,
+        speech_voice_commit_shutdown,
+        native_gap83_speech_voice_published_shutdown,
         event_timezones,
         command_message_dependencies,
         message_sound_upload,
@@ -78,6 +86,9 @@ mod cases {
         snapshot_paging,
         snapshot_contention,
         snapshot_shutdown,
+        snapshot_abandoned,
+        snapshot_abandoned_after_projection,
+        snapshot_shutdown_after_projection,
         store_writer_disconnected,
         maintenance_lease,
         poll,
@@ -207,6 +218,15 @@ impl Scenario<'_> {
         inputs: ProfileInputs,
         run: impl FnOnce(&Client<'_>, &RuntimeFixture) -> T,
     ) -> T {
+        self.serve_with_coordinator(store, inputs, |client, runtime, _| run(client, runtime))
+    }
+
+    fn serve_with_coordinator<T>(
+        &mut self,
+        store: Arc<ManagedStore>,
+        inputs: ProfileInputs,
+        run: impl FnOnce(&Client<'_>, &RuntimeFixture, &Coordinator<RuntimeFixture>) -> T,
+    ) -> T {
         let rt = Arc::new(RuntimeFixture::default());
         let app = Coordinator::with_profile_inputs(
             store,
@@ -226,7 +246,7 @@ impl Scenario<'_> {
                 }
             });
             let _stop = Stop(&stopping);
-            run(self.client, &rt)
+            run(self.client, &rt, &app)
         })
     }
 }
@@ -4218,11 +4238,21 @@ pub(super) fn run(
         "ignored-public-mailbox-does-not-hide-usable-configuration" => {
             ignored_public_mailbox_does_not_hide_usable_configuration(&mut scenario)
         }
+        #[cfg(target_os = "linux")]
+        "managed-voice-promotion" => {
+            let store = scenario.fixture.managed_store().unwrap();
+            scenario.serve_with_coordinator(store, inputs(), managed_voice_promotion::run)
+        }
         "speech-voices" => {
             let root = scenario.fixture.0.clone();
             scenario.serve(inputs(), |client, runtime| {
                 speech_voices(client, runtime, &root)
             })
+        }
+        "speech-voice-queue-shutdown" => speech_voice_queue_shutdown(&mut scenario),
+        "speech-voice-commit-shutdown" => speech_voice_commit_shutdown(&mut scenario),
+        "native-gap83-speech-voice-published-shutdown" => {
+            speech_voice_commit_shutdown_inner(&mut scenario, true)
         }
         "event-timezones" => scenario.serve(inputs(), event_timezones),
         "command-message-dependencies" => {
@@ -4236,6 +4266,13 @@ pub(super) fn run(
         "live-status" => scenario.serve(inputs(), live_status::read),
         "snapshot-contention" => live_status::snapshot_contention(&mut scenario),
         "snapshot-shutdown" => live_status::snapshot_shutdown(&mut scenario),
+        "snapshot-abandoned" => live_status::snapshot_abandoned(&mut scenario),
+        "snapshot-abandoned-after-projection" => {
+            live_status::snapshot_abandoned_after_projection(&mut scenario)
+        }
+        "snapshot-shutdown-after-projection" => {
+            live_status::snapshot_shutdown_after_projection(&mut scenario)
+        }
         "store-writer-disconnected" => live_status::store_writer_disconnected(&mut scenario),
         "snapshot-paging" => scenario.serve(inputs(), live_status::paging),
         "maintenance-lease" => scenario.serve(inputs(), maintenance::read),
@@ -4285,4 +4322,175 @@ pub(super) fn run(
         "station-source-fallback" => scenario.serve(inputs(), station::source_fallback),
         _ => panic!("invalid fixture case"),
     }
+}
+
+fn speech_voice_queue_shutdown(scenario: &mut Scenario<'_>) {
+    const CATALOGUE: &str = "/api/v1/speech/voices/";
+    const NAME: &str = "Voice abandoned at shutdown";
+    let store = scenario.fixture.managed_store().unwrap();
+    let runtime = Arc::new(RuntimeFixture::default());
+    let app = Coordinator::with_profile_inputs(
+        store,
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        runtime.clone(),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    scenario.listener.poll(&app, scenario.inbox);
+    let (arrival, waiting) = std::sync::mpsc::channel();
+    *runtime.voice_request_arrival.lock().unwrap() = Some(arrival);
+    let client = scenario.client;
+    let draft = json!({"configuration":{"name":NAME,"bytes":6,"model_config":{"audio":{"sample_rate":16000}}}});
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            client.send_raw_as_account("POST", CATALOGUE, None, Some(&draft), None, None)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            scenario.listener.poll(&app, scenario.inbox);
+            if waiting.try_recv().is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "voice worker did not admit draft"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(app);
+        let reply = pending.join().unwrap();
+        assert_eq!(reply.code, 503);
+        assert!(reply.body.is_empty());
+    });
+
+    // Reopen the same disposable store; a rejected queued draft cannot have
+    // been committed or appear in the catalogue.
+    let reopened = Coordinator::with_profile_inputs(
+        scenario.fixture.managed_store().unwrap(),
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        Arc::new(RuntimeFixture::default()),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    scenario.listener.poll(&reopened, scenario.inbox);
+    thread::scope(|scope| {
+        let read = scope.spawn(|| client.get(CATALOGUE));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read.is_finished() {
+            scenario.listener.poll(&reopened, scenario.inbox);
+            assert!(Instant::now() < deadline, "voice catalogue did not recover");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let response = read.join().unwrap();
+        assert_eq!(response.code, 200);
+        let rows = response.body["_embedded"]["item"].as_array().unwrap();
+        assert!(!rows.iter().any(|row| row["name"] == NAME));
+    });
+}
+
+fn speech_voice_commit_shutdown(scenario: &mut Scenario<'_>) {
+    speech_voice_commit_shutdown_inner(scenario, false);
+}
+
+fn speech_voice_commit_shutdown_inner(scenario: &mut Scenario<'_>, after_commit: bool) {
+    const CATALOGUE: &str = "/api/v1/speech/voices/";
+    let store = scenario.fixture.managed_store().unwrap();
+    let runtime = Arc::new(RuntimeFixture::default());
+    let app = Coordinator::with_profile_inputs(
+        store,
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        runtime.clone(),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    if after_commit {
+        let publisher = crate::media::speech_control::Publisher::default();
+        app.install_voice_promotions(publisher.promotions());
+    }
+    scenario.listener.poll(&app, scenario.inbox);
+    let client = scenario.client;
+    let draft = json!({"configuration":{"name":"Interrupted model verification","bytes":6,"model_config":{"audio":{"sample_rate":16000}}}});
+    let created = thread::scope(|scope| {
+        let request = scope.spawn(|| client.send("POST", CATALOGUE, None, Some(&draft)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !request.is_finished() {
+            scenario.listener.poll(&app, scenario.inbox);
+            assert!(Instant::now() < deadline, "draft was not created");
+            thread::sleep(Duration::from_millis(1));
+        }
+        request.join().unwrap()
+    });
+    assert_eq!(created.code, 201);
+    assert_eq!(created.body["ready"], false);
+    let member = &created.headers["location"];
+    let etag = &created.headers["etag"];
+    let (arrival, waiting) = std::sync::mpsc::channel();
+    if after_commit {
+        *runtime.voice_committed_arrival.lock().unwrap() = Some(arrival);
+    } else {
+        runtime
+            .voice_request_after_verification
+            .store(true, Ordering::Release);
+        *runtime.voice_request_arrival.lock().unwrap() = Some(arrival);
+    }
+    let chunk = json!({"configuration":{"offset":0,"chunk":"YWJjZGVm"}});
+    thread::scope(|scope| {
+        let upload = scope.spawn(|| {
+            client.send_raw_as_account(
+                "PUT",
+                member,
+                Some(("If-Match", etag)),
+                Some(&chunk),
+                None,
+                None,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            scenario.listener.poll(&app, scenario.inbox);
+            if waiting.try_recv().is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "voice upload did not finish verification"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(app);
+        let refused = upload.join().unwrap();
+        assert_eq!(refused.code, if after_commit { 200 } else { 503 });
+    });
+
+    // The selected shutdown boundary determines whether durable promotion completed.
+    // Before commit the bytes remain a draft; after commit the model is ready.
+    let reopened = Coordinator::with_profile_inputs(
+        scenario.fixture.managed_store().unwrap(),
+        KeyId::new("example").unwrap(),
+        "/api/v1",
+        Arc::new(RuntimeFixture::default()),
+        Arc::new(inputs()),
+    )
+    .unwrap();
+    scenario.listener.poll(&reopened, scenario.inbox);
+    thread::scope(|scope| {
+        let read = scope.spawn(|| client.get(member));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read.is_finished() {
+            scenario.listener.poll(&reopened, scenario.inbox);
+            assert!(Instant::now() < deadline, "voice draft did not recover");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let response = read.join().unwrap();
+        assert_eq!(response.code, 200);
+        assert_eq!(response.body["offset"], 6);
+        assert_eq!(response.body["ready"], after_commit);
+        if after_commit {
+            eprintln!("ACTUAL_DURABLE_SPEECH_UPLOAD_SURVIVED_SHUTDOWN");
+        }
+    });
 }

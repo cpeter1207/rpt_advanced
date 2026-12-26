@@ -3,68 +3,65 @@ CC ?= cc
 CARGO ?= cargo
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
+export RPTADV_GATEWAY_PCM_INCLUDE ?= /usr/include
 prefix ?= /usr
 multiarch := $(shell $(CC) -print-multiarch)
-asteriskmoddir ?= $(prefix)/lib/$(multiarch)/asterisk/modules
+export RPTADV_SIP_TEST_PROVIDER ?= /usr/lib/$(multiarch)/librptadv_sip_adapter.so.2
 libdir := $(prefix)/lib/$(multiarch)/rpt_advanced
-LOADER_RUNPATH = $$ORIGIN/$(shell realpath -m --relative-to="$(asteriskmoddir)" "$(libdir)")
 docdir := $(prefix)/share/doc/rpt-advanced
 DESTDIR ?=
 VERSION ?= 0.1.0-alpha25
 DIST_NAME := rpt_advanced-$(VERSION)
 CFLAGS ?= -O2 -g
-MODULE_FLAGS := -std=gnu11 -D_GNU_SOURCE -DAST_MODULE=\"app_rpt_advanced\" -DAST_MODULE_SELF_SYM=__internal_app_rpt_advanced_self -Wall -Wextra -Werror
-HEADERS := rust/jitter-adapter/include/rptadv_jitter_adapter.h rust/resolver-adapter/include/rptadv_resolver_adapter.h rust/asterisk/include/rptadv_asterisk_adapter.h rust/product/include/rptadv_product.h rust/control-abi/include/rptadv_control_adapter.h rust/control-asterisk-adapter/include/rptadv_control_asterisk_adapter.h rust/control-standalone-adapter/include/rptadv_control_standalone_adapter.h rust/file-adapter/include/rptadv_file_adapter.h rust/speech-adapter/include/rptadv_speech_adapter.h rust/media-support/include/rptadv_media_types.h
+HEADERS := rust/jitter-adapter/include/rptadv_jitter_adapter.h rust/resolver-adapter/include/rptadv_resolver_adapter.h rust/product/include/rptadv_product.h rust/control-abi/include/rptadv_control_adapter.h rust/control-standalone-adapter/include/rptadv_control_standalone_adapter.h rust/file-adapter/include/rptadv_file_adapter.h rust/speech-adapter/include/rptadv_speech_adapter.h rust/media-support/include/rptadv_media_types.h
 CPPFLAGS += $(addprefix -I,$(dir $(HEADERS)))
 CPPFLAGS += -I$(or $(RPTADV_CODEC_INCLUDE),/usr/include/rptadv-codec)
 HEADERS += rust/gpiod-adapter/include/rptadv_gpiod_adapter.h
 HEADERS += rust/hwmon-adapter/include/rptadv_hwmon_adapter.h
-LOADER := module/app_rpt_advanced_loader.c
-ADAPTERS := control_asterisk
 MEDIA_ADAPTERS := file speech
 STANDALONE_ADAPTERS := control_standalone resolver jitter
 SITE_ADAPTERS := gpiod hwmon
-LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.1,$(ADAPTERS)))
 MEDIA_LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.2,$(MEDIA_ADAPTERS)))
-LIBRARIES += build/librptadv_asterisk_adapter.so.2 $(MEDIA_LIBRARIES) build/librptadv_product.so.3
-STANDALONE_LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.1,$(STANDALONE_ADAPTERS))) build/librptadv_sip_adapter.so.2
+LIBRARIES := $(MEDIA_LIBRARIES) build/librptadv_product.so.3
+STANDALONE_LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.1,$(STANDALONE_ADAPTERS)))
 SITE_LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.1,$(SITE_ADAPTERS)))
-INSTALL_LIBRARIES := $(LIBRARIES) $(STANDALONE_LIBRARIES) $(SITE_LIBRARIES)
 RUST_OUTPUT := $(abspath $(CARGO_TARGET_DIR))/release
+SHIPPED_RUST_PACKAGES := rpt-advanced-standalone rpt-advanced-cli rptadv-product \
+	$(addprefix rptadv-,$(addsuffix -adapter,$(subst _,-,$(MEDIA_ADAPTERS) $(STANDALONE_ADAPTERS) $(SITE_ADAPTERS))))
+RUST_BUILD_SELECTION = $(addprefix -p ,$(SHIPPED_RUST_PACKAGES))
 TEST_ENV = LIBRARY_PATH="$(RUST_OUTPUT):$$LIBRARY_PATH" LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH" RPT_ADVANCED_LIBDIR="$(CURDIR)/build"
 NATIVE_REVIEW_TEST := tests/managed_station_fixture/run_reviews.py
-NATIVE_REVIEW_SPEECH := tests/managed_station_fixture/terminal_speech_worker.py
+NATIVE_REVIEW_SPEECH := tests/managed_station_fixture/terminal_speech_worker.py tests/managed_station_fixture/terminal_station.py
 NATIVE_REVIEW_SERIAL := tests/managed_station_fixture/sa818_peer.py
+FILE_FD_FIXTURE := rust/media-support/tests/fixtures/read_only_fd.c
+MANAGED_PHONE_SUITE := tests/run_phone_managed_suite.py
 MANUALS := README.md QUALITY.md AGENTS.md WISHLIST.md COPYING $(wildcard doc/*.md doc/architecture/*.md doc/architecture/decisions/*.md)
-DIST_FILES := Makefile COPYING AGENTS.md Doxyfile .clang-format .gitignore .github/dependencies.json Cargo.toml Cargo.lock rust-toolchain.toml rust $(LOADER) $(wildcard tests/*.py) tests/radio_fixture.c tests/asterisk_station_fixture.c tests/test_loader.c tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c examples doc debian messages README.md QUALITY.md WISHLIST.md
+DIST_FILES := Makefile COPYING AGENTS.md Doxyfile .clang-format .gitignore .github/dependencies.json Cargo.toml Cargo.lock rust-toolchain.toml rust $(wildcard tests/*.py) tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c examples doc debian README.md QUALITY.md WISHLIST.md
 DIST_FILES += tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
 DIST_FILES += tests/managed_station_fixture/audio.c tests/managed_station_fixture/gpio.c \
 	$(NATIVE_REVIEW_SERIAL) $(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH)
-DIST_FILES += repeater-management.schema.json
+DIST_FILES += repeater-management.schema.json tests/run_signed_phone_fixture_inside.sh
+DIST_FILES += tests/run_signed_managed_fixture_inside.sh
 
-.PHONY: all rust-build standalone-build standalone-check standalone-install artifacts quality lint static-analysis docs dependency-boundary product-surface product-abi-check rust-quality rust-check rust-coverage loader-check loader-coverage check coverage install install-check integration dist distcheck platform-verify ci clean
-.PHONY: coverage-install-check coverage-integration sip-adapter-check integration-asterisk integration-standalone
-INTEGRATION_JOBS ?= 1
-# The small loader must reflect directory overrides even when Rust DSOs are unchanged.
-.PHONY: build/app_rpt_advanced.so
+.PHONY: all rust-build standalone-build standalone-check standalone-install artifacts quality lint static-analysis docs dependency-boundary product-surface product-abi-check rust-quality rust-check rust-coverage check coverage install install-check integration dist distcheck platform-verify ci clean
+.PHONY: coverage-install-check coverage-integration integration-standalone
 .PHONY: install-jitter-development jitter-ring-check radio-interlock-check
 .PHONY: install-site-development
 .PHONY: site-gpio-check site-hwmon-check sherpa-build sherpa-check install-sherpa
-all: build/app_rpt_advanced.so
+all: rust-build
 
 build:
 	mkdir -p $@
 
 # Cargo owns incremental dependency tracking; Make never enumerates Rust source files.
 rust-build: sherpa-build | build
-	$(CARGO) build --locked --release --workspace
-	@set -e; for name in $(ADAPTERS) $(STANDALONE_ADAPTERS) $(SITE_ADAPTERS); do \
+	$(CARGO) build --locked --release $(RUST_BUILD_SELECTION)
+	@set -e; for name in $(STANDALONE_ADAPTERS) $(SITE_ADAPTERS); do \
 		install -p -m 0755 "$(RUST_OUTPUT)/librptadv_$${name}_adapter.so" "build/librptadv_$${name}_adapter.so.1"; \
 	done
-	@set -e; for name in asterisk $(MEDIA_ADAPTERS); do \
+	@set -e; for name in $(MEDIA_ADAPTERS); do \
 		install -p -m 0755 "$(RUST_OUTPUT)/librptadv_$${name}_adapter.so" "build/librptadv_$${name}_adapter.so.2"; \
 	done
-	install -p -m 0755 "$(RUST_OUTPUT)/librptadv_sip_adapter.so" "build/librptadv_sip_adapter.so.2"
 	install -p -m 0755 "$(RUST_OUTPUT)/librptadv_product.so" "build/librptadv_product.so.3"
 	install -p -m 0755 "$(RUST_OUTPUT)/rpt-advanced" "build/rpt-advanced"
 
@@ -90,23 +87,10 @@ install-sherpa: sherpa-build
 	cp -a build/espeak-ng-data "$(DESTDIR)$(libdir)/sherpa/"
 	install -m 0644 build/amy-low/* "$(DESTDIR)$(prefix)/share/rpt-advanced/voices/amy-low/"
 
-standalone-build: sherpa-build | build
-	$(CARGO) build --locked --release -p rpt-advanced-standalone -p rptadv-product -p rpt-advanced-cli \
-		-p rptadv-file-adapter -p rptadv-speech-adapter -p rptadv-control-standalone-adapter -p rptadv-resolver-adapter -p rptadv-jitter-adapter -p rptadv-sip-adapter -p rptadv-gpiod-adapter -p rptadv-hwmon-adapter
-	install -p -m 0755 "$(RUST_OUTPUT)/librptadv_sip_adapter.so" "build/librptadv_sip_adapter.so.2"
-	install -p -m 0755 "$(RUST_OUTPUT)/librptadv_product.so" "build/librptadv_product.so.3"
-	install -p -m 0755 "$(RUST_OUTPUT)/rpt-advanced" "build/rpt-advanced"
-	@set -e; for name in $(STANDALONE_ADAPTERS) $(SITE_ADAPTERS); do \
-		install -p -m 0755 "$(RUST_OUTPUT)/librptadv_$${name}_adapter.so" \
-			"build/librptadv_$${name}_adapter.so.1"; \
-		done
-	@set -e; for name in $(MEDIA_ADAPTERS); do \
-		install -p -m 0755 "$(RUST_OUTPUT)/librptadv_$${name}_adapter.so" \
-			"build/librptadv_$${name}_adapter.so.2"; \
-		done
+standalone-build: rust-build
 
 standalone-check: standalone-build sherpa-check
-	$(TEST_ENV) $(CARGO) test --locked -p rpt-advanced-standalone
+	$(TEST_ENV) python3 $(MANAGED_PHONE_SUITE) native "$(CARGO)" --locked -p rpt-advanced-standalone
 	$(MAKE) -o rust-build jitter-ring-check
 	python3 tests/test_standalone_service.py
 	python3 tests/test_package_combinations.py
@@ -114,14 +98,8 @@ standalone-check: standalone-build sherpa-check
 $(LIBRARIES) $(STANDALONE_LIBRARIES) $(SITE_LIBRARIES): rust-build
 	@test -f $@
 
-build/app_rpt_advanced.so: $(LOADER) $(HEADERS) $(LIBRARIES)
-	# Keep the capability validation's real libc comparison visible to the linker.
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(MODULE_FLAGS) -fno-builtin-memcmp -fPIC -shared $< $(LDFLAGS) \
-		-Lbuild -Wl,--enable-new-dtags,-rpath,'$(LOADER_RUNPATH)' \
-		$(addprefix -l:,$(notdir $(LIBRARIES))) -o $@
-
 artifacts: all product-abi-check
-	python3 tests/test_rust_product_surface.py --artifacts build --asteriskmoddir "$(asteriskmoddir)" --libdir "$(libdir)"
+	python3 tests/test_rust_product_surface.py --artifacts build
 	python3 tests/test_rust_product_surface.py --package debian/control
 
 product-surface:
@@ -133,16 +111,13 @@ dependency-boundary:
 lint:
 	$(CARGO) fmt --all -- --check
 	$(CARGO) fmt --manifest-path rust/sherpa-speech/Cargo.toml -- --check
-	clang-format --dry-run --Werror $(LOADER) $(HEADERS) tests/radio_fixture.c tests/asterisk_station_fixture.c tests/test_loader.c tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c
-	clang-format --dry-run --Werror tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
+	clang-format --dry-run --Werror $(HEADERS) tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c
+	clang-format --dry-run --Werror tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c $(FILE_FD_FIXTURE)
 	ruff check tests/*.py $(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH) $(NATIVE_REVIEW_SERIAL)
 	ruff format --check tests/*.py $(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH) $(NATIVE_REVIEW_SERIAL)
 
 static-analysis: dependency-boundary product-surface
-	# AST_MODULE_INFO is external declaration machinery, not a callable API.
-	cppcheck --check-level=exhaustive --enable=warning,style,performance,portability --error-exitcode=1 --std=c11 $(CPPFLAGS) '-DAST_MODULE_INFO(key,flags,description,...)=;' $(LOADER)
-	clang-tidy $(LOADER) --warnings-as-errors='*' -- $(CPPFLAGS) $(MODULE_FLAGS) -fblocks
-	cppcheck --check-level=exhaustive --enable=warning,style,performance,portability --error-exitcode=1 --std=c11 tests/test_radio_interlock.c tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
+	cppcheck --check-level=exhaustive --enable=warning,style,performance,portability --error-exitcode=1 --std=c11 tests/test_radio_interlock.c tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c $(FILE_FD_FIXTURE)
 	$(TEST_ENV) $(CARGO) clippy --locked --workspace --all-targets -- -D warnings
 
 rust-quality:
@@ -157,8 +132,8 @@ docs: | build
 
 quality: lint static-analysis docs
 
-check: rust-build sherpa-check loader-check jitter-ring-check radio-interlock-check site-gpio-check site-hwmon-check
-	$(TEST_ENV) $(CARGO) test --locked --workspace
+check: rust-build sherpa-check jitter-ring-check radio-interlock-check site-gpio-check site-hwmon-check file-fd-check
+	$(TEST_ENV) python3 $(MANAGED_PHONE_SUITE) native "$(CARGO)" --locked --workspace
 
 rust-check: rust-quality check
 
@@ -173,16 +148,19 @@ rust-coverage: | build
 		eval "$$($(CARGO) llvm-cov show-env --branch --export-prefix)"; \
 		$(CARGO) llvm-cov clean --workspace; \
 		export RPT_ADVANCED_LIBDIR="$(CURDIR)/build"; \
-		$(MAKE) CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" all; \
+		$(MAKE) CARGO_TARGET_DIR="$$CARGO_TARGET_DIR" RUST_BUILD_SELECTION=--workspace all; \
 		export LIBRARY_PATH="$$CARGO_TARGET_DIR/release:$$LIBRARY_PATH"; \
 		export LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH"; \
 		integration_status=0; \
-		$(CARGO) test --locked --release --workspace --all-targets --no-fail-fast || integration_status=$$?; \
-		reviewer=$$(PYTHONPATH=tests/managed_station_fixture python3 -B -c \
-			'import sys; from run_reviews import cargo_reviewer; print(cargo_reviewer(sys.argv[1], release=True, workspace=True))' \
+		python3 $(MANAGED_PHONE_SUITE) coverage "$(CARGO)" --locked --release --workspace --all-targets --no-fail-fast || integration_status=$$?; \
+		reviewers=$$(PYTHONPATH=tests/managed_station_fixture python3 -B -c \
+			'import sys; from run_reviews import coverage_reviewers; print(*coverage_reviewers(sys.argv[1]), sep="\n")' \
 			"$(CARGO)") || integration_status=$$?; \
+		reviewer=$$(printf '%s\n' "$$reviewers" | sed -n '1p'); \
+		export RPTADV_COVERAGE_PEER_REVIEWER=$$(printf '%s\n' "$$reviewers" | sed -n '2p'); \
+		export RPTADV_COVERAGE_STANDALONE_REVIEWER=$$(printf '%s\n' "$$reviewers" | sed -n '3p'); \
 		if [ -n "$$reviewer" ]; then \
-			printf 'Pinned workspace coverage reviewer: '; sha256sum "$$reviewer"; \
+			printf 'Pinned workspace coverage reviewers: '; sha256sum "$$reviewer" "$$RPTADV_COVERAGE_PEER_REVIEWER" "$$RPTADV_COVERAGE_STANDALONE_REVIEWER"; \
 		fi; \
 		if [ -n "$${RPTADV_TURN_COVERAGE_RUNNER:-}" ]; then \
 			python3 rust/peer-support/tests/fixtures/run-webrtc-turn.py \
@@ -210,20 +188,21 @@ rust-coverage: | build
 		exit "$$integration_status"
 	python3 tests/test_rust_product_surface.py --coverage build/coverage/rust.json
 
-build/loader-coverage.o: $(LOADER) $(HEADERS) | build
-	$(CC) $(CPPFLAGS) $(MODULE_FLAGS) -O0 -g --coverage -c $< -o $@
-
-build/test_loader.o: tests/test_loader.c $(HEADERS) | build
-	$(CC) $(CPPFLAGS) $(MODULE_FLAGS) -O0 -g -c $< -o $@
-
-build/test_loader: build/test_loader.o build/loader-coverage.o
-	$(CC) $^ --coverage -o $@
-
 build/test_product_abi: tests/test_product_abi.c rust/product/include/rptadv_product.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $< -ldl -o $@
 
 product-abi-check: build/test_product_abi build/librptadv_product.so.3
 	./build/test_product_abi "$(CURDIR)/build/librptadv_product.so.3"
+
+.PHONY: file-fd-check
+build/test_file_fd: $(FILE_FD_FIXTURE) rust/file-adapter/include/rptadv_file_adapter.h rust/media-support/include/rptadv_media_types.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG $< -ldl -o $@
+
+# The absolute test binary doubles as the decoder. A missing FD export is fatal.
+file-fd-check: build/test_file_fd build/librptadv_file_adapter.so.2
+	@set -e; work=$$(mktemp -d "$(CURDIR)/build/file-fd.XXXXXX"); \
+		trap 'rm -rf -- "$$work"' EXIT HUP INT TERM; \
+		cd "$$work"; "$(CURDIR)/$<" "$(CURDIR)/build/librptadv_file_adapter.so.2"
 
 build/test_jitter_ring: tests/test_jitter_ring.c $(HEADERS) build/librptadv_jitter_adapter.so.1 | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG $< \
@@ -251,21 +230,7 @@ build/test_site_hwmon_abi: tests/test_site_hwmon_abi.c rust/hwmon-adapter/includ
 site-hwmon-check: build/test_site_hwmon_abi build/librptadv_hwmon_adapter.so.1
 	./build/test_site_hwmon_abi "$(CURDIR)/build/librptadv_hwmon_adapter.so.1"
 
-sip-adapter-check: build/librptadv_sip_adapter.so.2
-	@set -e; for fixture in registration calls outgoing; do \
-		$(TEST_ENV) PYTHONDONTWRITEBYTECODE=1 python3 -u "tests/test_sip_$$fixture.py" "$(abspath $<)"; \
-	done
-
-loader-check: build/test_loader
-	./build/test_loader
-
-loader-coverage: loader-check
-	mkdir -p build/coverage
-	gcovr --root . build --filter 'module/app_rpt_advanced_loader\.c$$' \
-		--fail-under-line 100 --fail-under-branch 100 --xml-pretty \
-		-o build/coverage/loader.xml --print-summary
-
-coverage: rust-coverage loader-coverage
+coverage: rust-coverage
 
 install-jitter-development:
 	install -d $(DESTDIR)$(libdir) $(DESTDIR)$(prefix)/lib/$(multiarch)/pkgconfig
@@ -282,38 +247,9 @@ install-site-development:
 			"$(DESTDIR)$(prefix)/include/rpt_advanced/$$name/rptadv_$${name}_adapter.h"; \
 	done
 
-install: all install-jitter-development install-site-development install-sip-development install-sherpa
-	install -d $(DESTDIR)$(asteriskmoddir) $(DESTDIR)$(libdir) $(DESTDIR)$(prefix)/include
-	install -D -m 0755 $(RUST_OUTPUT)/rpt-advanced $(DESTDIR)$(prefix)/bin/rpt-advanced
-	install -D -m 0755 $(RUST_OUTPUT)/rpt-advanced-cli $(DESTDIR)$(prefix)/bin/rpt-advanced-cli
-	install -m 0755 build/app_rpt_advanced.so $(DESTDIR)$(asteriskmoddir)/
-	install -m 0755 $(INSTALL_LIBRARIES) $(DESTDIR)$(libdir)/
-	ln -sfn librptadv_resolver_adapter.so.1 $(DESTDIR)$(libdir)/librptadv_resolver_adapter.so
-	install -D -m 0644 rust/resolver-adapter/include/rptadv_resolver_adapter.h $(DESTDIR)$(prefix)/include/rpt_advanced/resolver/rptadv_resolver_adapter.h
-	ln -sfn librptadv_product.so.3 $(DESTDIR)$(libdir)/librptadv_product.so
-	ln -sfn librptadv_file_adapter.so.2 $(DESTDIR)$(libdir)/librptadv_file_adapter.so
-	ln -sfn librptadv_speech_adapter.so.2 $(DESTDIR)$(libdir)/librptadv_speech_adapter.so
-	ln -sfn librptadv_control_asterisk_adapter.so.1 $(DESTDIR)$(libdir)/librptadv_control_asterisk_adapter.so
-	ln -sfn librptadv_control_standalone_adapter.so.1 $(DESTDIR)$(libdir)/librptadv_control_standalone_adapter.so
-	install -m 0644 rust/product/include/rptadv_product.h rust/control-abi/include/rptadv_control_adapter.h rust/control-asterisk-adapter/include/rptadv_control_asterisk_adapter.h rust/control-standalone-adapter/include/rptadv_control_standalone_adapter.h $(DESTDIR)$(prefix)/include/
-	install -D -m 0644 rust/file-adapter/include/rptadv_file_adapter.h $(DESTDIR)$(prefix)/include/rpt_advanced/file/rptadv_file_adapter.h
-	install -D -m 0644 rust/media-support/include/rptadv_media_types.h $(DESTDIR)$(prefix)/include/rpt_advanced/file/rptadv_media_types.h
-	install -D -m 0644 rust/speech-adapter/include/rptadv_speech_adapter.h $(DESTDIR)$(prefix)/include/rpt_advanced/speech/rptadv_speech_adapter.h
-	install -D -m 0644 rust/media-support/include/rptadv_media_types.h $(DESTDIR)$(prefix)/include/rpt_advanced/speech/rptadv_media_types.h
-	@set -e; for file in $(MANUALS); do \
-		install -D -m 0644 "$$file" "$(DESTDIR)$(docdir)/$$file"; \
-	done
-	install -D -m 0644 COPYING $(DESTDIR)$(docdir)/copyright
-	install -D -m 0644 examples/rpt_advanced.service.json $(DESTDIR)$(docdir)/examples/rpt_advanced.service.json
-	install -D -m 0644 messages/en-US.ftl $(DESTDIR)$(prefix)/share/asterisk/rpt_advanced/messages/en-US.ftl
-	install -D -m 0644 messages/en-US.ftl $(DESTDIR)$(prefix)/share/rpt-advanced/messages/en-US.ftl
+install: standalone-install
 
-.PHONY: install-sip-development
-install-sip-development:
-	install -d -m 0755 "$(DESTDIR)$(prefix)/include/rpt_advanced/sip"
-	install -m 0644 rust/sip-adapter/include/rptadv_sip_adapter.h "$(DESTDIR)$(prefix)/include/rpt_advanced/sip/"
-
-standalone-install: standalone-build install-jitter-development install-site-development install-sip-development install-sherpa
+standalone-install: standalone-build install-jitter-development install-site-development install-sherpa
 	install -d $(DESTDIR)$(prefix)/bin $(DESTDIR)$(libdir) $(DESTDIR)$(prefix)/include
 	install -m 0755 $(RUST_OUTPUT)/rpt-advanced $(DESTDIR)$(prefix)/bin/rpt-advanced
 	install -m 0755 $(RUST_OUTPUT)/rpt-advanced-cli $(DESTDIR)$(prefix)/bin/rpt-advanced-cli
@@ -337,7 +273,6 @@ standalone-install: standalone-build install-jitter-development install-site-dev
 	done
 	install -D -m 0644 COPYING $(DESTDIR)$(docdir)/copyright
 	install -D -m 0644 examples/rpt_advanced.service.json $(DESTDIR)$(docdir)/examples/rpt_advanced.service.json
-	install -D -m 0644 messages/en-US.ftl $(DESTDIR)$(prefix)/share/rpt-advanced/messages/en-US.ftl
 
 install-check: artifacts
 
@@ -348,39 +283,17 @@ coverage-install-check: all product-abi-check
 install-check coverage-install-check:
 	rm -rf -- $(CURDIR)/build/stage
 	$(MAKE) -o rust-build DESTDIR=$(CURDIR)/build/stage prefix=/usr install
-	python3 tests/test_rust_product_surface.py --stage build/stage --multiarch $(multiarch) --asteriskmoddir "$(asteriskmoddir)"
+	python3 tests/test_rust_product_surface.py --stage build/stage --multiarch $(multiarch)
 	python3 tests/test_standalone_service.py
 	python3 tests/test_package_combinations.py
 
-build/chan_rpt_fixture.so: tests/radio_fixture.c rust/product/include/rptadv_product.h | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(MODULE_FLAGS) -fPIC -shared $< $(LDFLAGS) -pthread -lm -o $@
-
-build/asterisk-fixture/libusbradioplus_asterisk.so.1: tests/asterisk_station_fixture.c | build
-	mkdir -p "$(@D)"
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror -fPIC -shared $< \
-		$(shell pkg-config --cflags --libs usbradioplus_product) $(LDFLAGS) -Wl,-soname,libusbradioplus_asterisk.so.1 -o $@
-
 # Test hosts must select the same source-built private adapters they exercise.
-integration coverage-integration platform-verify: export RPT_ADVANCED_LIBDIR = $(CURDIR)/build
+integration coverage-integration platform-verify platform-release-verify: export RPT_ADVANCED_LIBDIR = $(CURDIR)/build
 
 integration: install-check
 coverage-integration: coverage-install-check
-integration coverage-integration: build/chan_rpt_fixture.so build/asterisk-fixture/libusbradioplus_asterisk.so.1 site-gpio-check site-hwmon-check sip-adapter-check
-	install -m 0755 build/chan_rpt_fixture.so build/stage$(asteriskmoddir)/
-	$(MAKE) --jobs=$(INTEGRATION_JOBS) --keep-going \
-		RPT_TEST_MODULE_DIR="$(CURDIR)/build/stage$(asteriskmoddir)" \
-		REVIEW_PROFILE="$(if $(filter coverage-integration,$@),--release)" \
-		integration-asterisk integration-standalone
-
-# Keep the Asterisk fixtures serial; the standalone reviewer owns its own
-# temporary workspace, providers, and child processes.
-integration-asterisk: export RPT_TEST_MODULE_DIR := $(RPT_TEST_MODULE_DIR)
-integration-asterisk:
-	@status=0; \
-		python3 tests/test_rust_asterisk_lifecycle.py || status=$$?; \
-		python3 tests/test_asterisk_integration.py || status=$$?; \
-		python3 tests/test_link_integration.py || status=$$?; \
-		exit "$$status"
+integration coverage-integration: site-gpio-check site-hwmon-check
+	$(MAKE) REVIEW_PROFILE="$(if $(filter coverage-integration,$@),--release)" integration-standalone
 
 integration-standalone:
 	$(TEST_ENV) CC="$(CC)" RPTADV_TEST_OPERATOR_CLI="$(RUST_OUTPUT)/rpt-advanced-cli" \
@@ -400,8 +313,12 @@ distcheck: dist
 			$(MAKE) -C "$$stage/$(DIST_NAME)" CARGO_TARGET_DIR="$(abspath $(CARGO_TARGET_DIR))" all install-check product-surface
 
 platform-verify: check install-check integration distcheck
+# Opt-in hosted AMD64: coverage owns the complete Rust and managed-review suite.
+# Keep the optimized artifact and standalone native checks that it cannot replace.
+.PHONY: platform-release-verify
+platform-release-verify: sherpa-check jitter-ring-check radio-interlock-check site-gpio-check site-hwmon-check install-check distcheck file-fd-check
 
-ci: quality platform-verify
+ci: quality $(if $(filter x86_64-linux-gnu,$(multiarch)),platform-release-verify,platform-verify)
 	@if [ "$(multiarch)" = x86_64-linux-gnu ]; then $(MAKE) coverage; fi
 
 clean:

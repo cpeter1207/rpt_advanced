@@ -4,15 +4,8 @@ Use Debian 13 on a 64-bit Raspberry Pi (`arm64`) or Intel/AMD PC (`amd64`).
 Keep a copy of your working configuration before an upgrade. Test on a dummy
 load before placing the repeater in service.
 
-## Choose a controller
-
-- Install `rpt-advanced` to run the standalone Linux service. It does not need
-  Asterisk or ASL3.
-- Install `app-rpt-advanced` and `usbradioplus` to run the controller in
-  ASL3 Asterisk.
-
-Both choices may be installed on one node. Only one may use a given radio at
-a time. Stop the other service before starting it.
+Install `rpt-advanced` to run the Standalone Linux service. The experimental
+Asterisk module is retired. USBRadioPlus for Asterisk remains independent.
 
 ## Install packages
 
@@ -42,18 +35,11 @@ sudo apt-get update
 sudo apt-get install rpt-advanced
 ```
 
-For Asterisk operation instead:
-
-```sh
-sudo apt-get update
-sudo apt-get install app-rpt-advanced usbradioplus
-```
-
 APT installs the required shared libraries. Do not copy library files from a
 different release over the installed files.
 
 EchoLink uses `librptadvecholink1` with its GSM, Speex, and jitter providers.
-Both controller packages install them. Set up a validated account and private
+The standalone package installs them. Set up a validated account and private
 password file before enabling it; see [EchoLink links](echolink.md).
 
 For optional site hardware, install the matching provider package:
@@ -66,8 +52,7 @@ sudo apt-get install librptadv-gpiod-adapter1 librptadv-hwmon-adapter1
 PWM fan outputs. IIO meters use the kernel's device files. Give the service
 account access only to the devices it needs. To add a provider that is not
 loaded, first set up and check the configuration with the required site items
-enabled. Then restart the standalone service, or unload and load the Asterisk
-module, to activate that provider.
+enabled. Then restart the standalone service to activate that provider.
 
 You may also download Debian packages for your architecture from a
 [release](https://github.com/cpeter1207/rpt_advanced/releases).
@@ -81,22 +66,27 @@ For standalone, include `rpt-advanced`, `librptadv-product3`, the file and speec
 adapter packages, and the standalone control, resolver, and jitter adapter
 packages. Include `librptadv-iax2-client2` and the codec-provider runtime
 packages required by that release. Packages ending in `-dev` are not needed to run the node.
-Keep the signed repository enabled for other dependencies. Both hosts use
+Keep the signed repository enabled for other dependencies. Standalone uses
 `librptadvstatus1` (at least `0.1.0~alpha1-1`) for status queries. Source
 builds require `librptadvstatus-dev` at the same minimum version.
-Both hosts use `librptadvcontrollerapi1` for resource editing and OpenAPI
+Standalone uses `librptadvcontrollerapi1` for resource editing and OpenAPI
 discovery. Use `0.1.0~alpha2-1` or later. Source builds need the matching
 `librptadvcontrollerapi-dev` package. Keep both libraries installed when
 rolling back the controller until the package manager reports that no
 installed host needs them.
 
+## Update built-in messages
+
+APT installs the US English catalog in `rpt-advanced-lang-en-us`.
+Upgrade that package to change the wording without rebuilding the controller.
+The running station keeps its messages until its next start. To roll back,
+install the previous compatible v1 language package and restart the station.
+Keep [local overrides](configuration.md#localized-built-in-messages) outside
+`/usr/share/rpt-advanced/messages/v1/`.
+
 ## Set up standalone
 
-1. Stop Asterisk if it is the provisioned station on this appliance:
-
-   ```sh
-   sudo systemctl stop asterisk
-   ```
+1. Stop any existing controller that owns this store or radio.
 
 2. For a new store, create an empty service-owned directory with mode 0700
    and record the chosen store UUID. Copy the packaged example from
@@ -162,9 +152,8 @@ Starting with standalone controller `0.1.0~alpha30-1`, APT installs
 `rpt-advanced-management` as a dependency. The management service stays
 disabled until provisioned. The new package owns `/usr/bin/rpt-advanced-store`
 and keeps the existing subcommands, including `init ROOT UUID KEY_ID`.
-Use `init` only when provisioning an empty store. For Asterisk installations
-that use local maintenance, install the management package separately.
-The appliance service targets the standalone controller.
+Use `init` only when provisioning an empty store. Current Standalone releases
+require management alpha4 or later for recovery while the API is down.
 
 Keep a verified copy of the previous boot medium, store and credentials.
 Use the SD image migration procedure on existing appliances to preserve the
@@ -302,125 +291,3 @@ traverse it. Start the two services and verify the existing authenticated
 URL and active revision. A station restart drops live links; configured
 permanent links retry. To roll back, reinstall the previous compatible
 package cohort; there is no listener mode setting.
-
-## Set up the Asterisk controller
-
-Stop standalone if it owns this store or radio. Provision the same service
-document format at `rpt_advanced.service.json` in Asterisk's configuration
-directory, usually `/etc/asterisk`. Give the Asterisk service account access
-to the protected store. The separate API service owns HTTPS for either
-controller host. Before starting Asterisk, stop the standalone station and
-provision `/run/rpt-advanced-control` with Asterisk as owner, the API group
-(`rpt-advanced-api`), and mode `2750`. Use a local tmpfiles override so the
-ownership survives reboot. The fixed socket is exclusive to one station on
-the appliance. The API service must load the matching Asterisk service
-document and server credentials. Add this API unit drop-in at
-`/etc/systemd/system/rpt-advanced-api.service.d/station-account.conf`:
-
-```ini
-[Service]
-Environment=RPT_ADVANCED_STATION_ACCOUNT=asterisk
-```
-
-This identifies the one local station account that the API verifies on
-the private socket. Without the setting, the API expects the standalone
-`rpt-advanced` account, not Asterisk. Both processes use
-`/run/rpt-advanced-control/api.sock` by default. For a separately provisioned
-runtime directory, set `RPT_ADVANCED_STATION_RUNTIME_DIRECTORY` to the same
-absolute directory for both processes. It must already exist, belong to the
-station account, and allow no group or other writes or symlinked components.
-The filename is always `api.sock`; an invalid override fails rather than
-falling back. Give Asterisk only the client trust credentials and store
-key; it does not need the HTTPS server key. The radio
-driver's own `/etc/asterisk/usbradioplus.conf` remains provider-owned.
-
-In `/etc/asterisk/modules.conf`, load the radio driver before the controller:
-
-```ini
-load = chan_usbradioplus.so
-load = app_rpt_advanced.so
-noload = app_rpt.so
-```
-
-Remove any conflicting `load` or `noload` line for those modules. Configure
-the ASL3 IAX channel and dialplan for incoming links. Packages do not edit
-`modules.conf`, `rpt.conf`, or an existing controller configuration for you.
-
-Start Asterisk and check the module:
-
-```sh
-sudo systemctl start asterisk
-sudo asterisk -rx 'module show like app_rpt_advanced'
-sudo asterisk -rx 'rpt_advanced link status 524950'
-```
-
-Replace `524950` with your node number. After editing controller settings, run:
-
-```sh
-sudo asterisk -rx 'module reload app_rpt_advanced.so'
-```
-
-Check the log and repeat the radio tests. In Asterisk, use
-`core show translation` to check loaded audio codecs if a link cannot connect.
-
-## Switch controllers
-
-Keep all working configuration files. Stop one service before starting the
-other; never let both control the same interface.
-
-Switch to standalone:
-
-```sh
-sudo systemctl disable --now asterisk
-sudo systemctl enable --now rpt-advanced
-```
-
-Switch to the configured Asterisk controller:
-
-```sh
-sudo systemctl disable --now rpt-advanced
-sudo systemctl enable --now asterisk
-```
-
-To use ASL3 `app_rpt` instead of `app_rpt_advanced`, stop Asterisk, select
-`app_rpt.so` in `modules.conf`, and disable `app_rpt_advanced.so` there.
-Keep the working `rpt.conf` and USBRadioPlus channel settings. Start Asterisk
-and test the radio before connecting links.
-
-## Remove or restore a package
-
-Stop the service before removing it:
-
-```sh
-sudo systemctl disable --now rpt-advanced
-sudo apt-get remove rpt-advanced
-```
-
-`remove` keeps configuration files. `purge` removes them. To restore a saved
-release, install its matching runtime packages with APT, restore its working
-configuration, restart the selected service, and repeat the radio checks.
-
-## Build packages from source
-
-Use released packages for normal node operation. To build, install the tools
-and development packages listed in `debian/control`. This includes
-Rust/Cargo 1.85 or later, a C compiler, `pkg-config`, `libclang-dev`,
-`libspeexdsp-dev`, and the radio and audio library development packages.
-The Asterisk package also needs matching ASL3 Asterisk development headers.
-
-Extract the source archive, enter its directory, and build standalone packages:
-
-```sh
-dpkg-buildpackage -Pstandalone -us -uc -b
-```
-
-To include the Asterisk adapter, run `dpkg-buildpackage -us -uc -b` instead.
-Install the resulting runtime packages with APT. See the
-[testing guide](testing.md) for build checks.
-
-## Typed physical radio on Asterisk
-
-Install `usbradioplus` version `0.1.0~alpha40-1` or later when an Asterisk
-port uses a typed physical radio. This optional package supplies the driver
-station binding in `libusbradioplus_asterisk.so.1`. The standalone host uses
-the station ownership operations in `libusbradioplus-product1`.

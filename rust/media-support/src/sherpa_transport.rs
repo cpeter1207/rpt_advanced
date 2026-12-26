@@ -520,7 +520,7 @@ mod tests {
     fn a_failed_worker_thread_leaves_the_session_unavailable() {
         let (sender, receiver) = mpsc::channel();
         drop(receiver);
-        let session = Session {
+        let mut session = Session {
             sender: Some(sender),
             owner: None,
             stopping: Arc::new(AtomicBool::new(false)),
@@ -530,6 +530,11 @@ mod tests {
         assert!(matches!(
             session.open(Path::new("voice.onnx"), "ready", 100, 0),
             Err(MediaError::Io)
+        ));
+        session.program = PathBuf::from(".");
+        assert!(matches!(
+            session.open(Path::new("voice.onnx"), "ready", 100, 0),
+            Err(MediaError::Unavailable)
         ));
     }
 

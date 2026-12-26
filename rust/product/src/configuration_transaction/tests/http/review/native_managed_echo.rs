@@ -1,6 +1,7 @@
 //! Managed direct EchoLink through the foreground, isolated directory and direct UDP peer.
 use super::*;
 use std::net::UdpSocket;
+use std::os::unix::fs::MetadataExt;
 
 fn local_pair() -> (UdpSocket, UdpSocket) {
     for _ in 0..32 {
@@ -160,6 +161,15 @@ pub(in super::super) fn activation(scenario: &PairedScenario<'_>) {
     let store = WorkingFiles::open(&scenario.fixture.0).unwrap();
     let status = account.replacen("/configuration/", "/status/", 1);
     let mut live_registration = true;
+    // The root fixture observes the isolated PID 1 worker as the station user cannot.
+    let proof_dir = std::path::PathBuf::from(
+        std::env::var_os("RPTADV_TEST_ECHO_WORKER_PROOF_DIR")
+            .expect("required signed EchoLink worker proof directory"),
+    );
+    let proof_directory = fs::symlink_metadata(&proof_dir).unwrap();
+    assert!(proof_directory.is_dir() && proof_directory.uid() == 0);
+    assert_eq!(proof_directory.mode() & 0o022, 0);
+    let mut previous_worker = None;
     for boot in 1..=2 {
         if boot == 2 {
             process = managed_asl::start(&document);
@@ -171,15 +181,10 @@ pub(in super::super) fn activation(scenario: &PairedScenario<'_>) {
             let account = &doc["status"]["registration"];
             account["state"] == "online" && account["registered"] == true
         });
-        let provider = fs::canonicalize(
-            std::env::var_os("RPTADV_TEST_ECHO_PROVIDER").expect("selected real EchoLink provider"),
-        )
-        .unwrap();
         let maps = fs::read_to_string(format!("/proc/{}/maps", process.0.id())).unwrap();
-        let suffix = format!(" {}", provider.display());
         assert!(
-            maps.lines().any(|line| line.ends_with(&suffix)),
-            "selected Echo provider unmapped"
+            !maps.contains("/librptadv_echolink.so"),
+            "legacy EchoLink transport is still mapped in the controller"
         );
         let outcome = operation_outcome(
             &client,
@@ -187,7 +192,66 @@ pub(in super::super) fn activation(scenario: &PairedScenario<'_>) {
             json!({"action":"connect", "mode":"transceive", "parameter":"3123456"}),
         );
         assert_eq!(outcome, "admitted");
+        if boot == 1 {
+            wait_marker(&events, "answer-pending", &mut peer);
+            let peers = format!(
+                "{}peers/?offset=0&limit=1",
+                port.replacen("/configuration/", "/status/", 1)
+            );
+            let pending = |paused: bool| {
+                assert!(live_status::wait_for(&client, &status, |doc| {
+                    let registration = &doc["status"]["registration"];
+                    registration["state"] == "online"
+                        && registration["registered"] == true
+                        && registration["permanent_links_paused"] == paused
+                }));
+                let response = client.get(&peers);
+                assert_eq!(response.code, 200);
+                assert_eq!(response.body["_embedded"]["item"], json!([]));
+                assert!(!events.join("pcm-1").exists());
+            };
+            let submit = |expected: &str, action: &str| {
+                operation(
+                    &client,
+                    json!({"submitted":true, "targets":[station],
+                    "expected_active_revision":expected, "action":{"action":action, "link_type":"echolink"}}),
+                )
+            };
+            pending(false);
+            let previous = result.body["desired_revision"].as_str().unwrap();
+            assert_ne!(previous, revision);
+            assert_eq!(submit(previous, "pause_permanent_links").code, 409);
+            pending(false);
+            // A management edit must complete while the temporary call still
+            // waits for its first answer. Restore the original state before reply.
+            for (action, paused) in [
+                ("pause_permanent_links", true),
+                ("resume_permanent_links", false),
+            ] {
+                let reply = submit(revision, action);
+                assert!((200..300).contains(&reply.code));
+                assert_eq!(reply.body["receipt"]["state"], "completed");
+                assert_eq!(
+                    reply.body["receipt"]["outcomes"],
+                    json!([{"target":station, "outcome":"admitted"}])
+                );
+                pending(paused);
+            }
+            fs::write(events.join("answer-ready"), []).unwrap();
+        }
         wait_marker(&events, &format!("pcm-{boot}"), &mut peer);
+        if boot == 1 {
+            eprintln!("ECHO_GUEST_CONTROL_OK held=1 stale=409 pause=1 resume=1 answered=1");
+        }
+        let proof_name = format!("boot-{boot}");
+        wait_marker(&proof_dir, &proof_name, &mut process);
+        let proof = proof_dir.join(proof_name);
+        let meta = fs::symlink_metadata(&proof).unwrap();
+        assert!(meta.is_file() && meta.uid() == 0);
+        assert_eq!(meta.mode() & 0o022, 0);
+        let worker: u32 = fs::read_to_string(proof).unwrap().trim().parse().unwrap();
+        assert!(worker > 1 && worker != process.0.id());
+        assert_ne!(previous_worker.replace(worker), Some(worker));
         process.signal("-TERM");
         wait_stopped(&mut process);
         if boot == 1 {

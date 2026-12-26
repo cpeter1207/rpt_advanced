@@ -5,6 +5,27 @@
 #[allow(warnings, missing_docs, clippy::all)]
 pub(crate) mod abi {
     include!(concat!(env!("OUT_DIR"), "/abi.rs"));
+
+    /// Read the size/version prefix before borrowing a complete Product v8 record.
+    ///
+    /// # Safety
+    /// A non-null input must expose the two header scalars for the callback
+    /// lifetime; an exact v2 header additionally promises a full aligned v2 record.
+    pub(crate) unsafe fn native_receive_v2<'a>(
+        prefix: *const UrpNativeReceiveMetadata,
+    ) -> Option<&'a UrpNativeReceiveMetadataV2> {
+        if prefix.is_null()
+            || unsafe {
+                std::ptr::addr_of!((*prefix).struct_size).read()
+                    != std::mem::size_of::<UrpNativeReceiveMetadataV2>() as u32
+                    || std::ptr::addr_of!((*prefix).abi_version).read()
+                        != URP_NATIVE_RECEIVE_METADATA_V2_ABI_VERSION
+            }
+        {
+            return None;
+        }
+        Some(unsafe { &*prefix.cast::<UrpNativeReceiveMetadataV2>() })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -65,6 +86,18 @@ mod fixture;
 
 #[cfg(all(test, unix))]
 mod civil_time_tests;
+
+/// Report value-free product failures away from the audio callback.
+fn log_error(message: &str) {
+    #[cfg(test)]
+    crate::fixture::error_log(3, message);
+    let message = std::ffi::CString::new(message).expect("failure text contains no NUL");
+    unsafe extern "C" {
+        fn syslog(priority: std::ffi::c_int, format: *const std::ffi::c_char, ...);
+    }
+    // SAFETY: constant format, LOG_ERR and a live NUL-terminated message.
+    unsafe { syslog(3, c"%s".as_ptr(), message.as_ptr()) };
+}
 
 /// Failure at a host-services boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

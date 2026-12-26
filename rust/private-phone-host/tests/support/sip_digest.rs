@@ -11,7 +11,7 @@ pub(crate) fn check(authorization: &str) {
 pub(crate) fn check_realm(authorization: &str, realm: &str) {
     // Use the independent UDP registrar's digest verifier before sending 200.
     let mut verifier = Command::new("python3")
-        .args(["-c", "import sys; from test_sip_registration import digest_ok; sys.exit(0 if any(digest_ok(header, 'REGISTER', ('desk', 'fixture-only'), realm=sys.argv[1]) for header in sys.stdin.read().splitlines()) else 1)", realm])
+        .args(["-c", "import sys; from sip_digest_fixture import digest_ok; sys.exit(0 if any(digest_ok(header, 'REGISTER', ('desk', 'fixture-only'), realm=sys.argv[1]) for header in sys.stdin.read().splitlines()) else 1)", realm])
         .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .stdin(Stdio::piped())

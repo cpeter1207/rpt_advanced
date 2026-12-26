@@ -94,9 +94,8 @@ pub(crate) unsafe fn while_registered(
     let (second, source) = registrar::receive_register(&server, &mut buf).unwrap();
     assert_eq!(source, from);
     digest::check(registrar::header(&second, "Authorization"));
-    server
-        .send_to(registrar::response(&second, 200, false).as_bytes(), source)
-        .unwrap();
+    let accepted = registrar::response(&second, 200, false);
+    server.send_to(accepted.as_bytes(), source).unwrap();
     wait(token, false);
     assert_eq!(unsafe { group.release.unwrap()(context, token) }, 0);
     assert_eq!(observe(), (0, 2, 7));
@@ -109,15 +108,56 @@ pub(crate) unsafe fn while_registered(
     assert_eq!(observe(), (0, 2, 7));
     let withdraw = prepare(&[]);
     assert_eq!(unsafe { group.apply.unwrap()(context, withdraw) }, 1);
-    let (last, owner) = registrar::receive_register(&server, &mut buf).unwrap();
-    assert_eq!(owner, from);
-    assert_eq!(registrar::header(&last, "Expires"), "0");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let last = loop {
+        let remaining = deadline.checked_duration_since(Instant::now()).unwrap();
+        server.set_read_timeout(Some(remaining)).unwrap();
+        let (request, owner) = registrar::receive_register(&server, &mut buf).unwrap();
+        assert_eq!(owner, from);
+        assert!(request.starts_with("REGISTER "));
+        if registrar::header(&request, "Expires") == "0" {
+            break request;
+        }
+        // A retransmission of the authenticated REGISTER can already be queued.
+        assert_eq!(
+            request, second,
+            "unexpected new registration during withdrawal"
+        );
+        server.send_to(accepted.as_bytes(), owner).unwrap();
+    };
+    assert_eq!(
+        registrar::header(&last, "Call-ID"),
+        registrar::header(&second, "Call-ID")
+    );
+    let cseq = |request: &str| {
+        let (sequence, method) = registrar::header(request, "CSeq").split_once(' ').unwrap();
+        assert_eq!(method, "REGISTER");
+        sequence.parse::<u32>().unwrap()
+    };
+    assert!(cseq(&last) > cseq(&second));
     server
-        .send_to(registrar::response(&last, 200, false).as_bytes(), owner)
+        .send_to(registrar::response(&last, 200, false).as_bytes(), from)
         .unwrap();
     wait(withdraw, false);
     assert_eq!(unsafe { group.release.unwrap()(context, withdraw) }, 0);
     assert_ne!(observe(), (0, 2, 7));
+    server.set_nonblocking(true).unwrap();
+    for _ in 0..16 {
+        match server.recv_from(&mut buf) {
+            Ok((count, owner)) => {
+                assert_eq!(owner, from);
+                let request = std::str::from_utf8(&buf[..count]).unwrap();
+                if request.starts_with("REGISTER ") {
+                    assert_eq!(request, last, "new registration after confirmed withdrawal");
+                } else {
+                    assert!(request.starts_with("OPTIONS "));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(error) => panic!("could not check drained registrar: {error}"),
+        }
+    }
+    panic!("too many packets after confirmed withdrawal");
 }
 
 /// Cancel an outbound SIP dialog after the provider reports real remote ringing.

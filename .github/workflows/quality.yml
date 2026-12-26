@@ -8,7 +8,10 @@ permissions:
 jobs:
   push-preflight:
     if: github.event_name == 'push'
-    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/preflight.yml@main
+    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/preflight.yml@bdf9960de277fe24c5b265942aa98551362e6572
   quality:
     if: github.event_name != 'push'
-    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/quality.yml@main
+    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/quality.yml@d4fac1aee91efe3c55b021f34c96fecfd3ab981d
+    with:
+      amd64_suite_in_coverage: true
+      phone_systemd_fixtures: true

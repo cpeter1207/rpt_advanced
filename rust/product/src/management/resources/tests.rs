@@ -161,19 +161,76 @@ fn resource_clock_and_cgroup_mount_resolution_preserve_meaning() {
     assert_eq!(effective_memory_limit([Some("100"), None]), None);
 }
 
+struct CounterTree(PathBuf);
+
+impl CounterTree {
+    fn new() -> Self {
+        let nonce = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
+        let path = std::env::temp_dir().join(format!("rptadv-counters-{nonce}"));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for CounterTree {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn network_samples_require_a_stable_non_loopback_interface() {
+    let tree = CounterTree::new();
+    let root = tree.0.join("net");
+    assert!(interfaces(&root).is_none());
+    fs::create_dir_all(root.join("lo")).unwrap();
+    fs::create_dir(root.join("local")).unwrap();
+    fs::write(root.join("local/flags"), "0x9\n").unwrap();
+
+    let path = root.join("eth0");
+    let device = || {
+        fs::create_dir_all(path.join("statistics")).unwrap();
+        fs::write(path.join("flags"), "0x1003\n").unwrap();
+        fs::write(path.join("ifindex"), "7\n").unwrap();
+        fs::write(path.join("statistics/rx_bytes"), "100\n").unwrap();
+        fs::write(path.join("statistics/tx_bytes"), "200\n").unwrap();
+    };
+    device();
+    let mut sampler = ResourceSampler::default();
+    let mut observe = |now| {
+        let counters = Counters {
+            network: interfaces(&root),
+            ..Counters::default()
+        };
+        let data = sample(&mut sampler, now, counters);
+        let rows = &data["network"]["interfaces"];
+        assert_eq!(rows.as_object().unwrap().len(), 1);
+        assert_eq!(rows["eth0"]["ifindex"], 7);
+        rows["eth0"].clone()
+    };
+    assert_eq!(observe(1000)["quality"], "warming");
+    fs::write(path.join("statistics/rx_bytes"), "150\n").unwrap();
+    fs::write(path.join("statistics/tx_bytes"), "300\n").unwrap();
+    let rates = observe(2000);
+    assert_eq!(rates["quality"], "valid");
+    assert_eq!(rates["rx_bps"], "400");
+    assert_eq!(rates["tx_bps"], "800");
+
+    // Keep the prior inode allocated while reusing both name and index.
+    fs::rename(&path, tree.0.join("retired")).unwrap();
+    device();
+    fs::write(path.join("statistics/rx_bytes"), "180\n").unwrap();
+    fs::write(path.join("statistics/tx_bytes"), "320\n").unwrap();
+    let replaced = observe(3000);
+    assert_eq!(replaced["quality"], "warming");
+    assert!(replaced["rx_bps"].is_null() && replaced["tx_bps"].is_null());
+    fs::remove_file(path.join("statistics/tx_bytes")).unwrap();
+    assert_eq!(observe(4000)["quality"], "unavailable");
+}
+
 #[test]
 fn service_memory_distinguishes_an_unlimited_root_from_an_unreadable_hierarchy() {
-    struct CgroupTree(PathBuf);
-    impl Drop for CgroupTree {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-
-    let nonce = rptadv_peer_support::working_files::transaction::new_identity().unwrap();
-    let path = std::env::temp_dir().join(format!("rptadv-memory-{nonce}"));
-    fs::create_dir(&path).unwrap();
-    let tree = CgroupTree(path);
+    let tree = CounterTree::new();
     let parent = tree.0.join("slice");
     let leaf = parent.join("controller");
     fs::create_dir_all(&leaf).unwrap();

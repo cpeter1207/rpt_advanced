@@ -11,6 +11,7 @@ use rpt_advanced_core::{
     audio::LinkAudioConsumer,
     config::resources::profiles::{PhoneLatencyTiming, PhoneVadSettings},
     link::PeerReply,
+    runtime::GenerationWork,
 };
 use std::sync::{
     Arc,
@@ -21,6 +22,7 @@ pub(crate) struct Radio {
     pub(super) incoming: InboundProducer,
     pub(super) outgoing: LinkAudioConsumer,
     pub(super) clock: Option<Arc<SourceClock>>,
+    pub(super) station_owner: Option<Arc<GenerationWork>>,
     pub(crate) installed: Arc<AtomicBool>,
     call: PeerReply,
     confirmed: Arc<AtomicBool>,
@@ -67,6 +69,7 @@ impl Radio {
             incoming,
             outgoing,
             clock: None,
+            station_owner: None,
             installed: Arc::new(AtomicBool::new(false)),
             call,
             confirmed,
@@ -439,12 +442,13 @@ impl Redirect {
     pub(crate) fn grant(&self) -> &PeerReply {
         &self.call
     }
-    pub(crate) fn submit(&mut self, clock: &Arc<SourceClock>) -> bool {
+    pub(crate) fn submit(&mut self, clock: &Arc<SourceClock>, owner: &Arc<GenerationWork>) -> bool {
         if !self.call.phone_media_allowed() {
             return true;
         }
         if let Some(mut candidate) = self.radio.take() {
             candidate.bind(Arc::clone(clock));
+            candidate.station_owner = Some(Arc::clone(owner));
             self.slot.lock().unwrap_or_else(|e| e.into_inner()).pending = Some(candidate);
             self.wake.notify();
         }
@@ -585,6 +589,27 @@ mod tests {
         assert_eq!(radio.take_meter_credit(), None);
         assert!(!radio.incoming.signals().output_radio_keyed(epoch));
         assert_eq!(status.next(), None);
+
+        // A graph can remain confirmed while the underlying call retires.
+        confirmed.store(true, Ordering::Release);
+        let now = now + 20_000_000;
+        let epoch = radio.begin(now);
+        reply.retire();
+        assert_eq!(
+            radio.input(
+                Input::Audio {
+                    start: 320,
+                    pcm: &[0.5; 160],
+                    born_ns: Some(now),
+                    concealed: false,
+                },
+                now,
+                epoch,
+            ),
+            Ok(160)
+        );
+        assert_eq!(radio.take_meter_credit(), None);
+        assert!(!radio.incoming.signals().output_radio_keyed(epoch));
     }
 
     #[test]

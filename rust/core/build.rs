@@ -1,6 +1,6 @@
 //! Select released functional libraries and reject incompatible installed ABIs.
 
-use std::process::Command;
+use std::{env, path::PathBuf, process::Command};
 
 fn pkg_config(args: &[&str]) -> String {
     let output = Command::new("pkg-config")
@@ -18,6 +18,25 @@ fn pkg_config(args: &[&str]) -> String {
 }
 
 fn main() {
+    // Both immutable tables come from one linked provider and its installed headers.
+    bindgen::Builder::default()
+        .header_contents(
+            "catalog.h",
+            "#include <rptadvmedia/rptadvmedia_projection.h>",
+        )
+        .allowlist_type("rptadv_(catalog|projection)_.*")
+        .allowlist_function("rptadv_media_(catalog|projection)_descriptor_v1")
+        .allowlist_var("RPTADV_(MEDIA_)?(CATALOG|PROJECTION)_.*")
+        .prepend_enum_name(false)
+        .layout_tests(false)
+        .generate_comments(false)
+        .derive_default(true)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .generate()
+        .expect("generate Fluent provider bindings")
+        .write_to_file(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("catalog.rs"))
+        .expect("write Fluent provider bindings");
+    println!("cargo:rustc-link-lib=dylib=rptadvmedia");
     pkg_config(&["--atleast-version=0.1.0~alpha4", "rptadvdtmf"]);
     assert_eq!(
         pkg_config(&["--variable=recurrence_abi_version", "rptadvschedule"]),

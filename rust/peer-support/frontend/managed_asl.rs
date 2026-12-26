@@ -43,6 +43,8 @@ struct State {
     registrar_serial: u64,
     #[cfg(test)]
     next_registrar_start: Option<fn(&mut ManagedRegistrar) -> std::io::Result<()>>,
+    #[cfg(test)]
+    registrar_fixture: Option<std::path::PathBuf>,
     published: Rows,
     callbacks: Option<abi::rptadv_asl_admission_v1>,
     pending: Option<Pending>,
@@ -77,9 +79,21 @@ impl Frontend {
             network,
         });
         let worker = shared.clone();
+        let (started, ready) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("rpt-managed-iax".into())
-            .spawn(move || run(worker))?;
+            .spawn(move || match open_transport(&worker.network) {
+                Ok(transport) => {
+                    // The synchronous caller retains ready and immediately receives.
+                    // A lost startup receiver violates that invariant: do not run.
+                    started.send(Ok(())).expect("synchronous startup receiver");
+                    run(worker, transport);
+                }
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                }
+            })?;
+        ready.recv().map_err(|_| std::io::ErrorKind::BrokenPipe)??;
         Ok(Self {
             shared,
             thread: Some(thread),
@@ -189,7 +203,6 @@ impl State {
             if input.struct_size as usize != size_of::<abi::rptadv_asl_account_v2>()
                 || input.abi_version != 2
                 || input.jitter_authored > 1
-                || (MEDIA_KIND == 2 && input.jitter_authored != 0)
                 || input.admission_changed > 1
             {
                 return None;
@@ -441,7 +454,6 @@ unsafe extern "C" fn observe(
     })
 }
 
-#[derive(Default)]
 struct Owner {
     listeners: Listeners,
     materialized: bool,
@@ -478,10 +490,25 @@ impl Shared {
         for (_, worker) in changed_workers(from, to) {
             let mut worker = worker.lock().unwrap_or_else(|e| e.into_inner());
             if worker.state() == RegistrarState::Dormant {
-                let start = ManagedRegistrar::start;
                 #[cfg(test)]
-                let start = self.lock().next_registrar_start.take().unwrap_or(start);
-                start(&mut worker).map_err(|_| ())?;
+                {
+                    let (override_start, fixture) = {
+                        let mut state = self.lock();
+                        (
+                            state.next_registrar_start.take(),
+                            state.registrar_fixture.clone(),
+                        )
+                    };
+                    if let Some(start) = override_start {
+                        start(&mut worker).map_err(|_| ())?;
+                        continue;
+                    }
+                    if let Some(path) = fixture {
+                        worker.start_fixture(path).map_err(|_| ())?;
+                        continue;
+                    }
+                }
+                worker.start().map_err(|_| ())?;
             }
         }
         Ok(())
@@ -518,7 +545,7 @@ impl Owner {
                 Ok(true)
             }
             2 if self.applied && !self.restored => {
-                self.listeners.publish(job.attempt).map_err(|_| ())?;
+                publish_transport(&mut self.listeners, job)?;
                 let mut state = shared.lock();
                 state.published = job.next.clone();
                 state.callbacks = Some(job.callbacks);
@@ -536,7 +563,7 @@ impl Owner {
                     return Ok(false);
                 }
                 if self.materialized && !self.listeners_reversed {
-                    self.listeners.reverse(job.attempt).map_err(|_| ())?;
+                    reverse_transport(&mut self.listeners, job)?;
                     self.listeners_reversed = true;
                 }
                 if self.previous.is_none() {
@@ -562,17 +589,16 @@ impl Owner {
                 Ok(true)
             }
             4 => {
-                let mut state = shared.lock();
                 if self.published {
-                    if !state.peers.drained(&job.next) {
+                    if !shared.lock().peers.drained(&job.next) {
                         return Ok(false);
                     }
-                    self.listeners.finish(job.attempt).map_err(|_| ())?;
-                    state.committed = Some(job.attempt);
+                    finish_transport(&mut self.listeners, job)?;
+                    shared.lock().committed = Some(job.attempt);
                 } else if self.materialized && !self.restored {
                     return Err(());
                 }
-                state.peers.released();
+                shared.lock().peers.released();
                 self.materialized = false;
                 self.listeners_reversed = false;
                 self.applied = false;
@@ -586,8 +612,16 @@ impl Owner {
     }
 }
 
-fn run(shared: Arc<Shared>) {
-    let mut owner = Owner::default();
+fn run(shared: Arc<Shared>, listeners: Listeners) {
+    let mut owner = Owner {
+        listeners,
+        materialized: false,
+        listeners_reversed: false,
+        applied: false,
+        published: false,
+        restored: false,
+        previous: None,
+    };
     loop {
         let (work, callbacks) = {
             let mut state = shared.lock();
@@ -612,9 +646,7 @@ fn run(shared: Arc<Shared>) {
             pending.running = false;
             pending.reply = Some((phase, result));
         }
-        if let Some(callbacks) = callbacks {
-            poll_transport(&mut owner.listeners, &shared, callbacks);
-        }
+        poll_transport(&mut owner.listeners, &shared, callbacks);
         let state = shared.lock();
         let _idle = shared.wake.wait_timeout_while(state, POLL_DELAY, |s| {
             !s.shutdown && s.pending.as_ref().is_none_or(|p| p.queued.is_none())
@@ -628,4 +660,399 @@ fn validate_rows(rows: &Rows) -> Option<()> {
     rows.values()
         .all(|row| wires.insert(row.authority.wire) && accounts.insert(row.authority.account))
         .then_some(())
+}
+
+#[cfg(test)]
+mod empty_lifecycle_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn empty_selection_can_repeat_rollback_before_finishing() {
+        unsafe extern "C" fn no_admission(
+            _: *const abi::rptadv_asl_identity_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn no_completion(_: *mut c_void, _: *mut c_void) -> i32 {
+            -1
+        }
+
+        let fixture = grouped_fixture::Fixture::start();
+        let mut host = HostServicesOwner::new(None).unwrap();
+        fixture.install(&mut host);
+        let admission = abi::rptadv_asl_admission_v1 {
+            struct_size: size_of::<abi::rptadv_asl_admission_v1>() as u32,
+            abi_version: 1,
+            authorize: Some(no_admission),
+            complete: Some(no_completion),
+        };
+        let context = host.descriptor().context;
+        let mut token = ptr::null_mut();
+        // No station or account is selected and no admissions are performed.
+        assert_eq!(
+            unsafe {
+                OPERATIONS.prepare.unwrap()(context, 0, 1, ptr::null(), 0, &admission, &mut token)
+            },
+            0
+        );
+        assert!(!token.is_null());
+        for phase in [1, 3, 3, 4] {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match unsafe { OPERATIONS.step.unwrap()(context, token, phase) } {
+                    0 => break,
+                    1 => {
+                        assert!(Instant::now() < deadline, "phase {phase} timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    other => panic!("phase {phase} returned {other}"),
+                }
+            }
+        }
+        let state = host.context.asl.as_ref().unwrap().shared.lock();
+        assert!(state.pending.is_none());
+        assert!(state.published.is_empty());
+        assert!(state.committed.is_none());
+    }
+}
+
+#[cfg(test)]
+mod alignment_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn misaligned_abi_arguments_are_rejected_before_they_are_dereferenced() {
+        unsafe extern "C" fn no_admission(
+            _: *const abi::rptadv_asl_identity_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn no_completion(_: *mut c_void, _: *mut c_void) -> i32 {
+            -1
+        }
+
+        let fixture = grouped_fixture::Fixture::start();
+        let mut host = HostServicesOwner::new(None).unwrap();
+        fixture.install(&mut host);
+        let context = host.descriptor().context;
+        let admission = abi::rptadv_asl_admission_v1 {
+            struct_size: size_of::<abi::rptadv_asl_admission_v1>() as u32,
+            abi_version: 1,
+            authorize: Some(no_admission),
+            complete: Some(no_completion),
+        };
+        // Each misaligned pointer points within its own live allocation.
+        // The ABI must reject it before reading or writing anything.
+        let bad_admission = ptr::from_ref(&admission)
+            .cast::<u8>()
+            .wrapping_add(1)
+            .cast();
+        let mut token = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                OPERATIONS.prepare.unwrap()(
+                    context,
+                    0,
+                    1,
+                    ptr::null(),
+                    0,
+                    bad_admission,
+                    &mut token,
+                )
+            },
+            -1
+        );
+        assert!(token.is_null());
+        let mut output = [usize::MAX; 2];
+        let bad_output = output.as_mut_ptr().cast::<u8>().wrapping_add(1).cast();
+        assert_eq!(
+            unsafe {
+                OPERATIONS.prepare.unwrap()(context, 0, 1, ptr::null(), 0, &admission, bad_output)
+            },
+            -1
+        );
+        assert_eq!(output, [usize::MAX; 2]);
+        let row = std::mem::MaybeUninit::<abi::rptadv_asl_account_v2>::uninit();
+        let bad_rows = row.as_ptr().cast::<u8>().wrapping_add(1).cast();
+        assert_eq!(
+            unsafe {
+                OPERATIONS.prepare.unwrap()(context, 0, 1, bad_rows, 1, &admission, &mut token)
+            },
+            -1
+        );
+        assert!(token.is_null());
+        let mut observed = [u32::MAX; 2];
+        let bad_observed = observed.as_mut_ptr().cast::<u8>().wrapping_add(1).cast();
+        assert_eq!(
+            unsafe { OPERATIONS.observe.unwrap()(context, ptr::null(), bad_observed) },
+            -1
+        );
+        assert_eq!(observed, [u32::MAX; 2]);
+
+        let state = host.context.asl.as_ref().unwrap().shared.lock();
+        assert!(state.pending.is_none());
+        assert!(state.published.is_empty());
+        assert!(state.committed.is_none());
+    }
+}
+
+#[cfg(test)]
+mod pending_phase_tests {
+    use super::*;
+    use rptadv_station_ipc::{Channel, service_uid};
+    use serde_json::json;
+    use std::{sync::mpsc, time::Instant};
+    use uuid::Uuid;
+
+    #[test]
+    fn pending_native_apply_reports_busy_until_its_exact_receipt_arrives() {
+        unsafe extern "C" fn deny(
+            _: *const abi::rptadv_asl_identity_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn complete(_: *mut c_void, _: *mut c_void) -> i32 {
+            -1
+        }
+
+        let path = std::env::temp_dir().join(format!("asl-pending-{}.sock", Uuid::new_v4()));
+        let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let (arrived, seen) = mpsc::sync_channel(1);
+        let (release, wait_release) = tokio::sync::oneshot::channel();
+        let station = Uuid::new_v4();
+        let worker = Uuid::new_v4();
+        let listener = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(8), async {
+                        let socket = tokio::net::UnixListener::from_std(socket).unwrap();
+                        let (stream, _) = socket.accept().await.unwrap();
+                        let mut pipe = Channel::<8192>::negotiate(stream, service_uid())
+                            .await
+                            .unwrap();
+                        pipe.send(&json!({"worker":worker})).await.unwrap();
+                        let prepare = pipe.receive().await.unwrap();
+                        let grant = &prepare["grant"];
+                        assert_eq!(grant["station"], json!(station));
+                        assert_eq!(prepare["op"], "prepare_group");
+                        pipe.send(&json!({"grant":grant,"state":"prepared"}))
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            pipe.receive().await.unwrap(),
+                            json!({"grant":grant,"op":"activate"})
+                        );
+                        pipe.send(&json!({"grant":grant,"state":"active","registration":"off"}))
+                            .await
+                            .unwrap();
+                        let request = pipe.receive().await.unwrap();
+                        assert_eq!(request["op"]["transition"]["phase"], "apply");
+                        assert_eq!(request["op"]["transition"]["ticket"], 1);
+                        arrived.send(()).unwrap();
+                        wait_release.await.unwrap();
+                        pipe.send(&json!({"grant":grant,"state":"applied","ticket":1}))
+                            .await
+                            .unwrap();
+                        for (phase, state) in [("publish", "published"), ("finish", "finished")] {
+                            let request = pipe.receive().await.unwrap();
+                            assert_eq!(request["grant"], *grant);
+                            assert_eq!(request["op"]["transition"]["phase"], phase);
+                            assert_eq!(request["op"]["transition"]["ticket"], 1);
+                            pipe.send(&json!({"grant":grant,"state":state,"ticket":1}))
+                                .await
+                                .unwrap();
+                        }
+                        assert_eq!(
+                            pipe.receive().await.unwrap(),
+                            json!({"grant":grant,"op":"withdraw"})
+                        );
+                        pipe.send(&json!({"grant":grant,"state":"withdrawn"}))
+                            .await
+                            .unwrap();
+                    })
+                    .await
+                    .unwrap();
+                });
+        });
+        let mut host = HostServicesOwner::new(None).unwrap();
+        let mut config = GroupConfig::new(station, grouped_fixture::sdk());
+        config.endpoint = Some((
+            path.clone(),
+            service_uid(),
+            std::process::id().try_into().unwrap(),
+        ));
+        host.install_grouped_asl(config).unwrap();
+        let local = Authority {
+            station: [1; 16],
+            account: [2; 16],
+            generation: NonZeroU64::MIN,
+            wire: NonZeroU64::new(716702).unwrap(),
+            port: NonZeroU16::new(4569).unwrap(),
+        };
+        let row = abi::rptadv_asl_account_v2 {
+            struct_size: size_of::<abi::rptadv_asl_account_v2>() as u32,
+            abi_version: 2,
+            id: identity(local),
+            jitter_min_ms: 20,
+            jitter_initial_ms: 40,
+            jitter_max_ms: 100,
+            registration_interval_s: 0,
+            registration_url: abi::rptadv_peer_bytes_v1 {
+                data: ptr::null(),
+                length: 0,
+            },
+            record_version: [0; 16],
+            registration_credential: abi::rptadv_peer_bytes_v1 {
+                data: ptr::null(),
+                length: 0,
+            },
+            admission_changed: 0,
+            jitter_authored: 0,
+        };
+        let admission = abi::rptadv_asl_admission_v1 {
+            struct_size: size_of::<abi::rptadv_asl_admission_v1>() as u32,
+            abi_version: 1,
+            authorize: Some(deny),
+            complete: Some(complete),
+        };
+        let context = host.descriptor().context;
+        let mut token = ptr::null_mut();
+        assert_eq!(
+            unsafe { OPERATIONS.prepare.unwrap()(context, 0, 1, &row, 1, &admission, &mut token) },
+            0
+        );
+        assert!(!token.is_null());
+        assert_eq!(unsafe { OPERATIONS.step.unwrap()(context, token, 1) }, 1);
+        seen.recv_timeout(Duration::from_secs(2)).unwrap();
+        // The worker has received Apply but has not responded. The actual
+        // frontend thread owns the in-flight phase, not a manufactured flag.
+        assert_eq!(unsafe { OPERATIONS.step.unwrap()(context, token, 1) }, 1);
+        {
+            let state = host.context.asl.as_ref().unwrap().shared.lock();
+            assert!(state.pending.as_ref().unwrap().running);
+            assert!(state.published.is_empty());
+        }
+        release.send(()).unwrap();
+        for phase in [1, 2, 4] {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match unsafe { OPERATIONS.step.unwrap()(context, token, phase) } {
+                    0 => break,
+                    1 => {
+                        assert!(Instant::now() < deadline);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    result => panic!("unexpected phase result {result}"),
+                }
+            }
+        }
+        {
+            let state = host.context.asl.as_ref().unwrap().shared.lock();
+            assert!(state.pending.is_none());
+            assert_eq!(state.committed, NonZeroU64::new(1));
+        }
+        assert!(host.asl_quiescent());
+        assert!(host.join_asl());
+        listener.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod queued_phase_lifecycle_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn queued_phase_is_not_replaced_before_the_worker_schedules_it() {
+        unsafe extern "C" fn no_admission(
+            _: *const abi::rptadv_asl_identity_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: abi::rptadv_peer_bytes_v1,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn no_completion(_: *mut c_void, _: *mut c_void) -> i32 {
+            -1
+        }
+
+        let fixture = grouped_fixture::Fixture::start();
+        let mut network = grouped_fixture::config();
+        network.endpoint = Some(fixture.endpoint());
+        let shared = Arc::new(Shared {
+            state: Default::default(),
+            wake: Condvar::new(),
+            network,
+        });
+        let mut host = HostServicesOwner::new(None).unwrap();
+        // The owner thread can be delayed by the scheduler after construction.
+        // Defer running it until both real frontend requests have returned.
+        host.context.asl = Some(Frontend {
+            shared: shared.clone(),
+            thread: None,
+        });
+        let context = host.descriptor().context;
+        let admission = abi::rptadv_asl_admission_v1 {
+            struct_size: size_of::<abi::rptadv_asl_admission_v1>() as u32,
+            abi_version: 1,
+            authorize: Some(no_admission),
+            complete: Some(no_completion),
+        };
+        let mut token = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                OPERATIONS.prepare.unwrap()(context, 0, 1, ptr::null(), 0, &admission, &mut token)
+            },
+            0
+        );
+        assert_eq!(unsafe { OPERATIONS.step.unwrap()(context, token, 1) }, 1);
+        assert_eq!(unsafe { OPERATIONS.step.unwrap()(context, token, 2) }, 1);
+        {
+            let state = shared.lock();
+            let pending = state.pending.as_ref().unwrap();
+            assert!(!pending.running);
+            assert_eq!(pending.queued, Some(1));
+        }
+
+        let worker = shared.clone();
+        host.context.asl.as_mut().unwrap().thread = Some(std::thread::spawn(move || {
+            let transport = open_transport(&worker.network).unwrap();
+            run(worker, transport);
+        }));
+        for phase in [1, 3, 4] {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match unsafe { OPERATIONS.step.unwrap()(context, token, phase) } {
+                    0 => break,
+                    1 => {
+                        assert!(Instant::now() < deadline, "phase {phase} timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    other => panic!("phase {phase} returned {other}"),
+                }
+            }
+        }
+        {
+            let state = shared.lock();
+            assert!(state.pending.is_none());
+            assert!(state.published.is_empty());
+            assert!(state.committed.is_none());
+        }
+        assert!(host.context.asl.as_mut().unwrap().join());
+    }
 }

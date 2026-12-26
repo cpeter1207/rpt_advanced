@@ -816,6 +816,7 @@ async fn rtp_keypad_maps_are_distinct_in_each_direction() {
         ended: true,
     };
     assert_eq!(endpoint.digit(8_000, 1_600, &[2, 0x8c, 0, 160]), Ok(next));
+    assert_eq!(endpoint.digit(8_000, 1_760, &[2, 0x8c, 0, 160]), Ok(next));
 
     for (first, second) in [
         (keypad(101, 111, 16_000), wideband),

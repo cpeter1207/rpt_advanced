@@ -1,4 +1,4 @@
-//! Direct EchoLink's share of the existing radio adoption journal.
+//! EchoLink's share of the existing radio adoption journal.
 use super::Host;
 use crate::{abi, management::native::AccountCredentials, services::HostServices};
 use rpt_advanced_core::{
@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, num::NonZeroU64, ptr};
 struct Selected {
     id: ResourceId,
     version: ResourceId,
+    proxy: Option<(ResourceId, ResourceId)>,
     label: u64,
     settings: EchoLinkSettings,
     jitter: JitterTiming,
@@ -28,8 +29,18 @@ impl Selected {
             && self.version == next.version
             && self.settings.callsign == next.settings.callsign
             && self.settings.node_number == next.settings.node_number
-            && self.settings.bind_address == next.settings.bind_address
-            && self.settings.audio_port == next.settings.audio_port
+            && self.settings.transport == next.settings.transport
+            && self.proxy == next.proxy
+            && match self.settings.transport {
+                EchoLinkTransport::Direct => {
+                    self.settings.bind_address == next.settings.bind_address
+                        && self.settings.audio_port == next.settings.audio_port
+                }
+                EchoLinkTransport::Proxy => {
+                    self.settings.proxy_host == next.settings.proxy_host
+                        && self.settings.proxy_port == next.settings.proxy_port
+                }
+            }
     }
     fn stage(
         &self,
@@ -45,12 +56,33 @@ impl Selected {
         let secret = credentials
             .get(self.id, CredentialSlot::Directory)
             .ok_or(RuntimeError::Preparation)?;
+        let (proxy_version, proxy_password) = match self.proxy {
+            Some((id, version)) => {
+                if credentials.version(id, CredentialSlot::Proxy) != Some(version) {
+                    return Err(RuntimeError::Preparation);
+                }
+                let password = credentials
+                    .get(id, CredentialSlot::Proxy)
+                    .ok_or(RuntimeError::Preparation)?;
+                (
+                    *version.uuid().as_bytes(),
+                    super::asl::span(password.expose_bytes()),
+                )
+            }
+            None => (
+                [0; 16],
+                abi::rptadv_peer_bytes_v1 {
+                    data: ptr::null(),
+                    length: 0,
+                },
+            ),
+        };
         let row = host
             .echo_provider()
             .map_err(|_| RuntimeError::Preparation)?
             .row
             .unwrap();
-        let code = crate::echo_configuration::visit_direct(
+        let code = crate::echo_configuration::visit_account(
             &self.label.to_string(),
             &self.settings,
             |config| {
@@ -67,6 +99,9 @@ impl Selected {
                     role,
                     settings: ptr::from_ref(config).cast(),
                     directory_password: super::asl::span(secret.expose_bytes()),
+                    proxy_credential_version: proxy_version,
+                    proxy_password,
+                    receive_silence_timeout_ms: self.settings.receive_silence_timeout_ms,
                 };
                 unsafe { row(host.context(), attempt.get(), &input) }
             },
@@ -128,19 +163,29 @@ impl Participant {
             let Some(profile) = port.echolink.as_ref().filter(|p| p.settings.enabled) else {
                 continue;
             };
-            if profile.settings.transport != EchoLinkTransport::Direct {
-                return Err(RuntimeError::Preparation);
-            }
             let id = profile.binding.id;
             let version = credentials
                 .version(id, CredentialSlot::Directory)
                 .ok_or(RuntimeError::Preparation)?;
             let mut settings = profile.settings.clone();
-            settings.proxy_host.clear();
-            settings.proxy_port = 0;
+            let proxy = match settings.transport {
+                EchoLinkTransport::Direct => {
+                    settings.proxy_host.clear();
+                    settings.proxy_port = 0;
+                    None
+                }
+                EchoLinkTransport::Proxy => {
+                    let proxy_id = port.echolink_proxy.ok_or(RuntimeError::Preparation)?.id;
+                    let proxy_version = credentials
+                        .version(proxy_id, CredentialSlot::Proxy)
+                        .ok_or(RuntimeError::Preparation)?;
+                    Some((proxy_id, proxy_version))
+                }
+            };
             let mut selected = Selected {
                 id,
                 version,
+                proxy,
                 settings,
                 jitter: profile.jitter.timing(),
                 label: 0,
@@ -328,6 +373,7 @@ mod tests {
     struct ProviderTrace {
         begins: Vec<(u64, u64)>,
         rows: Vec<(u64, u32, [u8; 16])>,
+        proxy_credentials: Vec<([u8; 16], usize)>,
         policies: Vec<[u32; 2]>,
         steps: Vec<(u64, u32)>,
         asl_steps: Vec<u32>,
@@ -364,6 +410,9 @@ mod tests {
             let trace = unsafe { &*context.cast::<Mutex<ProviderTrace>>() };
             let mut trace = trace.lock().unwrap_or_else(|error| error.into_inner());
             trace.rows.push((attempt, row.role, row.station_uuid));
+            trace
+                .proxy_credentials
+                .push((row.proxy_credential_version, row.proxy_password.length));
             trace
                 .policies
                 .push([settings.policy.announcement, settings.policy.telemetry]);
@@ -474,6 +523,135 @@ mod tests {
             })
             .collect();
         AccountCredentials::fixture(&rows)
+    }
+
+    #[test]
+    fn transport_change_requires_a_new_binding_for_the_same_account() {
+        let direct = configuration(false, "direct");
+        let domain = direct.runtime();
+        let (_, port) = domain
+            .protocols
+            .ports()
+            .find(|(_, port)| port.echolink.is_some())
+            .unwrap();
+        let profile = port.echolink.as_ref().unwrap();
+        let version = "dddddddd-dddd-4ddd-8ddd-dddddddddddd".parse().unwrap();
+        let old = Selected {
+            id: profile.binding.id,
+            version,
+            proxy: None,
+            label: 1,
+            settings: profile.settings.clone(),
+            jitter: profile.jitter.timing(),
+        };
+        assert!(old.same_binding(&old));
+        let mut next = old.clone();
+        next.settings.transport = EchoLinkTransport::Proxy;
+        next.proxy = Some((
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc".parse().unwrap(),
+            version,
+        ));
+        next.settings.proxy_host = "127.0.0.1".into();
+        next.settings.proxy_port = 8100;
+        assert!(!old.same_binding(&next));
+        assert!(!next.same_binding(&old));
+    }
+
+    #[test]
+    fn proxy_rotation_retires_with_the_old_secret_and_publishes_only_the_new_binding() {
+        let trace = Mutex::new(ProviderTrace::default());
+        let provider = abi::rptadv_managed_echo_provider_v2 {
+            begin: Some(begin),
+            row: Some(row),
+            step: Some(step),
+            ..echo::PROVIDER
+        };
+        let mut table = peer_table(true, true, true);
+        table.context = ptr::from_ref(&trace).cast_mut().cast();
+        table.managed_echo_provider = &provider;
+        // SAFETY: the provider, table and trace outlive every synchronous call.
+        let services = unsafe { HostServices::open(&table) }.unwrap();
+        let prepared = configuration(false, "proxy");
+        let domain = prepared.runtime();
+        let local = station::LOCAL.parse().unwrap();
+        let proxy = domain
+            .protocols
+            .port(local)
+            .unwrap()
+            .echolink_proxy
+            .unwrap()
+            .id;
+        let initial: ResourceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+        let rotated: ResourceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+        let secrets = |version, password: &[u8]| {
+            let mut rows: Vec<_> = domain
+                .protocols
+                .ports()
+                .map(|(_, port)| {
+                    (
+                        port.echolink.as_ref().unwrap().binding.id,
+                        CredentialSlot::Directory,
+                        "dddddddd-dddd-4ddd-8ddd-dddddddddddd".parse().unwrap(),
+                        b"fixture".as_slice(),
+                    )
+                })
+                .collect();
+            rows.push((proxy, CredentialSlot::Proxy, version, password));
+            AccountCredentials::fixture(&rows)
+        };
+        let prior = secrets(initial, b"first");
+        let next = secrets(rotated, b"second");
+        let id = |n| NonZeroU64::new(n).unwrap();
+        let publish = |owner: &mut Participant, attempt| {
+            for phase in [1, 2, 4] {
+                assert_eq!(owner.step(services, attempt, phase), Ok(true));
+            }
+            owner.release(attempt).unwrap();
+        };
+        let mut owner = Participant::default();
+        owner
+            .prepare(services, id(1), domain, &prior, None)
+            .unwrap();
+        publish(&mut owner, id(1));
+        let old = owner.active[&local].clone();
+        assert_eq!(old.proxy, Some((proxy, initial)));
+        let mut moved = old.clone();
+        moved.settings.proxy_host = "127.0.0.2".into();
+        assert!(!old.same_binding(&moved));
+        moved.settings.proxy_host = old.settings.proxy_host.clone();
+        moved.settings.proxy_port += 1;
+        assert!(!old.same_binding(&moved));
+        owner
+            .prepare(services, id(2), domain, &prior, Some(&prior))
+            .unwrap();
+        assert!(owner.staged.is_none());
+        assert_eq!(owner.active[&local].label, old.label);
+
+        // Retirement cannot borrow the candidate credential for the old account.
+        assert_eq!(
+            owner.prepare(services, id(3), domain, &next, Some(&next)),
+            Err(RuntimeError::Preparation)
+        );
+        assert_eq!(owner.abandon(services, id(3)), Ok(true));
+        assert_eq!(owner.active[&local].label, old.label);
+        owner
+            .prepare(services, id(4), domain, &next, Some(&prior))
+            .unwrap();
+        publish(&mut owner, id(4));
+        assert_ne!(owner.active[&local].label, old.label);
+        assert_eq!(owner.active[&local].proxy, Some((proxy, rotated)));
+        let trace = trace.lock().unwrap();
+        assert_eq!(
+            trace.proxy_credentials,
+            [
+                (*initial.uuid().as_bytes(), 5),
+                ([0; 16], 0),
+                (*initial.uuid().as_bytes(), 5),
+                (*rotated.uuid().as_bytes(), 6),
+            ]
+        );
+        assert_eq!(trace.rows[2], (4, 3, *local.uuid().as_bytes()));
+        assert_eq!(trace.rows[3], (4, 4, *local.uuid().as_bytes()));
     }
 
     #[test]

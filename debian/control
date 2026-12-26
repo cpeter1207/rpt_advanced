@@ -3,23 +3,28 @@ Section: hamradio
 Priority: optional
 Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13), cargo (>= 1.88), rustc (>= 1.88), python3, bzip2, ca-certificates, curl,
- libsofia-sip-ua-dev (>= 1.13.19),
- libclang-dev, libspeexdsp-dev, libgpiod-dev (>= 2.2), libsensors-dev, libssl-dev, pkg-config, dh-sequence-asterisk <!standalone>,
+ rpt-advanced-lang-en-us (>= 1.0.0-1) <!nocheck>, rpt-advanced-lang-en-us (<< 2~) <!nocheck>,
+ librptadv-sip-adapter-dev (>= 0.1.0~alpha1-1) <!nocheck>,
+ librptadvecholink1 (>= 0.1.0~alpha5-1) <!nocheck>,
+ libclang-dev, libspeexdsp-dev, libgpiod-dev (>= 2.2), libsensors-dev, libssl-dev, libsystemd-dev, pkg-config,
  librate-adjusting-pcm-ring3-dev (>= 3.0.0~alpha6),
  librptadv-samplerate-adapter-dev (>= 0.2.0~alpha3),
  librptadv-codec-dev (>= 0.1.0~alpha2),
- librptadv-iax2-client-dev (>= 0.1.0~alpha16),
+ librptadv-iax2-client-dev (>= 0.1.0~alpha17),
  librptadvtone-dev (>= 0.1.0~alpha1),
  librptadvmorse-dev (>= 0.1.0~alpha1-1),
  librptadvdtmf-dev (>= 0.1.0~alpha4-1),
  librptadvtemplate-dev (>= 0.1.0~alpha1-1),
  librptadvschedule-dev (>= 0.1.0~alpha3-1),
+ librptadv-audio-crosspoint-dev (>= 0.1.2),
+ librptadv-gateway-pcm-dev (>= 0.1.0~alpha4-1),
  librptadvstatus-dev (>= 0.1.0~alpha1-1),
  librptadvcontrollerapi-dev (>= 0.1.0~alpha2-1),
- libusbradioplus-product-dev (>= 0.1.0~alpha40-1),
- librptadvradio-dev (>= 0.1.0~alpha16),
+ librptadvmedia-dev (>= 0.1.0~alpha3-1),
+ libusbradioplus-product-dev (>= 0.1.0~alpha41-1),
+ librptadvradio-dev (>= 0.1.0~alpha17),
  librptadv-portaudio-alsa-adapter-dev (>= 0.2.0~alpha4),
- librptadv-gpio-adapter-dev (>= 0.1.0~alpha5),
+ librptadv-gpio-adapter-dev (>= 0.1.0~alpha6-1),
  librptadv-ffmpeg-adapter-dev (>= 0.1.0~alpha2), ffmpeg
 Standards-Version: 4.7.2
 Homepage: https://github.com/cpeter1207/rpt_advanced
@@ -30,22 +35,26 @@ Architecture: amd64 arm64
 Breaks: rpt-advanced-watchdog (<< 0.1.0~alpha4-1)
 Depends: ${misc:Depends}, ${shlibs:Depends}, adduser, python3, python3-pamela,
  rpt-advanced-cli (= ${binary:Version}),
- rpt-advanced-management (>= 0.1.0~alpha1-1),
- libsofia-sip-ua0 (>= 1.13.19),
+ rpt-advanced-management (>= 0.1.0~alpha4-1),
  rpt-advanced-api (>= 0.1.0~alpha3-1),
+ rpt-advanced-media (>= 0.1.3),
+ rpt-advanced-asl-gateway (>= 0.1.0~alpha5-1),
+ rpt-advanced-phone-gateway (>= 0.1.0~alpha3-1),
+ rpt-advanced-webrtc-gateway (>= 0.1.0~alpha4-1),
+ librptadv-gateway-pcm1 (>= 0.1.0~alpha4-1),
  librate-adjusting-pcm-ring3 (>= 3.0.0~alpha6),
  librptadv-samplerate-adapter2 (>= 0.2.0~alpha3),
  librptadv-product3 (= ${binary:Version}),
- librptadvecholink1 (>= 0.1.0~alpha3-1),
- libusbradioplus-product1 (>= 0.1.0~alpha40-1),
+ rpt-advanced-echolink-gateway (>= 0.1.0~alpha2-1),
+ libusbradioplus-product1 (>= 0.1.0~alpha41-1),
  librptadv-file-adapter2 (= ${binary:Version}),
  librptadv-speech-adapter2 (= ${binary:Version}),
  librptadv-control-standalone-adapter1 (= ${binary:Version}),
  librptadv-resolver-adapter1 (= ${binary:Version}),
  librptadv-jitter-adapter1 (= ${binary:Version}),
- librptadvradio5 (>= 0.1.0~alpha16),
+ librptadvradio5 (>= 0.1.0~alpha17),
  librptadv-portaudio-alsa-adapter2 (>= 0.2.0~alpha4),
- librptadv-gpio-adapter1 (>= 0.1.0~alpha5),
+ librptadv-gpio-adapter1 (>= 0.1.0~alpha6-1),
  librptadv-ffmpeg-adapter1 (>= 0.1.0~alpha2),
  librptadv-codec-g7111 (>= 0.1.0~alpha2),
  librptadv-codec-pcm1 (>= 0.1.0~alpha2),
@@ -57,36 +66,19 @@ Depends: ${misc:Depends}, ${shlibs:Depends}, adduser, python3, python3-pamela,
  librptadv-codec-ilbc1 (>= 0.1.0~alpha2),
  librptadv-codec-spandsp1 (>= 0.1.0~alpha2),
  librptadv-codec-dialogic1 (>= 0.1.0~alpha2),
- librptadv-iax2-client2 (>= 0.1.0~alpha16)
+ librptadv-iax2-client2 (>= 0.1.0~alpha17)
 Description: standalone Rust-owned radio controller
  Standalone controller service for configured radio nodes. It has no runtime
- dependency on Asterisk or ASL3; the deprecated Asterisk adapter is packaged
- separately as app-rpt-advanced.
-
-Package: app-rpt-advanced
-Architecture: amd64 arm64
-Breaks: rpt-advanced-watchdog (<< 0.1.0~alpha4-1)
-Depends: ${misc:Depends}, ${shlibs:Depends}, ${asterisk:Depends},
- rpt-advanced-api (>= 0.1.0~alpha3-1),
- librate-adjusting-pcm-ring3 (>= 3.0.0~alpha6),
- librptadv-samplerate-adapter2 (>= 0.2.0~alpha3),
- librptadv-product3 (= ${binary:Version}),
- librptadvecholink1 (>= 0.1.0~alpha3-1),
- librptadv-file-adapter2 (= ${binary:Version}),
- librptadv-speech-adapter2 (= ${binary:Version}),
- librptadv-control-asterisk-adapter1 (= ${binary:Version})
-Suggests: usbradioplus (>= 0.1.0~alpha40-1)
-Description: optional Asterisk adapter for the RPT Advanced controller
- Deprecated Asterisk module adapter for RadioPlusAdvanced channels. It may be
- installed independently of the standalone controller package.
+ dependency on Asterisk or ASL3.
 
 Package: librptadv-product3
 Architecture: amd64 arm64
 Multi-Arch: same
 Depends: ${misc:Depends}, ${shlibs:Depends}, libopus0,
  rpt-advanced-defaults (>= 1.0.0-1), rpt-advanced-defaults (<< 2~),
- libusbradioplus-product1 (>= 0.1.0~alpha40-1),
- librptadvradio5 (>= 0.1.0~alpha16),
+ rpt-advanced-lang-en-us (>= 1.0.0-1), rpt-advanced-lang-en-us (<< 2~),
+ libusbradioplus-product1 (>= 0.1.0~alpha41-1),
+ librptadvradio5 (>= 0.1.0~alpha17),
  librate-adjusting-pcm-ring3 (>= 3.0.0~alpha6),
  librptadv-samplerate-adapter2 (>= 0.2.0~alpha3),
  librptadvtone1 (>= 0.1.0~alpha1),
@@ -97,6 +89,7 @@ Depends: ${misc:Depends}, ${shlibs:Depends}, libopus0,
  librptadvtemplate1 (>= 0.1.0~alpha1-1),
  librptadvschedule1 (>= 0.1.0~alpha3-1),
  librptadvstatus1 (>= 0.1.0~alpha1-1),
+ librptadvmedia1 (>= 0.1.0~alpha3-1),
  librptadvcontrollerapi1 (>= 0.1.0~alpha2-1)
 Description: portable controller product for rpt_advanced
  Versioned Rust C-ABI product that owns configuration, controller policy,
@@ -106,7 +99,7 @@ Package: librptadv-product-dev
 Architecture: amd64 arm64
 Multi-Arch: same
 Depends: ${misc:Depends}, librptadv-product3 (= ${binary:Version}), librptadv-codec-dev,
- libusbradioplus-product-dev (>= 0.1.0~alpha40-1)
+ libusbradioplus-product-dev (>= 0.1.0~alpha41-1)
 Description: development files for the rpt_advanced product
  Public C header and unversioned linker name for the versioned product.
 
@@ -139,20 +132,6 @@ Multi-Arch: same
 Depends: ${misc:Depends}, librptadv-speech-adapter2 (= ${binary:Version})
 Description: development files for the rpt_advanced speech adapter
  Public C headers and unversioned linker name for the versioned speech adapter.
-
-Package: librptadv-control-asterisk-adapter1
-Architecture: amd64 arm64
-Multi-Arch: same
-Depends: ${misc:Depends}, ${shlibs:Depends}, ${asterisk:Depends}
-Description: Asterisk taskprocessor adapter for rpt_advanced
- Versioned Rust C-ABI adapter for bounded Asterisk taskprocessor execution.
-
-Package: librptadv-control-asterisk-adapter-dev
-Architecture: amd64 arm64
-Multi-Arch: same
-Depends: ${misc:Depends}, librptadv-control-asterisk-adapter1 (= ${binary:Version})
-Description: development files for the rpt_advanced control adapter
- Public C header and unversioned linker name for the versioned control adapter.
 
 Package: librptadv-control-standalone-adapter1
 Architecture: amd64 arm64

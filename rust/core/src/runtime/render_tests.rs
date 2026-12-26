@@ -2,12 +2,7 @@ use super::*;
 use crate::link::Mode;
 
 fn catalog() -> MessageCatalog {
-    MessageCatalog::from_sources(
-        "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
-        None,
-    )
-    .unwrap()
+    MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap()
 }
 
 #[test]

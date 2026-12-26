@@ -322,10 +322,11 @@ pub trait Runtime: Send + Sync + 'static {
     fn supports_speech_model_uploads(&self) -> bool {
         false
     }
-    /// Verify a draft speech model through the current native adapter without keying.
+    /// Verify the two held draft descriptors without keying.
     fn verify_speech_model(
         &self,
-        _model: &std::path::Path,
+        _model: &std::fs::File,
+        _config: &std::fs::File,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<(), Fault> {
         Err(Fault::Unavailable)
@@ -378,9 +379,21 @@ pub trait Runtime: Send + Sync + 'static {
     /// Test observation after private preparation and immediately before final inspection.
     #[cfg(test)]
     fn before_final_inspection(&self) {}
-    /// Test observation after a status request leaves the queue.
+    /// Test observation after a voice request leaves the queue or is verified.
     #[cfg(test)]
-    fn before_status_projection(&self, _: &std::sync::atomic::AtomicBool) {}
+    fn voice_request_wait(&self, _: bool, _: &std::sync::atomic::AtomicBool) {}
+    #[cfg(test)]
+    /// Test observation after durable model commit and before completing promotion.
+    fn voice_committed_wait(&self, _: &std::sync::atomic::AtomicBool) {}
+    /// Test observation before or after status projection.
+    #[cfg(test)]
+    fn status_projection_wait(
+        &self,
+        _: bool,
+        _: &std::sync::atomic::AtomicBool,
+        _: &rptadv_peer_support::https::ConnectionProof,
+    ) {
+    }
     /// Test observation after a restore is prepared and before its edit guard is reacquired.
     #[cfg(test)]
     fn before_recovery_recheck(&self) {}
@@ -664,6 +677,8 @@ impl Drop for SaveAttempt<'_> {
 }
 
 struct Backend<R> {
+    #[cfg(target_os = "linux")]
+    promotions: std::sync::OnceLock<crate::media::speech_control::Promotions>,
     access: Option<Arc<access::Access>>,
     stopping: std::sync::atomic::AtomicBool,
     save_progress: SaveProgress,
@@ -1491,7 +1506,11 @@ impl StatusProjection {
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         };
                     #[cfg(test)]
-                    backend.runtime.before_status_projection(&backend.stopping);
+                    backend.runtime.status_projection_wait(
+                        false,
+                        &backend.stopping,
+                        &req.connection,
+                    );
                     if backend.stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
@@ -1503,6 +1522,12 @@ impl StatusProjection {
                     // Coordinator::serve queues only GETs for literal status routes.
                     let route = &api.routes[rel];
                     let output = status.handle(&req, route, api, backend.boot);
+                    #[cfg(test)]
+                    backend.runtime.status_projection_wait(
+                        true,
+                        &backend.stopping,
+                        &req.connection,
+                    );
                     if backend.stopping.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
@@ -1548,7 +1573,9 @@ pub struct Coordinator<R> {
     status: Arc<status::StatusApi>,
     status_projection: StatusProjection,
     voice_requests: speech_voices::VoiceRequests,
+    #[cfg(test)]
     webrtc: Option<Mutex<webrtc_session::Signaling>>,
+    browser_gateway: Option<webrtc_session::gateway::Gateway>,
     backend: Arc<Backend<R>>,
     boot: Id,
     busy: Arc<std::sync::atomic::AtomicBool>,
@@ -1560,7 +1587,7 @@ pub struct Coordinator<R> {
 }
 #[derive(Default)]
 struct ServiceOwners {
-    webrtc: Option<Box<dyn webrtc_session::Transport>>,
+    webrtc: Option<webrtc_session::Provider>,
     access: Option<Arc<access::Access>>,
     voicemail: Option<Arc<crate::voice_storage::VoiceStore>>,
 }
@@ -1600,18 +1627,7 @@ impl<R: Runtime> Coordinator<R> {
         runtime: Arc<R>,
         inputs: Arc<ProfileInputs>,
     ) -> Result<Self, Fault> {
-        Self::for_service_with_webrtc(store, key, runtime, inputs, None)
-    }
-
-    /// Enable the signaling inventory only with a real service transport owner.
-    pub(crate) fn for_service_with_webrtc(
-        store: Arc<ManagedStore>,
-        key: KeyId,
-        runtime: Arc<R>,
-        inputs: Arc<ProfileInputs>,
-        owner: Option<Box<dyn webrtc_session::Transport>>,
-    ) -> Result<Self, Fault> {
-        Self::for_service_with_access(store, key, runtime, inputs, owner, None, None)
+        Self::for_service_with_access(store, key, runtime, inputs, None, None, None)
     }
 
     pub(crate) fn for_service_with_access(
@@ -1619,7 +1635,7 @@ impl<R: Runtime> Coordinator<R> {
         key: KeyId,
         runtime: Arc<R>,
         inputs: Arc<ProfileInputs>,
-        owner: Option<Box<dyn webrtc_session::Transport>>,
+        owner: Option<webrtc_session::Provider>,
         access: Option<Arc<access::Access>>,
         voicemail: Option<Arc<crate::voice_storage::VoiceStore>>,
     ) -> Result<Self, Fault> {
@@ -1662,11 +1678,21 @@ impl<R: Runtime> Coordinator<R> {
         )?);
         let cached = Arc::new(RwLock::new(None));
         let boot = fresh()?;
-        let webrtc = owner.map(|transport| {
-            Mutex::new(
-                webrtc_session::Signaling::new(boot, transport).with_accounts(access.clone()),
-            )
-        });
+        #[cfg(test)]
+        let mut webrtc = None;
+        let browser_gateway = match owner {
+            #[cfg(test)]
+            Some(webrtc_session::Provider::Embedded(transport)) => {
+                webrtc = Some(Mutex::new(
+                    webrtc_session::Signaling::new(boot, transport).with_accounts(access.clone()),
+                ));
+                None
+            }
+            Some(webrtc_session::Provider::Gateway(setup)) => Some(
+                webrtc_session::gateway::Gateway::start(setup, boot, api.clone(), access.clone())?,
+            ),
+            None => None,
+        };
         let initial = store
             .files
             .try_edit()
@@ -1674,6 +1700,8 @@ impl<R: Runtime> Coordinator<R> {
             .and_then(|g| operations::Ledger::read(&g, boot).ok())
             .map(Arc::new);
         let backend = Arc::new(Backend {
+            #[cfg(target_os = "linux")]
+            promotions: Default::default(),
             access: access.clone(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             save_progress: SaveProgress::default(),
@@ -1773,7 +1801,9 @@ impl<R: Runtime> Coordinator<R> {
             status,
             status_projection,
             voice_requests,
+            #[cfg(test)]
             webrtc,
+            browser_gateway,
             backend,
             boot,
             busy,
@@ -1783,6 +1813,14 @@ impl<R: Runtime> Coordinator<R> {
             send: Some(send),
             worker: Some(worker),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_voice_promotions(
+        &self,
+        promotions: crate::media::speech_control::Promotions,
+    ) {
+        assert!(self.backend.promotions.set(promotions).is_ok());
     }
 
     pub(crate) fn announcement_publisher(&self) -> AnnouncementPublisher {
@@ -1922,6 +1960,9 @@ impl<R: Runtime> Coordinator<R> {
             let saved = self.cached.read().expect("management snapshot").clone()?;
             Some((self.runtime.observed(), saved))
         });
+        #[cfg(not(test))]
+        let signaled = false;
+        #[cfg(test)]
         let signaled = self.webrtc.as_ref().is_some_and(|owner| {
             owner
                 .lock()
@@ -2094,20 +2135,34 @@ impl<R: Runtime> Coordinator<R> {
                     .expect("management snapshot")
                     .as_ref()
                     .is_some_and(|cached| params.present(route, &cached.registry));
-                self.webrtc
+                #[cfg(test)]
+                if self.browser_gateway.is_none() {
+                    let reply = self
+                        .webrtc
+                        .as_ref()
+                        .expect("routed WebRTC fixture signaling owner")
+                        .lock()
+                        .expect("WebRTC signaling owner")
+                        .request(
+                            &req,
+                            route,
+                            params,
+                            &self.api,
+                            &self.runtime.observed(),
+                            present,
+                        )
+                        .unwrap_or_else(send_error);
+                    req.respond(reply);
+                    return;
+                }
+                let gateway = self
+                    .browser_gateway
                     .as_ref()
-                    .expect("routed WebRTC signaling owner")
-                    .lock()
-                    .expect("WebRTC signaling owner")
-                    .request(
-                        &req,
-                        route,
-                        params,
-                        &self.api,
-                        &self.runtime.observed(),
-                        present,
-                    )
-                    .unwrap_or_else(send_error)
+                    .expect("registered WebRTC gateway");
+                if let Some(req) = gateway.enqueue(req, present) {
+                    worker_unavailable(req);
+                }
+                return;
             };
             req.respond(reply);
             return;
@@ -2243,6 +2298,7 @@ impl<R> Drop for Coordinator<R> {
         self.backend
             .stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        self.browser_gateway.take();
         self.voice_requests.stop();
         self.status_projection.stop();
         self.send.take();

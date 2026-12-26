@@ -644,7 +644,7 @@ mod tests {
                         )
                     };
                     let pcm = [0.25_f32; 160];
-                    let mut bytes = [0xa5u8; 160];
+                    let mut bytes = [0xa5u8; 160 * size_of::<f32>()];
                     let input = (pcm.as_ptr(), pcm.len());
                     let output = (bytes.as_mut_ptr(), bytes.len());
                     let mut encoded: abi::rptadv_codec_encode_result_v1 = std::mem::zeroed();
@@ -656,7 +656,7 @@ mod tests {
                     encoded.struct_size = result_size;
                     assert_eq!(prepare((std::ptr::null(), 1), output, &mut encoded), -1);
                     assert_eq!(prepare(input, (std::ptr::null_mut(), 1), &mut encoded), -1);
-                    // An empty buffer reaches the owner, which requires a reset before encoding.
+                    // The ABI rejects an entirely empty, unflushed operation.
                     assert_eq!(
                         prepare(
                             (std::ptr::null(), 0),
@@ -667,8 +667,12 @@ mod tests {
                     );
                     assert_eq!(encoded.encoded_bytes, usize::MAX);
                     assert_eq!(table.peer_reset_encoder.unwrap()(table.context, peer), 0);
+                    let nonfinite = [f32::NAN];
+                    assert_eq!(prepare((nonfinite.as_ptr(), 1), output, &mut encoded), -1);
+                    assert_eq!(encoded.encoded_bytes, usize::MAX);
 
-                    // The common codec's released OutputFull status does not consume PCM.
+                    // The external gateway accepts PCM; only the worker encodes PCMU.
+                    // A short output buffer must not consume PCM.
                     const OUTPUT_FULL: i32 = 2;
                     assert_eq!(
                         prepare(input, (bytes.as_mut_ptr(), bytes.len() - 1), &mut encoded),
@@ -677,11 +681,16 @@ mod tests {
                     assert_eq!(encoded.status, OUTPUT_FULL as u32);
                     assert_eq!(encoded.required_capacity, bytes.len());
                     assert_eq!((encoded.consumed_frames, encoded.encoded_bytes), (0, 0));
-                    assert_eq!(bytes, [0xa5; 160]);
+                    assert!(bytes.iter().all(|byte| *byte == 0xa5));
 
                     let output = (bytes.as_mut_ptr(), bytes.len());
                     assert_eq!(prepare(input, output, &mut encoded), 0);
                     assert_eq!(encoded.encoded_bytes, bytes.len());
+                    assert!(
+                        bytes.chunks_exact(4).all(|chunk| {
+                            f32::from_ne_bytes(chunk.try_into().unwrap()) == pcm[0]
+                        })
+                    );
                     assert_eq!(encoded.consumed_frames, pcm.len());
                     assert_eq!(encoded.source_start_frames, 0);
                     assert_eq!((encoded.source_frames, encoded.packet_frames), (160, 160));

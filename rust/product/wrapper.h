@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "include/rptadv_product.h"
-#include "../control-asterisk-adapter/include/rptadv_control_asterisk_adapter.h"
+#include "../control-abi/include/rptadv_control_adapter.h"
 #include "../file-adapter/include/rptadv_file_adapter.h"
 #include "../speech-adapter/include/rptadv_speech_adapter.h"
 #include "../gpiod-adapter/include/rptadv_gpiod_adapter.h"

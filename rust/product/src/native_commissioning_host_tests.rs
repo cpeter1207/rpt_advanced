@@ -175,7 +175,7 @@ impl Driver {
             unsafe {
                 capture.callback.unwrap()(
                     capture.context as *mut c_void,
-                    &metadata,
+                    &metadata.v1,
                     pcm.as_mut_ptr(),
                     pcm.len() as u32,
                 )
@@ -189,13 +189,13 @@ impl Driver {
         let capture = capture.as_ref().unwrap();
         let mut pcm = [0.25; 8];
         let mut metadata = fixture::receive_metadata(true, capture.next_sample, pcm.len() as u32);
-        fault(&mut metadata);
+        fault(&mut metadata.v1);
         // SAFETY: even rejected metadata is a fully initialized ABI record with a live buffer.
         assert_eq!(
             unsafe {
                 capture.callback.unwrap()(
                     capture.context as *mut c_void,
-                    &metadata,
+                    &metadata.v1,
                     pcm.as_mut_ptr(),
                     pcm.len() as u32,
                 )
@@ -2073,12 +2073,15 @@ fn commissioning_native_rejects_missing_and_oversized_callback_buffers() {
     let oversized = MAXIMUM_FRAMES as u32 + 1;
     let one = fixture::receive_metadata(false, 0, 1);
     let oversized_metadata = fixture::receive_metadata(false, 0, oversized);
+    // SAFETY: the complete record and sample are live. No context means no receiver.
+    let missing = unsafe { receive(ptr::null_mut(), &one.v1, &mut sample, 1) };
+    assert_eq!(missing, -1);
     // SAFETY: These are intentionally rejected calls. Both live records are complete,
     // and the callback must reject a missing or oversize buffer before reading PCM.
     assert_eq!(unsafe { receive(context, ptr::null(), &mut sample, 1) }, -1);
     for (metadata, pcm, frames) in [
-        (&one, ptr::null_mut(), 1),
-        (&oversized_metadata, &mut sample as *mut f32, oversized),
+        (&one.v1, ptr::null_mut(), 1),
+        (&oversized_metadata.v1, &mut sample as *mut f32, oversized),
     ] {
         driver.feed(false, [0.25; 480]);
         assert!(read(&mut host).observations.raw_peak_dbfs.is_some());

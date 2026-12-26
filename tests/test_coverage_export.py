@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from export_rust_coverage import object_commands, reconcile
-from managed_station_fixture.run_reviews import cargo_reviewer
+from managed_station_fixture.run_reviews import cargo_reviewer, coverage_reviewers
 from test_rust_product_surface import coverage, get_test_only_ranges
 
 
@@ -105,6 +105,29 @@ class CoverageReviewerTests(unittest.TestCase):
                 self.assertNotIn("--lib", command)
                 self.assertEqual(cargo_reviewer("cargo", release=False), path.resolve())
                 self.assertIn("-p", run.call_args.args[0])
+
+    def test_coverage_discovers_all_exact_reviewers_in_one_query(self):
+        names = ("rptadv_product", "rptadv_peer_support", "rpt_advanced_standalone")
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = tuple(Path(temporary) / name for name in names)
+            for path in paths:
+                path.touch()
+            artifacts = [
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": name},
+                    "profile": {"test": True},
+                    "executable": str(path),
+                }
+                for name, path in zip(names, paths, strict=True)
+            ]
+            with patch("managed_station_fixture.run_reviews.subprocess.run") as run:
+                run.return_value.stdout = "\n".join(map(json.dumps, artifacts))
+                self.assertEqual(coverage_reviewers("cargo"), paths)
+                run.assert_called_once()
+                run.return_value.stdout = json.dumps(artifacts[0])
+                with self.assertRaises(ValueError):
+                    coverage_reviewers("cargo")
 
 
 class CoverageDecisionTests(unittest.TestCase):
@@ -245,6 +268,49 @@ class CoverageDecisionTests(unittest.TestCase):
 
 
 class CoverageExportTests(unittest.TestCase):
+    def test_disk_export_preserves_every_unit_and_cross_object_metadata(self):
+        aggregate = report(1, 1, 1)
+        file_only = deepcopy(aggregate)
+        del file_only["data"][0]["functions"]
+        metadata = deepcopy(aggregate)
+        metadata["data"][0]["files"] = []
+        metadata["data"][0]["functions"][0]["name"] = 'quoted"\nname'
+        inputs = [file_only, metadata, report(1, 0, 1)]
+        expected = reconcile(aggregate, inputs)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "coverage.json"
+            stored = reconcile(aggregate, iter(inputs), path)
+            self.assertNotIsInstance(stored["data"], list)
+            self.assertEqual(list(stored["data"]), expected["data"])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), expected)
+            coverage(path)
+
+    def test_disk_export_rejects_truncated_units_and_denominator_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "coverage.json"
+            original = report(1, 1, 1)
+            path.write_text(json.dumps(original), encoding="utf-8")
+            previous = path.read_bytes()
+            changed = deepcopy(original)
+            changed["data"][0]["files"][0]["segments"][1][0] = 5
+            with self.assertRaisesRegex(ValueError, "measured line/branch keyset"):
+                reconcile(original, [changed], path)
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            reconcile(original, [original, original], path)
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            for damaged in (lines[:-1], lines + ["{}"], [*lines[:2], lines[-1]]):
+                path.write_text("".join(damaged), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    coverage(path)
+
+    def test_disk_export_still_requires_each_branch_arm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "coverage.json"
+            reconcile(report(0), [report(1, 1, 0), report(0)], path)
+            with self.assertRaisesRegex(AssertionError, "branch coverage below 100%"):
+                coverage(path)
+
     def test_every_object_retains_the_same_profile_and_filter(self):
         commands = object_commands(
             "Running `/tools/llvm-profdata merge profiles -o /run/one.profdata`\n"
@@ -283,6 +349,23 @@ class CoverageExportTests(unittest.TestCase):
         combined = reconcile(original, [first, second])
         self.assertEqual(combined["data"], first["data"] + second["data"])
         self.assertEqual(original, before)
+
+    def test_aggregate_reconciliation_does_not_copy_llvm_tables(self):
+        class SharedTable(list):
+            def __deepcopy__(self, memo):
+                raise AssertionError("unexpected copy of a read-only LLVM table")
+
+        original = report(0)
+        unit = original["data"][0]
+        source = unit["files"][0]
+        source["segments"] = SharedTable(source["segments"])
+        function = unit["functions"][0]
+        function["regions"] = SharedTable(function["regions"])
+        function["branches"] = []
+        measured = report(1, 1, 0)
+        combined = reconcile(original, [measured])
+        self.assertEqual(original["data"][0]["functions"][0]["branches"], [])
+        self.assertEqual(combined["data"], measured["data"])
 
     def test_missing_aggregate_metadata_cannot_hide_an_integration_line(self):
         original = report(0)

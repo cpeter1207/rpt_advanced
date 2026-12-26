@@ -1,6 +1,9 @@
 //! Unique SIP leases used by either product frontend.
+mod gateway;
+use crate::{Error, abi};
+#[cfg(feature = "native-fixtures")]
 use crate::{
-    Error, JitterProvider, abi,
+    JitterProvider,
     accounts::Route,
     sip::{
         call_media::Media,
@@ -8,19 +11,25 @@ use crate::{
         registration::{self, calls},
     },
 };
+#[cfg(feature = "native-fixtures")]
 use crate::{
     phone::Protocol,
     sip_provider::{Provider, Status},
 };
-use std::{collections::BTreeMap, ffi::c_void, net::SocketAddr, sync::Arc};
+pub(crate) use gateway::Admission;
+#[cfg(feature = "native-fixtures")]
+use std::{collections::BTreeMap, sync::Arc};
+use std::{ffi::c_void, net::SocketAddr};
 
 /// Actual Sofia reactor and its most recently requested registration set.
+#[cfg(feature = "native-fixtures")]
 pub struct SipPhones {
     worker: registration::Worker,
     routes: BTreeMap<String, Arc<Route>>,
     jitter: Arc<JitterProvider>,
 }
 
+#[cfg(feature = "native-fixtures")]
 impl SipPhones {
     /// Start one serial reactor for this frontend. No registrar is contacted here.
     pub fn new(provider: Arc<Provider>, jitter: Arc<JitterProvider>) -> Result<Self, Error> {
@@ -135,7 +144,9 @@ impl SipPhones {
 }
 
 /// A pending outgoing call; dropping the claim cancels just this native attempt.
+#[cfg(feature = "native-fixtures")]
 pub struct Outgoing(calls::Dial);
+#[cfg(feature = "native-fixtures")]
 impl Outgoing {
     /// A final answered call is the only successful handoff.
     pub fn poll(&mut self) -> Result<Option<PrivateCall>, Error> {
@@ -147,9 +158,11 @@ impl Outgoing {
 }
 
 /// One owned private call. Its port, account and native identities never change.
+#[cfg(feature = "native-fixtures")]
 struct SipCall {
     handle: calls::Handle,
 }
+#[cfg(feature = "native-fixtures")]
 impl SipCall {
     /// Registered controller port, explicit account UUID and opaque call token.
     pub fn identity(&self) -> (&str, &str, &str) {
@@ -284,73 +297,104 @@ impl SipCall {
 /// A product call keeps its actual protocol owner through its last callback.
 pub struct PrivateCall(Transport);
 enum Transport {
+    #[cfg(feature = "native-fixtures")]
     Sip(SipCall),
+    Gateway(Box<gateway::Call>),
+    #[cfg(feature = "native-fixtures")]
     Iax(Arc<crate::iax::Call>),
 }
 impl PrivateCall {
+    #[cfg(feature = "native-fixtures")]
     pub(crate) fn iax(call: Arc<crate::iax::Call>) -> Self {
         Self(Transport::Iax(call))
     }
     /// Registered port, account and opaque call ID.
     pub fn identity(&self) -> (&str, &str, &str) {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.identity(),
+            Transport::Gateway(c) => c.identity(),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.identity(),
         }
     }
     /// Exact registration and call generations observed by the protocol.
     pub fn generations(&self) -> (u64, u64) {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.generations(),
+            Transport::Gateway(c) => c.generations(),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.generations(),
         }
     }
     /// Transport-authenticated numeric source.
     pub fn source(&self) -> SocketAddr {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.source(),
+            Transport::Gateway(c) => c.source,
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.source(),
         }
     }
     /// Actual negotiated PCM rate.
     pub fn rate(&self) -> u32 {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.rate(),
+            Transport::Gateway(_) => 8_000,
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(_) => 8000,
         }
     }
     /// Whether the protocol has ended this call.
     pub fn live(&self) -> bool {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.live(),
+            Transport::Gateway(c) => c.live(),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.live(),
         }
     }
     /// Completed native answer. IAX transfers its peer after the provider handshake.
     pub fn established(&self) -> bool {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.established(),
+            Transport::Gateway(c) => c.established(),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.live(),
         }
     }
     /// Native event method negotiated for this dialog.
     pub fn digit_capabilities(&self) -> u32 {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.handle.shared.digit_capabilities,
+            Transport::Gateway(c) => c.digits,
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(_) => 0,
         }
     }
     /// Set the next native serial callback deadline.
     pub fn set_deadline(&self, after: u64) -> Result<(), Error> {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.set_deadline(after),
+            Transport::Gateway(c) => c.deadline(after),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.deadline(after),
         }
     }
     /// Retain the signaling decision across the product's incoming transfer.
     pub fn answer_permit(&self) -> Answer {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.answer_permit(),
+            Transport::Gateway(c) => Answer(AnswerOwner::Gateway(c.permit())),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => Answer(AnswerOwner::Iax(Arc::downgrade(c))),
         }
     }
@@ -363,7 +407,10 @@ impl PrivateCall {
         out: &mut abi::rptadv_peer_source_result_v1,
     ) -> Result<(), Error> {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => unsafe { c.read(completion, sink, out) },
+            Transport::Gateway(c) => unsafe { c.read(completion, sink, out) },
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => unsafe { c.read(completion, sink, out) },
         }
     }
@@ -376,7 +423,10 @@ impl PrivateCall {
         out: &mut abi::rptadv_codec_encode_result_v1,
     ) -> Result<i32, Error> {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.prepare(pcm, bytes, flush, out),
+            Transport::Gateway(c) => c.prepare(pcm, bytes, flush, out),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.prepare(pcm, bytes, flush, out),
         }
     }
@@ -389,28 +439,40 @@ impl PrivateCall {
         deadline: u32,
     ) -> Result<i32, Error> {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.send(bytes, frames, timestamp, deadline),
+            Transport::Gateway(c) => c.send(bytes, frames, timestamp, deadline),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.send_prepared(bytes, frames, timestamp, deadline),
         }
     }
     /// Retire the native transmit history.
     pub fn reset_encoder(&self) -> Result<(), Error> {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.reset_encoder(),
+            Transport::Gateway(c) => c.reset(),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.reset(),
         }
     }
     /// Read the actual native call clock.
     pub fn elapsed_ms(&self) -> Result<u32, Error> {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.elapsed_ms(),
+            Transport::Gateway(c) => Ok(c.elapsed()),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.elapsed(),
         }
     }
     /// Submit an explicit outgoing completed digit.
     pub fn send_digit(&self, digit: u8) -> Result<i32, Error> {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => c.send_digit(digit),
+            Transport::Gateway(c) => c.send_digit(digit),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => c.digit(digit),
         }
     }
@@ -422,7 +484,11 @@ impl PrivateCall {
         context: *mut c_void,
     ) -> Result<Registration, Error> {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Transport::Sip(c) => unsafe { c.attach(step, context) },
+            Transport::Gateway(c) => unsafe { c.attach(step, context) }
+                .map(|owner| Registration(Callback::Gateway(owner))),
+            #[cfg(feature = "native-fixtures")]
             Transport::Iax(c) => {
                 unsafe { c.attach(step, context) }.map(|r| Registration(Callback::Iax(r)))
             }
@@ -430,7 +496,10 @@ impl PrivateCall {
     }
 }
 enum AnswerOwner {
+    Gateway(std::sync::Weak<Admission>),
+    #[cfg(feature = "native-fixtures")]
     Sip(Arc<calls::Shared>),
+    #[cfg(feature = "native-fixtures")]
     Iax(std::sync::Weak<crate::iax::Call>),
 }
 /// The exact admitted native signaling owner.
@@ -439,10 +508,13 @@ impl Answer {
     /// Sofia confirms its pending INVITE here. IAX has already transferred its authenticated answered peer.
     pub fn answer(self) -> Result<(), Error> {
         match self.0 {
+            AnswerOwner::Gateway(gate) => gate.upgrade().ok_or(Error::Retired)?.accept(),
+            #[cfg(feature = "native-fixtures")]
             AnswerOwner::Sip(s) => s.answer().map_err(|_| {
                 s.end();
                 Error::Retired
             }),
+            #[cfg(feature = "native-fixtures")]
             AnswerOwner::Iax(s) => s
                 .upgrade()
                 .filter(|call| call.live())
@@ -452,7 +524,10 @@ impl Answer {
     }
 }
 enum Callback {
+    Gateway(gateway::Registration),
+    #[cfg(feature = "native-fixtures")]
     Sip(calls::Registration),
+    #[cfg(feature = "native-fixtures")]
     Iax(crate::iax::Registration),
 }
 /// Native callback lease. Drop waits for the final callback.
@@ -461,35 +536,41 @@ impl Registration {
     /// Initiate retirement on this exact serial executor.
     pub fn request_stop(&self) {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Callback::Sip(r) => r.0.stop(),
+            #[cfg(feature = "native-fixtures")]
             Callback::Iax(r) => r.stop(),
+            Callback::Gateway(r) => r.stop(),
         }
     }
     /// Notify this executor of newly available work.
     pub fn wake(&self) {
         match &self.0 {
+            #[cfg(feature = "native-fixtures")]
             Callback::Sip(r) => r.0.wake(),
+            #[cfg(feature = "native-fixtures")]
             Callback::Iax(r) => r.wake(),
+            Callback::Gateway(r) => r.wake(),
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-fixtures"))]
 #[path = "calls/active_sip_tests.rs"]
 mod active_sip_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-fixtures"))]
 #[path = "calls/source_capture_tests.rs"]
 mod source_capture;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-fixtures"))]
 #[path = "calls/active_iax_tests.rs"]
 mod active_iax_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "native-fixtures"))]
 pub(crate) use active_iax_tests::{echo_account_generation, echo_pbx, incoming_offer_pbx};
 
 /// Use the optional fixture SDK override or the installed ABI SONAME.
-#[cfg(test)]
+#[cfg(all(test, feature = "native-fixtures"))]
 fn test_provider(variable: &str, soname: &str) -> std::path::PathBuf {
     std::env::var_os(variable).map_or_else(|| soname.into(), Into::into)
 }

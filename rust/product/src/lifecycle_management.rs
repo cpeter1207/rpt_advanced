@@ -59,6 +59,7 @@ impl ManagementState {
 }
 impl Engine {
     /// Pin the current management authorization and independent fail-closed TX gate.
+    #[cfg(test)]
     pub(crate) fn webrtc_admission(
         &self,
         expected: &str,
@@ -258,6 +259,7 @@ impl Engine {
         });
     }
 
+    #[cfg(test)]
     pub(crate) fn webrtc_setup_notice(&self, stage: &'static str) {
         self.services
             .scheduler_notice(&format!("WebRTC setup ended during {stage}"));
@@ -476,9 +478,16 @@ impl Engine {
                     return Ok(false);
                 }
                 // Release only the affected stations of this confirmed generation.
-                host.runtime.confirm_station_replacements(&configuration)?;
+                let voices = crate::media::speech_control::ConfirmedSet::capture(
+                    host.runtime
+                        .confirm_station_replacements_with_media(&configuration)?,
+                    Arc::clone(&configuration),
+                );
                 host.confirm_private_media();
                 host.finish_asl_selection(attempt)?;
+                // Speech may be offline. Withdraw any old selection on a
+                // capture failure without withholding the local station.
+                host.publish_speech_selection(voices.ok());
                 state.1 = observed;
                 gate.store(false, Ordering::Release);
                 host.prewarm_speech(configuration);
@@ -599,7 +608,17 @@ impl Engine {
                 mapped_dtmf_response(text)
             }
             Ok((local, effect)) => {
-                if self.effect(local, effect, epoch).is_ok() {
+                // A receipt acknowledges admission. Keep the writer available for
+                // disconnect while the gateway waits for a confirmed answer.
+                let result = match &effect {
+                    LinkEffect::Connect(attempt)
+                        if rpt_advanced_core::link::EchoAlias::parse(attempt.remote()).is_ok() =>
+                    {
+                        self.background(local, effect, epoch, false)
+                    }
+                    _ => self.effect(local, effect, epoch),
+                };
+                if result.is_ok() {
                     Effect::Admitted
                 } else {
                     Effect::Indeterminate

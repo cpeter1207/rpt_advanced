@@ -1,13 +1,17 @@
-//! Resolve native JSON attributes in the same Fluent bundle as their dependencies.
-
-use super::patterns::{NativePattern, NativeReference, PatternDependencies, identifier};
+//! Link station-authorized declarations into an immutable provider catalog.
 use super::{
-    ATTRIBUTES, CatalogError, CatalogLayer, MessageCatalog, REQUIRED_IDS, parse_bundle,
-    required_sample_args,
+    Arguments, CatalogError, Handle, InheritedArguments, MessageCatalog, MessageForms, api, check,
+    patterns::NativePattern,
+    provider::{self, ffi::*},
+    view,
 };
 use crate::config::BindingSource;
-use fluent_syntax::{ast, parser, serializer};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
+    ptr,
+    sync::Arc,
+};
 use unic_langid::LanguageIdentifier;
 
 /// JSON-localized public entry after field-specific configuration inheritance.
@@ -29,233 +33,217 @@ pub(crate) struct RejectedAttribute {
     pub(crate) inherited: bool,
 }
 
-type Forms = BTreeMap<NativeReference, NativePattern>;
-pub(super) type Dependencies = BTreeMap<NativeReference, PatternDependencies>;
-
-fn dependencies(forms: &Forms) -> Dependencies {
-    forms
-        .iter()
-        .map(|(key, pattern)| (key.clone(), pattern.dependencies()))
-        .collect()
+/// A separately compiled text-only fragment and its checked per-attempt argument sources.
+#[derive(Clone)]
+pub struct CompiledText {
+    pub(super) handle: Arc<Handle>,
+    pub(crate) static_morse: bool,
+    pub(crate) fallback_bindings: BTreeMap<String, BindingSource>,
+    pub(crate) inherited_bindings: BTreeMap<String, BindingSource>,
+    /// Sources reached by this fragment's native references.
+    pub bindings: BTreeMap<String, BindingSource>,
 }
 
-fn key(name: &str, attribute: Option<&str>, term: bool) -> NativeReference {
-    NativeReference {
-        term,
-        name: name.into(),
-        attribute: attribute.map(str::to_owned),
+impl std::fmt::Debug for CompiledText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompiledText")
     }
 }
-
-fn installed_forms(resource: ast::Resource<String>) -> Forms {
-    let mut forms = Forms::new();
-    for entry in resource.body {
-        let (term, id, value, attributes) = match entry {
-            ast::Entry::Message(m) => (false, m.id.name, m.value, m.attributes),
-            ast::Entry::Term(t) => (true, t.id.name, Some(t.value), t.attributes),
-            _ => continue,
-        };
-        if let Some(value) = value {
-            forms.insert(key(&id, None, term), NativePattern(value));
-        }
-        for attribute in attributes {
-            forms.insert(
-                key(&id, Some(&attribute.id.name), term),
-                NativePattern(attribute.value),
-            );
-        }
+impl PartialEq for CompiledText {
+    fn eq(&self, other: &Self) -> bool {
+        let table = api().expect("live fragment").projection;
+        // SAFETY: both fragments are live, including when their catalog was retired.
+        unsafe { table.fragment_eq.unwrap()(self.handle.ptr(), other.handle.ptr()) != 0 }
     }
-    forms
 }
+impl Eq for CompiledText {}
 
-fn bundle(locale: &LanguageIdentifier, forms: Forms) -> Result<CatalogLayer, CatalogError> {
-    let mut entries = BTreeMap::<
-        (bool, String),
-        (Option<ast::Pattern<String>>, Vec<ast::Attribute<String>>),
-    >::new();
-    for (form, pattern) in forms {
-        let pattern = if pattern.0.elements.is_empty() {
-            ast::Pattern {
-                elements: vec![ast::PatternElement::Placeable {
-                    expression: ast::Expression::Inline(ast::InlineExpression::StringLiteral {
-                        value: String::new(),
-                    }),
-                }],
-            }
-        } else {
-            pattern.0
-        };
-        let (value, attributes) = entries.entry((form.term, form.name)).or_default();
-        if let Some(name) = form.attribute {
-            attributes.push(ast::Attribute {
-                id: ast::Identifier { name },
-                value: pattern,
+// These allocations back the borrowed C views for one call. Growing an outer
+// vector only moves the string or vector headers, never their pointed-to bytes.
+#[derive(Default)]
+struct Input {
+    strings: Vec<String>,
+    bindings: Vec<Vec<rptadv_projection_binding>>,
+    forms: Vec<Vec<rptadv_projection_form>>,
+    messages: Vec<Vec<rptadv_projection_message>>,
+}
+impl Input {
+    fn text(&mut self, value: String) -> rptadv_catalog_text {
+        let span = view(&value);
+        self.strings.push(value);
+        span
+    }
+    fn aliases(
+        &mut self,
+        sources: &BTreeMap<String, BindingSource>,
+    ) -> Result<rptadv_projection_bindings, CatalogError> {
+        let mut bindings = Vec::with_capacity(sources.len());
+        for (name, source) in sources {
+            let (kind, identity) = match source {
+                BindingSource::Sensor(key) => {
+                    (RPTADV_PROJECTION_NUMBER, self.text(format!("sensor:{key}")))
+                }
+                BindingSource::Input(key) => {
+                    (RPTADV_PROJECTION_NUMBER, self.text(format!("input:{key}")))
+                }
+                _ => (
+                    RPTADV_PROJECTION_STANDARD,
+                    view(source.standard_name().ok_or(CatalogError::InvalidMessage)?),
+                ),
+            };
+            bindings.push(rptadv_projection_binding {
+                name: view(name),
+                kind,
+                identity,
             });
-        } else {
-            *value = Some(pattern);
         }
-    }
-    let mut body = Vec::new();
-    for ((term, name), (value, attributes)) in entries {
-        let id = ast::Identifier { name };
-        body.push(if term {
-            ast::Entry::Term(ast::Term {
-                id,
-                value: value.ok_or(CatalogError::InvalidMessage)?,
-                attributes,
-                comment: None,
-            })
-        } else {
-            ast::Entry::Message(ast::Message {
-                id,
-                value,
-                attributes,
-                comment: None,
-            })
-        });
-    }
-    let source = serializer::serialize(&ast::Resource { body });
-    parse_bundle(&locale.to_string(), &source).map_err(|_| CatalogError::InvalidMessage)
-}
-
-fn bind(
-    bindings: &mut BTreeMap<String, BindingSource>,
-    name: &str,
-    source: &BindingSource,
-) -> Result<(), CatalogError> {
-    if !identifier(name)
-        || BindingSource::standard_argument(name).is_some_and(|s| &s != source)
-        || bindings
-            .insert(name.to_owned(), source.clone())
-            .is_some_and(|s| &s != source)
-    {
-        return Err(CatalogError::InvalidMessage);
-    }
-    Ok(())
-}
-
-fn closure(
-    root: &NativeReference,
-    graph: &Dependencies,
-    messages: &BTreeMap<String, LocalizedMessage>,
-    inline: Option<(&PatternDependencies, &BTreeMap<String, BindingSource>)>,
-) -> Result<BTreeMap<String, BindingSource>, CatalogError> {
-    let mut bindings = BTreeMap::new();
-    let mut arguments = BTreeSet::new();
-    let mut complete = BTreeSet::new();
-    let mut visiting = BTreeSet::new();
-    // Native terms resolve their own parameters. Traverse all branches for references/cycles
-    // while keeping term-local variables out of the enclosing message's argument map.
-    let mut work = vec![(root.clone(), false, false)];
-    while let Some((form, term_scope, finish)) = work.pop() {
-        let state = (form.clone(), term_scope);
-        if finish {
-            visiting.remove(&form);
-            complete.insert(state);
-            continue;
-        }
-        if complete.contains(&state) {
-            continue;
-        }
-        if !visiting.insert(form.clone()) {
-            return Err(CatalogError::InvalidMessage);
-        }
-        let fragment = inline.filter(|_| &form == root);
-        let deps = fragment
-            .map(|(deps, _)| deps)
-            .or_else(|| graph.get(&form))
-            .ok_or(CatalogError::InvalidMessage)?;
-        if deps.functions.iter().any(|name| name != "NUMBER") {
-            return Err(CatalogError::InvalidMessage);
-        }
-        if !term_scope {
-            arguments.extend(deps.arguments.iter().cloned());
-            if let Some(declared) = fragment
-                .map(|(_, declared)| declared)
-                .or_else(|| messages.get(&form.name).map(|m| &m.bindings))
-            {
-                for (name, source) in declared {
-                    bind(&mut bindings, name, source)?;
-                }
-            }
-        }
-        work.push((form, term_scope, true));
-        work.extend(
-            deps.references
-                .iter()
-                .map(|next| (next.clone(), term_scope || next.term, false)),
-        );
-    }
-    let builtin = REQUIRED_IDS
-        .contains(&root.name.as_str())
-        .then(|| required_sample_args(&root.name));
-    for name in &arguments {
-        if let Some(source) = BindingSource::standard_argument(name) {
-            bind(&mut bindings, name, &source)?;
-        } else if !bindings.contains_key(name)
-            && builtin
-                .as_ref()
-                .is_none_or(|args| args.get(name.clone()).is_none())
-        {
-            return Err(CatalogError::InvalidMessage);
-        }
-    }
-    bindings.retain(|name, _| arguments.contains(name));
-    Ok(bindings)
-}
-
-// Isolate a failing dependency before invalidating roots which refer to it.
-// Walk native helper values/terms too, since they need not be public roots themselves.
-fn repair_first(invalid: &BTreeSet<NativeReference>, graph: &Dependencies) -> NativeReference {
-    let mut current = invalid.iter().next().expect("nonempty failures").clone();
-    let mut followed = BTreeSet::new();
-    loop {
-        followed.insert(current.clone());
-        let mut seen = BTreeSet::from([current.clone()]);
-        let mut work = vec![current.clone()];
-        let mut dependency = None;
-        while let Some(form) = work.pop() {
-            for next in graph.get(&form).into_iter().flat_map(|d| &d.references) {
-                if !seen.insert(next.clone()) {
-                    continue;
-                }
-                if invalid.contains(next) && !followed.contains(next) {
-                    dependency = Some(next.clone());
-                    break;
-                }
-                work.push(next.clone());
-            }
-            if dependency.is_some() {
-                break;
-            }
-        }
-        let Some(next) = dependency else {
-            return current;
+        let span = rptadv_projection_bindings {
+            data: bindings.as_ptr(),
+            count: bindings.len(),
         };
-        current = next;
+        self.bindings.push(bindings);
+        Ok(span)
+    }
+    fn declarations(
+        &mut self,
+        input: &BTreeMap<String, LocalizedMessage>,
+    ) -> Result<rptadv_projection_messages, CatalogError> {
+        let mut messages = Vec::with_capacity(input.len());
+        for (id, message) in input {
+            let mut forms = Vec::new();
+            for (language, localized) in &message.locales {
+                let locale = self.text(language.to_string());
+                forms.extend(
+                    localized
+                        .iter()
+                        .map(|(attribute, pattern)| rptadv_projection_form {
+                            locale,
+                            attribute: view(attribute),
+                            pattern: pattern.0.ptr(),
+                        }),
+                );
+            }
+            messages.push(rptadv_projection_message {
+                id: view(id),
+                forms: forms.as_ptr(),
+                count: forms.len(),
+                aliases: self.aliases(&message.bindings)?,
+            });
+            self.forms.push(forms);
+        }
+        let span = rptadv_projection_messages {
+            data: messages.as_ptr(),
+            count: messages.len(),
+        };
+        self.messages.push(messages);
+        Ok(span)
     }
 }
 
-fn cyclic(form: &NativeReference, graph: &Dependencies) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut work = vec![form];
-    while let Some(node) = work.pop() {
-        for next in graph.get(node).into_iter().flat_map(|d| &d.references) {
-            if next == form {
-                return true;
-            }
-            if seen.insert(next) {
-                work.push(next);
+#[derive(Default)]
+struct Metadata {
+    names: Vec<String>,
+    current: MessageBindings,
+    fallback: MessageBindings,
+    inherited: MessageBindings,
+    rejected: Vec<RejectedAttribute>,
+    invalid: bool,
+}
+
+impl Metadata {
+    fn scope(&mut self, scope: u32) -> &mut MessageBindings {
+        match scope {
+            RPTADV_PROJECTION_CURRENT => &mut self.current,
+            RPTADV_PROJECTION_FALLBACK => &mut self.fallback,
+            RPTADV_PROJECTION_INHERITED => &mut self.inherited,
+            _ => {
+                self.invalid = true;
+                &mut self.current
             }
         }
     }
-    false
+
+    fn inspect(catalog: &Handle, fragment: *const c_void) -> Result<Self, CatalogError> {
+        let mut metadata = Self::default();
+        let visitor = rptadv_projection_visitor {
+            context: ptr::from_mut(&mut metadata).cast(),
+            named: Some(named),
+            binding: Some(binding),
+            rejected: Some(rejected),
+            empty: Some(empty),
+        };
+        // SAFETY: handles are live. The visitor exclusively borrows metadata
+        // during synchronous calls and copies every borrowed string.
+        check(unsafe { api()?.projection.inspect.unwrap()(catalog.ptr(), fragment, &visitor) })?;
+        metadata.finish()
+    }
+
+    fn finish(self) -> Result<Self, CatalogError> {
+        if self.invalid {
+            return Err(CatalogError::InvalidMessage);
+        }
+        Ok(self)
+    }
 }
 
-fn playable_attribute(attribute: &str, output: &str) -> bool {
-    output.len() <= super::MAX_MESSAGE_BYTES
-        && !output.contains('\0')
-        && (attribute != "morse" || crate::runtime::morse_text(output).is_some())
+// SAFETY: the inspect visitor owns the context for each callback, and the
+// provider lends valid UTF-8 spans until return. Never unwind on bad metadata.
+unsafe extern "C" fn named(context: *mut c_void, id: rptadv_catalog_text) {
+    unsafe {
+        (*context.cast::<Metadata>()).names.push(provider::copy(id));
+    }
+}
+unsafe extern "C" fn empty(context: *mut c_void, id: rptadv_catalog_text, scope: u32) {
+    unsafe {
+        (*context.cast::<Metadata>())
+            .scope(scope)
+            .entry(provider::copy(id))
+            .or_default();
+    }
+}
+unsafe extern "C" fn binding(
+    context: *mut c_void,
+    id: rptadv_catalog_text,
+    scope: u32,
+    binding: rptadv_projection_binding,
+) {
+    let metadata = unsafe { &mut *context.cast::<Metadata>() };
+    let identity = unsafe { provider::copy(binding.identity) };
+    let source = match binding.kind {
+        RPTADV_PROJECTION_STANDARD => BindingSource::standard_argument(&identity),
+        RPTADV_PROJECTION_NUMBER => BindingSource::from_public_path(&identity)
+            .filter(|s| matches!(s, BindingSource::Sensor(_) | BindingSource::Input(_))),
+        _ => None,
+    };
+    if let Some(source) = source {
+        let (id, name) = unsafe { (provider::copy(id), provider::copy(binding.name)) };
+        metadata
+            .scope(scope)
+            .entry(id)
+            .or_default()
+            .insert(name, source);
+    } else {
+        metadata.invalid = true;
+    }
+}
+unsafe extern "C" fn rejected(
+    context: *mut c_void,
+    id: rptadv_catalog_text,
+    locale: rptadv_catalog_text,
+    attribute: rptadv_catalog_text,
+    inherited: u32,
+) {
+    let metadata = unsafe { &mut *context.cast::<Metadata>() };
+    if let Ok(language) = unsafe { provider::copy(locale) }.parse() {
+        metadata.rejected.push(RejectedAttribute {
+            name: unsafe { provider::copy(id) },
+            language,
+            form: unsafe { provider::copy(attribute) },
+            inherited: inherited != 0,
+        });
+    } else {
+        metadata.invalid = true;
+    }
 }
 
 impl MessageCatalog {
@@ -278,293 +266,154 @@ impl MessageCatalog {
         media: &BTreeSet<String>,
         previous: &BTreeMap<String, LocalizedMessage>,
     ) -> Result<(Self, MessageBindings, Vec<RejectedAttribute>), CatalogError> {
-        // A projected layer contains a candidate's authored messages; only pristine installed
-        // resources may seed the next candidate. Dependency graphs are installed on projection.
-        if self.english.dependencies.get().is_some() {
-            return Err(CatalogError::InvalidMessage);
-        }
-        let english: LanguageIdentifier = "en-US".parse().expect("English locale");
-        let mut bindings = MessageBindings::new();
-        let mut layers = Vec::new();
-        let mut rejected = Vec::new();
-        // Check optional locales even when a different port language is currently selected.
-        let languages = messages
-            .values()
-            .flat_map(|m| m.locales.keys().cloned())
-            .chain([locale.clone()])
-            .filter(|lang| lang != &english)
-            .collect::<BTreeSet<_>>();
-        let roots = messages
-            .keys()
-            .map(String::as_str)
-            .chain(REQUIRED_IDS.iter().copied())
-            .collect::<BTreeSet<_>>();
-        for lang in std::iter::once(&english).chain(languages.iter()) {
-            let required = lang == &english;
-            let mut forms = Forms::new();
-            let mut fallback = BTreeMap::<NativeReference, Vec<NativePattern>>::new();
-            let mut lower = Vec::new();
-            let mut authored = BTreeSet::new();
-            let mut dropped = BTreeSet::new();
-            for layer in std::iter::once(&self.english)
-                .chain(&self.overlays)
-                .filter(|layer| layer.bundle.locales.first() == Some(lang))
-            {
-                if !forms.is_empty() {
-                    lower.push((forms.clone(), false));
-                }
-                let resource = parser::parse_runtime(layer.resource.source().to_owned())
-                    .map_err(|_| CatalogError::InvalidMessage)?;
-                for (form, pattern) in installed_forms(resource) {
-                    if !form.term && media.contains(&form.name) {
-                        continue;
-                    }
-                    if let Some(previous) = forms.insert(form.clone(), pattern) {
-                        fallback.entry(form).or_default().push(previous);
-                    }
-                }
-            }
-            if !forms.is_empty() {
-                lower.push((forms.clone(), false));
-            }
-            let mut inherited_forms = forms.clone();
-            for (name, message) in previous {
-                if let Some(translations) = message.locales.get(lang) {
-                    for (attribute, pattern) in translations {
-                        inherited_forms.insert(key(name, Some(attribute), false), pattern.clone());
-                    }
-                }
-            }
-            if !previous.is_empty() {
-                lower.push((inherited_forms, true));
-            }
-            for (id, message) in messages {
-                if !identifier(id) {
-                    return Err(CatalogError::InvalidMessage);
-                }
-                for (name, source) in &message.bindings {
-                    bind(&mut BTreeMap::new(), name, source)?;
-                }
-                if let Some(translations) = message.locales.get(lang) {
-                    for (attribute, pattern) in translations {
-                        if !ATTRIBUTES.contains(&attribute.as_str()) {
-                            return Err(CatalogError::InvalidMessage);
-                        }
-                        let form = key(id, Some(attribute), false);
-                        authored.insert(form.clone());
-                        if let Some(old) = previous
-                            .get(id)
-                            .and_then(|m| m.locales.get(lang))
-                            .and_then(|m| m.get(attribute))
-                            && old != pattern
-                        {
-                            if let Some(asset) = forms.insert(form.clone(), old.clone()) {
-                                fallback.entry(form.clone()).or_default().push(asset);
-                            }
-                        }
-                        if let Some(previous) = forms.insert(form.clone(), pattern.clone()) {
-                            fallback.entry(form).or_default().push(previous);
-                        }
-                    }
-                }
-            }
-            let mut graph = dependencies(&forms);
-            loop {
-                let checked_layer = bundle(lang, forms.clone())?;
-                let mut invalid = BTreeSet::new();
-                let mut attempt = bindings.clone();
-                for &id in &roots {
-                    for attribute in ATTRIBUTES {
-                        let root = key(id, Some(attribute), false);
-                        if !required && !forms.contains_key(&root) {
-                            continue;
-                        }
-                        let checked = closure(&root, &graph, messages, None).and_then(|sources| {
-                            let mut args = required_sample_args(id);
-                            for (name, source) in &sources {
-                                if matches!(
-                                    source,
-                                    BindingSource::Sensor(_) | BindingSource::Input(_)
-                                ) {
-                                    args.set(name.clone(), 1.0);
-                                } else {
-                                    args.set(name.clone(), "X");
-                                }
-                            }
-                            if forms.get(&root).is_none_or(|pattern| {
-                                // The shipped unit suffix intentionally yields an empty fragment for no units.
-                                !pattern.static_forms_fit(
-                                    attribute == "morse"
-                                        && (id != "remote-unit" || authored.contains(&root)),
-                                )
-                            }) || super::format_attribute(
-                                &checked_layer.bundle,
-                                id,
-                                attribute,
-                                &args,
-                            )
-                            .is_none_or(|output| {
-                                let empty_suffix = id == "remote-unit"
-                                    && output.is_empty()
-                                    && !authored.contains(&root);
-                                !(empty_suffix || playable_attribute(attribute, &output))
-                            }) {
-                                return Err(CatalogError::InvalidMessage);
-                            }
-                            if required || lang == locale {
-                                let target = attempt.entry(id.to_owned()).or_default();
-                                for (name, source) in sources {
-                                    bind(target, &name, &source)?;
-                                }
-                            }
-                            Ok(())
-                        });
-                        if checked.is_err() {
-                            invalid.insert(root);
-                        }
-                    }
-                }
-                if invalid.is_empty() {
-                    bindings = attempt;
-                    break;
-                }
-                // Non-public native helpers can themselves be optional admin overrides.
-                // A missing attribute in such a helper is repaired at its defining form.
-                let mut pending = invalid.iter().cloned().collect::<Vec<_>>();
-                let mut seen = BTreeSet::new();
-                while let Some(form) = pending.pop() {
-                    if !seen.insert(form.clone()) {
-                        continue;
-                    }
-                    let Some(deps) = graph.get(&form) else {
-                        continue;
-                    };
-                    if fallback.get(&form).is_some_and(|rows| !rows.is_empty())
-                        && (deps.references.iter().any(|next| !graph.contains_key(next))
-                            || deps.functions.iter().any(|name| name != "NUMBER")
-                            || cyclic(&form, &graph))
-                    {
-                        invalid.insert(form.clone());
-                    }
-                    pending.extend(deps.references.iter().cloned());
-                }
-                // Required authored English may depend on an optional package/admin overlay.
-                // Repair the latter first and validate the original English source again.
-                if required {
-                    invalid.retain(|form| {
-                        !authored.contains(form)
-                            && fallback.get(form).is_some_and(|lower| !lower.is_empty())
-                    });
-                    if invalid.is_empty() {
-                        return Err(CatalogError::InvalidEnglish);
-                    }
-                }
-                {
-                    let form = repair_first(&invalid, &graph);
-                    if let Some(previous) = fallback.get_mut(&form).and_then(Vec::pop) {
-                        graph.insert(form.clone(), previous.dependencies());
-                        forms.insert(form.clone(), previous);
-                    } else {
-                        forms.remove(&form);
-                        graph.remove(&form);
-                    }
-                    if authored.remove(&form) {
-                        dropped.insert(form);
-                    }
-                    self.translation_warnings
-                        .push("invalid optional Fluent attribute; using catalog fallback".into());
-                }
-            }
-            for form in dropped {
-                let name = form.name.clone();
-                let attribute = form.attribute.as_ref().expect("JSON attribute").clone();
-                let inherited = previous
-                    .get(&name)
-                    .and_then(|m| m.locales.get(lang))
-                    .and_then(|m| m.get(&attribute))
-                    .is_some_and(|p| Some(p) == forms.get(&form));
-                rejected.push(RejectedAttribute {
-                    name,
-                    language: lang.clone(),
-                    form: attribute,
-                    inherited,
-                });
-            }
-            if required || lang == locale {
-                // Installed ordinary entries may use approved aliases without a JSON member.
-                // Other installed helpers keep their caller-specific argument contract.
-                for form in forms.keys().filter(|f| {
-                    !f.term
-                        && f.attribute
-                            .as_deref()
-                            .is_some_and(|a| ATTRIBUTES.contains(&a))
-                        && !roots.contains(f.name.as_str())
-                }) {
-                    if let Ok(sources) = closure(form, &graph, messages, None) {
-                        for (name, source) in sources {
-                            bind(
-                                bindings.entry(form.name.clone()).or_default(),
-                                &name,
-                                &source,
-                            )?;
-                        }
-                    }
-                }
-                let mut layer = bundle(lang, forms.clone())?;
-                let _ = layer.dependencies.set(graph);
-                for (state, inherited) in lower
-                    .into_iter()
-                    .filter(|(state, inherited)| *inherited || state != &forms)
-                {
-                    let graph = dependencies(&state);
-                    for form in state.keys().filter(|form| {
-                        !form.term
-                            && form
-                                .attribute
-                                .as_deref()
-                                .is_some_and(|attr| ATTRIBUTES.contains(&attr))
-                    }) {
-                        if let Ok(sources) = closure(
-                            form,
-                            &graph,
-                            if inherited { previous } else { messages },
-                            None,
-                        ) {
-                            let fallback = (if inherited {
-                                &mut self.inherited_bindings
-                            } else {
-                                &mut self.fallback_bindings
-                            })
-                            .entry(form.name.clone())
-                            .or_default();
-                            for (name, source) in sources {
-                                bind(fallback, &name, &source)?;
-                            }
-                        }
-                    }
-                    let mut lower = bundle(lang, state)?;
-                    lower.inherited = inherited;
-                    let _ = lower.dependencies.set(graph);
-                    layer.lower.push(lower);
-                }
-                layers.push(layer);
-            }
-        }
-        self.inherited_definitions = previous
-            .iter()
-            .map(|(id, m)| {
-                (
-                    id.clone(),
-                    LocalizedMessage {
-                        bindings: m.bindings.clone(),
-                        ..Default::default()
-                    },
-                )
+        let mut data = Input::default();
+        let ids = media.iter().map(|s| view(s)).collect::<Vec<_>>();
+        let input = rptadv_projection_input {
+            current: data.declarations(messages)?,
+            inherited: data.declarations(previous)?,
+            media: ids.as_ptr(),
+            media_count: ids.len(),
+            locale: data.text(locale.to_string()),
+        };
+        let table = api()?.projection;
+        // SAFETY: self is an exclusive candidate. Project consumes the handle
+        // and replaces its slot on both success and failure. No views escape.
+        self.handle
+            .replace(|slot| unsafe { table.project.unwrap()(slot, &input) })?;
+        self.inspect()?;
+        let result = Metadata::inspect(&self.handle, ptr::null())?;
+        self.names = result.names;
+        self.fallback_bindings = result.fallback;
+        self.inherited_bindings = result.inherited;
+        Ok((self, result.current, result.rejected))
+    }
+
+    pub(crate) fn named_ids(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(String::as_str)
+    }
+
+    /// Compile an ordinary textual part against the projected English and selected-locale
+    /// bundles. A missing optional native reference can use the whole English form.
+    pub fn compile_text(
+        &self,
+        pattern: NativePattern,
+        declared: &BTreeMap<String, BindingSource>,
+        _messages: &BTreeMap<String, LocalizedMessage>,
+    ) -> Result<CompiledText, CatalogError> {
+        // The linked generation retains its declarations. Only inline aliases
+        // need to cross the boundary during fragment compilation.
+        let table = api()?.projection;
+        let mut data = Input::default();
+        let aliases = data.aliases(declared)?;
+        let mut morse = 0;
+        // SAFETY: both handles and all input spans remain live through compile.
+        let handle = Handle::acquire(table.release_fragment.unwrap(), |out| unsafe {
+            table.compile.unwrap()(self.handle.ptr(), pattern.0.ptr(), aliases, &mut morse, out)
+        })?;
+        let mut metadata = Metadata::inspect(&self.handle, handle.ptr())?;
+        Ok(CompiledText {
+            handle: Arc::new(handle),
+            static_morse: morse != 0,
+            bindings: metadata.current.remove("").unwrap_or_default(),
+            fallback_bindings: metadata.fallback.remove("").unwrap_or_default(),
+            inherited_bindings: metadata.inherited.remove("").unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn validate_named(
+        &self,
+        id: &str,
+        current: &Arguments,
+    ) -> Result<MessageForms, CatalogError> {
+        self.resolve(id, None, current, None, false, true)
+    }
+
+    pub(crate) fn format_named_scoped(
+        &self,
+        id: &str,
+        current: &Arguments,
+        inherited: &InheritedArguments,
+    ) -> Result<MessageForms, CatalogError> {
+        self.resolve(id, None, current, Some(inherited), false, false)
+    }
+
+    /// Format a native part in the existing catalog. Its bytes never enter a parser.
+    pub fn format_text(
+        &self,
+        fragment: &CompiledText,
+        args: &BTreeMap<String, super::MessageArgument>,
+    ) -> Result<super::MessageForms, CatalogError> {
+        self.format_text_for(fragment, args, false)
+    }
+
+    pub(crate) fn format_text_for(
+        &self,
+        fragment: &CompiledText,
+        args: &BTreeMap<String, super::MessageArgument>,
+        spoken: bool,
+    ) -> Result<super::MessageForms, CatalogError> {
+        self.format_text_scoped(fragment, args, None, spoken, false)
+    }
+
+    pub(crate) fn validate_fragment(
+        &self,
+        fragment: &CompiledText,
+        args: &BTreeMap<String, super::MessageArgument>,
+        spoken: bool,
+    ) -> Result<super::MessageForms, CatalogError> {
+        self.format_text_scoped(fragment, args, None, spoken, true)
+    }
+
+    pub(crate) fn format_text_scoped(
+        &self,
+        fragment: &CompiledText,
+        current: &Arguments,
+        inherited: Option<&InheritedArguments>,
+        spoken: bool,
+        validate: bool,
+    ) -> Result<MessageForms, CatalogError> {
+        self.resolve("", Some(fragment), current, inherited, spoken, validate)
+    }
+
+    fn resolve(
+        &self,
+        id: &str,
+        fragment: Option<&CompiledText>,
+        current: &Arguments,
+        inherited: Option<&InheritedArguments>,
+        spoken: bool,
+        validate: bool,
+    ) -> Result<MessageForms, CatalogError> {
+        let table = api()?.projection;
+        let values = provider::arguments(current);
+        let prior = inherited.map(|args| provider::arguments(&args.available));
+        let scope = |input: &[rptadv_catalog_argument]| rptadv_projection_arguments {
+            data: input.as_ptr(),
+            count: input.len(),
+        };
+        let missing = inherited
+            .into_iter()
+            .flat_map(|args| &args.unavailable)
+            .map(|(name, label)| rptadv_projection_unavailable {
+                name: view(name),
+                label: view(label),
             })
-            .collect();
-        self.english = layers.remove(0);
-        self.overlays = layers;
-        Ok((self, bindings, rejected))
+            .collect::<Vec<_>>();
+        let request = rptadv_projection_request {
+            id: view(id),
+            fragment: fragment.map_or(ptr::null(), |text| text.handle.ptr()),
+            spoken: spoken.into(),
+            validate: validate.into(),
+            current: scope(&values),
+            inherited: scope(prior.as_deref().unwrap_or(&values)),
+            missing: missing.as_ptr(),
+            missing_count: missing.len(),
+        };
+        // SAFETY: typed arguments, referenced values, and both handles are
+        // live for the synchronous rendering and its one borrowed callback.
+        provider::render(|sink, context| unsafe {
+            table.render.unwrap()(self.handle.ptr(), &request, sink, context)
+        })
     }
 }
 
@@ -572,6 +421,65 @@ impl MessageCatalog {
 mod tests {
     use super::*;
     use crate::messages::{MessageArgument, MessageForms};
+
+    #[test]
+    fn unknown_scopes_identities_and_locales_do_not_create_station_bindings() {
+        let mut metadata = Metadata::default();
+        let context = ptr::from_mut(&mut metadata).cast();
+        // SAFETY: exercise the actual synchronous visitor with borrowed spans.
+        unsafe { empty(context, view("notice"), 99) };
+        assert!(metadata.finish().is_err());
+        for (kind, identity) in [
+            (RPTADV_PROJECTION_STANDARD, "unapproved"),
+            (RPTADV_PROJECTION_NUMBER, "node.callsign"),
+            (99, "sensor:level"),
+        ] {
+            let mut metadata = Metadata::default();
+            let value = rptadv_projection_binding {
+                name: view("reading"),
+                kind,
+                identity: view(identity),
+            };
+            unsafe {
+                binding(
+                    ptr::from_mut(&mut metadata).cast(),
+                    view("notice"),
+                    RPTADV_PROJECTION_CURRENT,
+                    value,
+                )
+            };
+            assert!(metadata.finish().is_err());
+        }
+        let mut metadata = Metadata::default();
+        unsafe {
+            rejected(
+                ptr::from_mut(&mut metadata).cast(),
+                view("notice"),
+                view("?"),
+                view("text"),
+                0,
+            )
+        };
+        assert!(metadata.finish().is_err());
+    }
+
+    #[test]
+    fn input_and_sensor_with_the_same_key_are_distinct_after_projection() {
+        let (catalog, _) = projected(&BTreeMap::new(), "en-US").unwrap();
+        let declared = BTreeMap::from([
+            ("door".into(), BindingSource::Input("status".into())),
+            ("temp".into(), BindingSource::Sensor("status".into())),
+            ("clock".into(), BindingSource::Time),
+        ]);
+        let fragment = catalog
+            .compile_text(
+                NativePattern::parse("{ $clock } / { $door } / { $temp }").unwrap(),
+                &declared,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(fragment.bindings, declared);
+    }
 
     fn localized(rows: &[(&str, &str, &str)]) -> LocalizedMessage {
         let mut def = LocalizedMessage::default();
@@ -652,139 +560,6 @@ remote-unit =
             }
         }
     }
-    #[test]
-    fn review35_invalid_optional_leaf_is_repaired_before_valid_dependent() {
-        let part = localized(&[
-            ("en-US", "text", "EN PART"),
-            ("en-US", "tts", "Part"),
-            ("en-US", "morse", "PART"),
-            ("fr", "text", "{ absent.text }"),
-        ]);
-        let notice = localized(&[
-            ("en-US", "text", "NOTICE"),
-            ("en-US", "tts", "Notice"),
-            ("en-US", "morse", "NOTICE"),
-            ("fr", "text", "Avis { part.text }"),
-        ]);
-        let defs = BTreeMap::from([("part".into(), part), ("notice".into(), notice)]);
-        let previous = BTreeMap::from([("part".into(), localized(&[("fr", "text", "BON")]))]);
-        let base = || {
-            let mut catalog =
-                MessageCatalog::from_sources("en-US", super::super::ENGLISH, None).unwrap();
-            catalog.add_overlay("fr", "part =\n    .text = PAQUET");
-            catalog
-        };
-        let locale = "fr".parse().unwrap();
-        let (catalog, _, rejected) = base()
-            .project_message_sources(&locale, &defs, &Default::default(), &previous)
-            .unwrap();
-        assert_eq!(
-            catalog
-                .format_named("notice", &Default::default())
-                .unwrap()
-                .text,
-            "Avis BON"
-        );
-        assert_eq!(rejected.len(), 1);
-        assert_eq!(rejected[0].name, "part");
-        assert!(rejected[0].inherited);
-
-        let (catalog, _) = base().project_locales(&locale, &defs).unwrap();
-        assert_eq!(
-            catalog
-                .format_named("notice", &BTreeMap::new())
-                .unwrap()
-                .text,
-            "Avis PAQUET"
-        );
-    }
-    #[test]
-    fn round_two_cyclic_installed_helper_restores_its_package() {
-        let source = format!("{}\nhelper =\n    .text = valid", super::super::ENGLISH);
-        let mut installed = MessageCatalog::from_sources("en-US", &source, None).unwrap();
-        installed.add_overlay("en-US", "helper =\n    .text = { helper.text }");
-        let authored = localized(&[
-            ("en-US", "text", "notice { helper.text }"),
-            ("en-US", "tts", "Notice"),
-            ("en-US", "morse", "NOTICE"),
-        ]);
-        let (catalog, _) = installed
-            .project_locales(
-                &"en-US".parse().unwrap(),
-                &BTreeMap::from([("notice".into(), authored)]),
-            )
-            .unwrap();
-        assert_eq!(
-            catalog
-                .format_named("notice", &BTreeMap::new())
-                .unwrap()
-                .text,
-            "notice valid"
-        );
-    }
-
-    #[test]
-    fn an_optional_helper_cycle_keeps_the_dependent_announcement() {
-        let source = format!(
-            "{}\nhelper =\n    .text = Ready\nbridge =\n    .text = {{ helper.text }}",
-            super::super::ENGLISH
-        );
-        let mut installed = MessageCatalog::from_sources("en-US", &source, None).unwrap();
-        installed.add_overlay("en-US", "helper =\n    .text = { bridge.text }");
-        let definitions = BTreeMap::from([(
-            "notice".into(),
-            localized(&[
-                ("en-US", "text", "Net: { helper.text }"),
-                ("en-US", "tts", "Net is ready"),
-                ("en-US", "morse", "NET READY"),
-            ]),
-        )]);
-        let (catalog, _) = installed
-            .project_locales(&"en-US".parse().unwrap(), &definitions)
-            .unwrap();
-        assert_eq!(
-            catalog
-                .format_named("notice", &BTreeMap::new())
-                .unwrap()
-                .text,
-            "Net: Ready"
-        );
-        assert_eq!(catalog.translation_warnings().len(), 1);
-    }
-
-    #[test]
-    fn unusable_rendered_translation_recovers_the_installed_attribute() {
-        let too_long = format!(
-            "{} {{ $node-name }}",
-            "X".repeat(super::super::MAX_MESSAGE_BYTES - 1)
-        );
-        for pattern in [too_long.as_str(), r#"{ "\u0000" }"#] {
-            let mut installed =
-                MessageCatalog::from_sources("en-US", super::super::ENGLISH, None).unwrap();
-            installed.add_overlay("fr", "no-links =\n    .text = Aucune liaison");
-            let definitions =
-                BTreeMap::from([("no-links".into(), localized(&[("fr", "text", pattern)]))]);
-            let (catalog, _, rejected) = installed
-                .project_message_sources(
-                    &"fr".parse().unwrap(),
-                    &definitions,
-                    &BTreeSet::new(),
-                    &BTreeMap::new(),
-                )
-                .unwrap();
-            assert_eq!(rejected.len(), 1, "{pattern}");
-            assert_eq!(rejected[0].name, "no-links");
-            assert_eq!(rejected[0].form, "text");
-            assert_eq!(
-                catalog
-                    .format_named("no-links", &BTreeMap::new())
-                    .unwrap()
-                    .text,
-                "Aucune liaison"
-            );
-        }
-    }
-
     #[test]
     fn installed_helper_forms_and_inherited_locales_agree_on_the_captured_sensor() {
         let en = "en-US".parse().unwrap();
@@ -901,30 +676,6 @@ remote-unit =
         ));
     }
     #[test]
-    fn installed_helper_is_repaired_before_authored_required_english_is_judged() {
-        let source = format!("{}\nhelper =\n    .text = valid", super::super::ENGLISH);
-        let mut installed = MessageCatalog::from_sources("en-US", &source, None).unwrap();
-        installed.add_overlay("en-US", "helper =\n    .text = { unknown.text }");
-        let authored = localized(&[
-            ("en-US", "text", "notice { helper.text }"),
-            ("en-US", "tts", "Notice"),
-            ("en-US", "morse", "NOTICE"),
-        ]);
-        let (catalog, _) = installed
-            .project_locales(
-                &"en-US".parse().unwrap(),
-                &BTreeMap::from([("notice".into(), authored)]),
-            )
-            .unwrap();
-        assert_eq!(
-            catalog
-                .format_named("notice", &BTreeMap::new())
-                .unwrap()
-                .text,
-            "notice valid"
-        );
-    }
-    #[test]
     fn review35_installed_native_standard_bindings_are_addressable() {
         let (_, bindings) = projected(&BTreeMap::new(), "en-US").unwrap();
         assert_eq!(
@@ -939,9 +690,6 @@ remote-unit =
             "{}\n### Local workshop label\n-name = Workshop\nnotice =\n    .text = {{ -name }}\n    .tts = Workshop\n    .morse = WORKSHOP",
             super::super::ENGLISH
         );
-        let complete = parser::parse(source.clone()).unwrap();
-        let runtime = parser::parse_runtime(source.clone()).unwrap();
-        assert_eq!(installed_forms(complete), installed_forms(runtime));
         let installed = || MessageCatalog::from_sources("en-US", &source, None).unwrap();
         let locale = "en-US".parse().unwrap();
         let (text, _) = installed()
@@ -986,7 +734,6 @@ remote-unit =
         let source = "{ notice.text }";
         let (original, forms) = lookup(&defs, source);
         assert_eq!(forms.text, "Workshop");
-        assert!(original.pattern_for(&"fr".parse().unwrap()).is_none());
         assert_eq!(original, lookup(&defs, source).0);
         assert_ne!(original, lookup(&defs, "Today: { notice.text }").0);
         assert_eq!(format!("{original:?}"), "CompiledText");
@@ -997,43 +744,9 @@ remote-unit =
         );
         let (translated, forms) = lookup(&defs, source);
         assert_eq!(forms.text, "Atelier");
-        assert!(translated.pattern_for(&"fr".parse().unwrap()).is_some());
         assert_ne!(original, translated);
     }
 
-    #[test]
-    fn review35_runtime_long_value_recovers_lower_same_locale() {
-        let defs = BTreeMap::from([(
-            "no-links".into(),
-            localized(&[
-                ("en-US", "text", "en { $node-name }"),
-                ("fr", "text", "fr { $node-name }"),
-            ]),
-        )]);
-        for lang in ["fr", "en-US"] {
-            let mut catalog =
-                MessageCatalog::from_sources("en-US", super::super::ENGLISH, None).unwrap();
-            catalog.add_overlay(lang, "no-links =\n    .text = SHORT\n");
-            let (catalog, _) = catalog
-                .project_locales(&lang.parse().unwrap(), &defs)
-                .unwrap();
-            let long = MessageForms {
-                text: "Z".repeat(126),
-                tts: "Z".into(),
-                morse: "Z".into(),
-            };
-            assert_eq!(
-                catalog
-                    .format_named(
-                        "no-links",
-                        &BTreeMap::from([("node-name".into(), MessageArgument::Forms(long))])
-                    )
-                    .unwrap()
-                    .text,
-                "SHORT"
-            );
-        }
-    }
     #[test]
     fn round_two_correlated_selects_preserve_feasible_variants() {
         for (form, x, y) in [
@@ -1197,226 +910,5 @@ remote-unit =
                 )
                 .is_err()
         );
-    }
-}
-
-/// A separately compiled text-only fragment and its checked per-attempt argument sources.
-#[derive(Clone)]
-pub struct CompiledText {
-    resource: std::sync::Arc<fluent_bundle::FluentResource>,
-    languages: BTreeSet<LanguageIdentifier>,
-    pub(crate) static_morse: bool,
-    pub(crate) fallback_bindings: BTreeMap<String, BindingSource>,
-    pub(crate) inherited_bindings: BTreeMap<String, BindingSource>,
-    /// Sources reached by this fragment's native references.
-    pub bindings: BTreeMap<String, BindingSource>,
-}
-
-impl CompiledText {
-    /// Return the checked inline pattern in an eligible catalog language.
-    pub(super) fn pattern_for(&self, language: &LanguageIdentifier) -> Option<&ast::Pattern<&str>> {
-        if !self.languages.contains(language) {
-            return None;
-        }
-        self.resource
-            .get_entry(0)
-            .and_then(message_entry)
-            .and_then(|message| message.value.as_ref())
-    }
-}
-
-fn message_entry<S>(entry: &ast::Entry<S>) -> Option<&ast::Message<S>> {
-    match entry {
-        ast::Entry::Message(message) => Some(message),
-        _ => None,
-    }
-}
-
-impl std::fmt::Debug for CompiledText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CompiledText")
-    }
-}
-impl PartialEq for CompiledText {
-    fn eq(&self, other: &Self) -> bool {
-        self.resource.source() == other.resource.source()
-            && self.languages == other.languages
-            && self.bindings == other.bindings
-            && self.fallback_bindings == other.fallback_bindings
-            && self.inherited_bindings == other.inherited_bindings
-    }
-}
-impl Eq for CompiledText {}
-
-impl MessageCatalog {
-    /// Materialized English messages with all three native attributes.
-    pub(crate) fn named_ids(&self) -> impl Iterator<Item = &str> {
-        self.english
-            .resource
-            .entries()
-            .filter_map(message_entry)
-            .filter_map(|message| {
-                ATTRIBUTES
-                    .iter()
-                    .all(|attr| message.attributes.iter().any(|a| a.id.name == *attr))
-                    .then_some(message.id.name)
-            })
-    }
-
-    /// Compile an ordinary textual part against the projected English and selected-locale
-    /// bundles. A missing optional native reference can use the whole English form.
-    pub fn compile_text(
-        &self,
-        pattern: NativePattern,
-        declared: &BTreeMap<String, BindingSource>,
-        messages: &BTreeMap<String, LocalizedMessage>,
-    ) -> Result<CompiledText, CatalogError> {
-        if !pattern.static_forms_fit(false) {
-            return Err(CatalogError::InvalidMessage);
-        }
-        let mut bindings = BTreeMap::new();
-        let deps = pattern.dependencies();
-        let mut fallback_bindings = BTreeMap::new();
-        let mut inherited_bindings = BTreeMap::new();
-        let mut languages = BTreeSet::new();
-        let root = key("", None, false);
-        for (index, layer) in std::iter::once(&self.english)
-            .chain(&self.overlays)
-            .enumerate()
-        {
-            let graph = layer
-                .dependencies
-                .get()
-                .ok_or(CatalogError::InvalidMessage)?;
-            for previous in &layer.lower {
-                let old = previous.dependencies.get().expect("projected fallback");
-                if let Ok(sources) = closure(
-                    &root,
-                    old,
-                    if previous.inherited {
-                        &self.inherited_definitions
-                    } else {
-                        messages
-                    },
-                    Some((&deps, declared)),
-                ) {
-                    for (name, source) in sources {
-                        bind(
-                            if previous.inherited {
-                                &mut inherited_bindings
-                            } else {
-                                &mut fallback_bindings
-                            },
-                            &name,
-                            &source,
-                        )?;
-                    }
-                }
-            }
-            match closure(&root, graph, messages, Some((&deps, declared))) {
-                Ok(sources) => {
-                    for (name, source) in &sources {
-                        bind(&mut bindings, name, source)?;
-                    }
-                    languages.extend(layer.bundle.locales.first().cloned());
-                }
-                Err(e) if index == 0 => return Err(e),
-                Err(_) => {}
-            }
-        }
-        let static_morse = pattern.static_forms_fit(true);
-        let mut value = pattern.0;
-        if value.elements.is_empty() {
-            value.elements.push(ast::PatternElement::Placeable {
-                expression: ast::Expression::Inline(ast::InlineExpression::StringLiteral {
-                    value: String::new(),
-                }),
-            });
-        }
-        let source = serializer::serialize(&ast::Resource {
-            body: vec![ast::Entry::Message(ast::Message {
-                id: ast::Identifier {
-                    name: "fragment".into(),
-                },
-                value: Some(value),
-                attributes: Vec::new(),
-                comment: None,
-            })],
-        });
-        let resource = fluent_bundle::FluentResource::try_new(source)
-            .map_err(|_| CatalogError::InvalidMessage)?;
-        Ok(CompiledText {
-            resource: std::sync::Arc::new(resource),
-            languages,
-            static_morse,
-            fallback_bindings,
-            inherited_bindings,
-            bindings,
-        })
-    }
-
-    /// Format a native part in the existing catalog. Its bytes never enter a parser.
-    pub fn format_text(
-        &self,
-        fragment: &CompiledText,
-        args: &BTreeMap<String, super::MessageArgument>,
-    ) -> Result<super::MessageForms, CatalogError> {
-        self.format_text_for(fragment, args, false)
-    }
-
-    pub(crate) fn format_text_for(
-        &self,
-        fragment: &CompiledText,
-        args: &BTreeMap<String, super::MessageArgument>,
-        spoken: bool,
-    ) -> Result<super::MessageForms, CatalogError> {
-        self.format_text_scoped(fragment, args, None, spoken, false)
-    }
-
-    pub(crate) fn validate_fragment(
-        &self,
-        fragment: &CompiledText,
-        args: &BTreeMap<String, super::MessageArgument>,
-        spoken: bool,
-    ) -> Result<super::MessageForms, CatalogError> {
-        self.format_text_scoped(fragment, args, None, spoken, true)?;
-        self.format_text_for(fragment, args, spoken)
-    }
-
-    pub(crate) fn format_text_scoped(
-        &self,
-        fragment: &CompiledText,
-        current: &BTreeMap<String, super::MessageArgument>,
-        inherited: Option<&super::InheritedArguments>,
-        spoken: bool,
-        english_only: bool,
-    ) -> Result<super::MessageForms, CatalogError> {
-        self.format_candidates(
-            english_only,
-            |_| super::MAX_MESSAGE_BYTES,
-            |layer, attribute| {
-                let args = super::named_arguments(
-                    if layer.inherited {
-                        inherited.map_or(current, |site| &site.available)
-                    } else {
-                        current
-                    },
-                    attribute,
-                );
-                let bundle = &layer.bundle;
-                let pattern = fragment.pattern_for(bundle.locales.first()?)?;
-                super::format_candidate_pattern(
-                    bundle,
-                    pattern,
-                    &args,
-                    inherited.filter(|_| layer.inherited),
-                    |text| {
-                        !spoken
-                            || attribute != "morse"
-                            || crate::runtime::morse_text(text).is_some()
-                    },
-                )
-            },
-        )
     }
 }

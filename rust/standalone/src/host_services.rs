@@ -1,21 +1,23 @@
 //! Asterisk-free host callbacks for the portable product runtime.
 
+/// Sole Standalone EchoLink gateway provider.
+pub mod echo_gateway;
+
 #[cfg(test)]
 #[path = "host_services/echo_tests.rs"]
 pub(crate) mod echo_tests;
 
+#[cfg(test)]
+use crate::iax::IaxError;
 use crate::{
     abi, directory,
-    iax::{IaxClient, IaxError, IaxEvent, IaxPeer},
+    iax::{IaxClient, IaxEvent, IaxPeer},
     radio_host::{
         RadioHostContext, peer_bind_radio, radio_activate, radio_destroy, radio_site_bind,
         radio_site_publish, radio_site_snapshot,
     },
 };
-use rptadv_peer_support::echolink::{
-    abi as echo,
-    host::{HostPeer, Registration},
-};
+use rptadv_peer_support::echolink::abi as echo;
 use std::{
     ffi::{c_char, c_void},
     mem::size_of,
@@ -32,7 +34,8 @@ pub struct StandaloneHostContext {
     managed_network: Arc<std::sync::OnceLock<ManagedNetwork>>,
     phone: Option<rptadv_private_phone_host::selection::PhoneHost>,
     asl: Option<managed_asl::Frontend>,
-    managed_echo: Option<managed_echo::Frontend>,
+    asl_outbound: Option<crate::iax::gateway_outbound::Outbound>,
+    echo_gateway: Option<echo_gateway::Frontend>,
 }
 
 /// An executor cannot publish peers until its jitter provider is available.
@@ -92,32 +95,44 @@ pub struct HostServicesOwner {
 }
 
 mod managed_asl;
-type EchoHostContext = StandaloneHostContext;
-#[path = "../../peer-support/frontend/managed_echo.rs"]
-mod managed_echo;
 mod private_transport;
 impl HostServicesOwner {
     pub(crate) fn install_managed_echo(
         &mut self,
         descriptors: &crate::providers::ProductRuntimeDescriptors,
     ) -> Result<(), crate::runtime::RuntimeError> {
-        self.context.managed_echo = Some(managed_echo::Frontend::new(
-            ptr::from_ref(descriptors.control).cast(),
-            descriptors
-                .product
-                .incoming
-                .ok_or(crate::runtime::RuntimeError::InvalidDescriptor)?,
-            None,
-        ));
-        self.descriptor.managed_echo_provider = &managed_echo::OPERATIONS;
-        Ok(())
+        let incoming = descriptors
+            .product
+            .incoming
+            .ok_or(crate::runtime::RuntimeError::InvalidDescriptor)?;
+        let gateway = echo_gateway::Gateway::systemd()
+            .map_err(|_| crate::runtime::RuntimeError::InvalidDescriptor)?;
+        self.install_echo_gateway(gateway, incoming)
     }
     pub(crate) fn install_asl(&mut self) -> Result<(), crate::runtime::RuntimeError> {
-        let access = self.network_access();
-        self.context.asl = Some(
-            managed_asl::Frontend::start(access)
-                .map_err(|_| crate::runtime::RuntimeError::Start)?,
-        );
+        let station = uuid::Uuid::new_v4();
+        let sdk = unsafe {
+            gateway_pcm::Sdk::load_verified(std::path::Path::new("librptadv_gateway_pcm.so.1"))
+        }
+        .map_err(|_| crate::runtime::RuntimeError::Start)?;
+        self.install_grouped_asl(managed_asl::GroupConfig::new(station, sdk))
+    }
+
+    fn install_grouped_asl(
+        &mut self,
+        config: managed_asl::GroupConfig,
+    ) -> Result<(), crate::runtime::RuntimeError> {
+        // Both owners are installed together under this exclusive host borrow.
+        if self.context.asl.is_some() {
+            return Err(crate::runtime::RuntimeError::Start);
+        }
+        let outbound =
+            crate::iax::gateway_outbound::Outbound::new(config.sdk.clone(), config.station)
+                .map_err(|_| crate::runtime::RuntimeError::Start)?;
+        let frontend = managed_asl::Frontend::start(config)
+            .map_err(|_| crate::runtime::RuntimeError::Start)?;
+        self.context.asl = Some(frontend);
+        self.context.asl_outbound = Some(outbound);
         self.descriptor.asl_provider = &managed_asl::OPERATIONS;
         Ok(())
     }
@@ -222,6 +237,7 @@ impl PeerIngress {
         Ok(())
     }
 
+    #[cfg(test)]
     fn prepare_playout(
         &self,
         peer: &mut IaxPeer,
@@ -275,7 +291,8 @@ impl HostServicesOwner {
             managed_network: Arc::default(),
             phone: None,
             asl: None,
-            managed_echo: None,
+            asl_outbound: None,
+            echo_gateway: None,
         });
         let descriptor = Box::new(abi::rptadv_host_services_v11 {
             struct_size: size_of::<abi::rptadv_host_services_v11>() as u32,
@@ -345,9 +362,9 @@ impl HostServicesOwner {
 
     /// Put one peer handle into the representation used by the host-services callbacks.
     pub fn peer_handle(&self, peer: IaxPeer, local: &str, remote: &str) -> *mut c_void {
-        Box::into_raw(Box::new(PeerHandle::Iax(IaxHandle::new(
+        Box::into_raw(Box::new(PeerHandle::Iax(Box::new(IaxHandle::new(
             peer, local, remote,
-        ))))
+        )))))
         .cast()
     }
 
@@ -387,29 +404,35 @@ unsafe extern "C" fn echo_account_status(
         ) else {
             return -1;
         };
-        if let Some(managed) = &context.managed_echo {
-            let Ok(account) = managed.observe(local) else {
-                return -1;
-            };
-            if let Some(account) = account {
-                let line = rptadv_peer_support::echolink::host::describe_account(local, &account);
-                unsafe { sink(sink_context, line.as_ptr().cast(), line.len()) };
-            }
-            return 0;
+        let account = context
+            .echo_gateway
+            .as_ref()
+            .and_then(|gateway| gateway.observation(local.parse().ok()?))
+            .map(|(_, status)| status);
+        if let Some(account) = account {
+            let line = rptadv_peer_support::echolink::host::describe_account(local, &account);
+            unsafe { sink(sink_context, line.as_ptr().cast(), line.len()) };
         }
         0
     })
 }
 
-/// Transfer an already claimed incoming QSO using this host's actual enum layout.
+/// Transfer an already claimed gateway QSO using this host's real enum layout.
 /// # Safety
-/// Product code remains callable through the account's admission-drain barrier.
-/// The peer was claimed through incoming admission, which requires its source.
-pub(crate) unsafe fn incoming_echo(
+/// Product stays loaded through the account's admission-drain barrier.
+unsafe fn incoming_claimed(
     incoming: unsafe extern "C" fn(*const abi::rptadv_incoming_peer_v1, *mut c_void) -> i32,
-    peer: Arc<rptadv_peer_support::echolink::host::Peer>,
+    peer: EchoPeer,
 ) {
-    let source = peer.identity().source.expect("claimed incoming source");
+    if !peer.current() {
+        return;
+    }
+    let (station, remote, source) = (
+        peer.local.as_str(),
+        peer.remote.as_str(),
+        peer.identity.source,
+    );
+    let Some(source) = source else { return };
     let source = source.ip().to_string();
     let bytes = |text: &str| abi::rptadv_peer_bytes_v1 {
         data: text.as_ptr(),
@@ -419,8 +442,8 @@ pub(crate) unsafe fn incoming_echo(
         struct_size: size_of::<abi::rptadv_incoming_peer_v1>() as u32,
         abi_version: 1,
         protocol: 2,
-        local: bytes(peer.station()),
-        remote: bytes(peer.remote()),
+        local: bytes(station),
+        remote: bytes(remote),
         source: bytes(&source),
     };
     let handle = Box::into_raw(Box::new(PeerHandle::Echo(peer))).cast();
@@ -429,20 +452,72 @@ pub(crate) unsafe fn incoming_echo(
     }
 }
 
-type PeerHandle = HostPeer<IaxHandle, rptadv_private_phone_host::calls::PrivateCall>;
+type EchoPeer = Box<echo_gateway::qso::Peer>;
+
+#[path = "host_services/gateway_peer.rs"]
+mod gateway_peer;
+
+use self::PeerHandle as HostPeer;
+
+enum PeerHandle {
+    Iax(Box<IaxHandle>),
+    Echo(EchoPeer),
+    Phone(rptadv_private_phone_host::calls::PrivateCall),
+    Gateway(Box<GatewayPeer>),
+}
+
+unsafe fn peer_codec_name<'a>(peer: *const c_void) -> Option<std::borrow::Cow<'a, str>> {
+    match unsafe { peer.cast::<PeerHandle>().as_ref() }? {
+        HostPeer::Gateway(peer) => Some(std::borrow::Cow::Borrowed(&peer.codec)),
+        HostPeer::Iax(peer) => peer.peer.codec().map(std::borrow::Cow::Owned),
+        HostPeer::Echo(_) | HostPeer::Phone(_) => None,
+    }
+}
+
+struct GatewayPeer {
+    media: gateway_peer::Handle,
+    member: managed_asl::peers::Member,
+}
+impl std::ops::Deref for GatewayPeer {
+    type Target = gateway_peer::Handle;
+    fn deref(&self) -> &Self::Target {
+        &self.media
+    }
+}
+impl std::ops::DerefMut for GatewayPeer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.media
+    }
+}
+
+fn gateway_peer(
+    sdk: gateway_pcm::Sdk,
+    media: crate::iax::gateway_outbound::Media,
+    local: String,
+    remote: String,
+    stop: tokio::sync::oneshot::Sender<()>,
+    member: managed_asl::peers::Member,
+) -> Option<Box<PeerHandle>> {
+    let media = gateway_peer::Handle::new(sdk, media, local, remote, stop)?;
+    Some(Box::new(HostPeer::Gateway(Box::new(GatewayPeer {
+        media,
+        member,
+    }))))
+}
+
 // Native tokens belong to the existing IAX executor; Echo tokens retain their
 // shared provider/QSO owner. Never pass one protocol's token to another runtime.
 enum PeerRegistration {
     Phone(rptadv_private_phone_host::calls::Registration),
-    Iax(*mut c_void, Option<managed_asl::peers::Attach>),
-    Echo(Registration),
+    Iax(*mut c_void),
+    Echo(gateway_pcm::Registration),
+    Gateway(gateway_pcm::Registration, managed_asl::peers::Attach),
 }
 struct IaxHandle {
     peer: IaxPeer,
     samples: Vec<f32>,
     local: String,
     remote: String,
-    managed: Option<managed_asl::peers::Member>,
 }
 impl IaxHandle {
     fn new(peer: IaxPeer, local: &str, remote: &str) -> Self {
@@ -451,7 +526,6 @@ impl IaxHandle {
             samples: vec![0.0; 4096],
             local: local.into(),
             remote: remote.into(),
-            managed: None,
         }
     }
 }
@@ -461,13 +535,13 @@ impl IaxHandle {
 unsafe fn iax_peer_mut<'a>(peer: *mut c_void) -> Option<&'a mut IaxHandle> {
     match unsafe { peer.cast::<PeerHandle>().as_mut() }? {
         HostPeer::Iax(peer) => Some(peer),
-        HostPeer::Echo(_) | HostPeer::Phone(_) => None,
+        HostPeer::Echo(_) | HostPeer::Phone(_) | HostPeer::Gateway(_) => None,
     }
 }
 unsafe fn iax_peer_ref<'a>(peer: *const c_void) -> Option<&'a IaxHandle> {
     match unsafe { peer.cast::<PeerHandle>().as_ref() }? {
         HostPeer::Iax(peer) => Some(peer),
-        HostPeer::Echo(_) | HostPeer::Phone(_) => None,
+        HostPeer::Echo(_) | HostPeer::Phone(_) | HostPeer::Gateway(_) => None,
     }
 }
 
@@ -512,23 +586,29 @@ unsafe extern "C" fn peer_info(
                     peer.local.as_str(),
                     "",
                 ),
+                HostPeer::Gateway(peer) => {
+                    if !peer.live() {
+                        return -1;
+                    }
+                    (1, 15, 0, 0, peer.remote.as_str(), peer.local.as_str(), "")
+                }
                 HostPeer::Echo(peer) => {
-                    if context
-                        .managed_echo
-                        .as_ref()
-                        .is_some_and(|h| !h.current(peer))
+                    if !peer.current()
+                        || context
+                            .echo_gateway
+                            .as_ref()
+                            .is_some_and(echo_gateway::Frontend::is_closing)
                     {
                         return -1;
                     }
-                    let identity = peer.identity();
                     (
                         2,
-                        identity.host_capabilities(),
-                        identity.account_generation,
-                        identity.qso_generation,
-                        peer.remote(),
-                        peer.station(),
-                        identity.callsign.as_str(),
+                        19 | (u32::from(peer.identity.text) << 2),
+                        peer.generation,
+                        peer.identity.generation,
+                        peer.remote.as_str(),
+                        peer.local.as_str(),
+                        peer.identity.callsign.as_str(),
                     )
                 }
             };
@@ -564,6 +644,12 @@ unsafe extern "C" fn peer_info(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static ECHO_ATTACH_TEST_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 unsafe extern "C" fn peer_step_attach(
     context: *mut c_void,
     peer: *mut c_void,
@@ -589,28 +675,39 @@ unsafe extern "C" fn peer_step_attach(
             };
         }
         if let Some(HostPeer::Echo(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
-            let Some(host) = (unsafe { context.cast::<StandaloneHostContext>().as_ref() }) else {
+            let Some(owner) = (unsafe { context.cast::<StandaloneHostContext>().as_ref() }) else {
                 return -1;
             };
-            if host.managed_echo.as_ref().is_some_and(|h| !h.current(peer)) {
-                return -1;
-            }
-            // Copy retention before attach, which may immediately reenter this handle.
-            let peer = std::sync::Arc::clone(peer);
-            return match unsafe { peer.attach(step, step_context) } {
-                Ok(token) => {
-                    if host
-                        .managed_echo
+            let closing = owner
+                .echo_gateway
+                .as_ref()
+                .map(echo_gateway::Frontend::closing_flag);
+            let current = peer.callback_current();
+            let authorized = || {
+                current()
+                    && !closing
                         .as_ref()
-                        .is_some_and(|h| !h.current(&peer))
-                    {
-                        drop(token);
-                        return -1;
-                    }
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            };
+            let Some(step) = step.filter(|_| authorized()) else {
+                return -1;
+            };
+            // Neither caller-owned borrow survives a reentrant native callback.
+            let clock = Arc::clone(&peer.clock);
+            let result = unsafe { clock.attach(step, step_context) };
+            #[cfg(test)]
+            ECHO_ATTACH_TEST_WAIT.with(|wait| {
+                if let Some(wait) = wait.borrow_mut().take() {
+                    wait.recv_timeout(std::time::Duration::from_secs(2))
+                        .expect("native callback must revoke the attached peer");
+                }
+            });
+            return match result {
+                Ok(token) if authorized() => {
                     *output = Box::into_raw(Box::new(PeerRegistration::Echo(token))).cast();
                     0
                 }
-                Err(_) => -1,
+                _ => -1,
             };
         }
         let (Some(context), Some(step)) = (
@@ -619,22 +716,31 @@ unsafe extern "C" fn peer_step_attach(
         ) else {
             return -1;
         };
+        if let Some(HostPeer::Gateway(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
+            if !peer.live() {
+                return -1;
+            }
+            let Some(member) = peer.member.attaching() else {
+                return -1;
+            };
+            let clock = Arc::clone(&peer.clock);
+            let result = unsafe { clock.attach(step, step_context) };
+            member.completed(result.is_ok());
+            let Ok(token) = result else {
+                return -1;
+            };
+            *output = Box::into_raw(Box::new(PeerRegistration::Gateway(token, member))).cast();
+            return 0;
+        }
         let Some(ingress) = context.selected_ingress() else {
             return -1;
         };
         // End the wrapper borrow before attach: its callback may immediately read it.
-        let (raw_peer, needs_jitter, member) = {
+        let (raw_peer, needs_jitter) = {
             let Some(peer) = (unsafe { iax_peer_ref(peer) }) else {
                 return -1;
             };
-            let member = match &peer.managed {
-                Some(member) => match member.attaching() {
-                    Some(ticket) => Some(ticket),
-                    None => return -1,
-                },
-                None => None,
-            };
-            (peer.peer.raw_handle(), peer.peer.playout.is_none(), member)
+            (peer.peer.raw_handle(), peer.peer.playout.is_none())
         };
         if needs_jitter {
             // An ingress selected lazily has no incumbent. The managed handoff
@@ -654,20 +760,12 @@ unsafe extern "C" fn peer_step_attach(
         }
         match unsafe { ingress.executor.attach(raw_peer, step, step_context) } {
             Ok(token) => {
-                let registration = Box::new(PeerRegistration::Iax(token, member));
+                let registration = Box::new(PeerRegistration::Iax(token));
                 let raw = Box::into_raw(registration);
                 *output = raw.cast();
-                if let PeerRegistration::Iax(_, Some(member)) = unsafe { &*raw } {
-                    member.completed(true);
-                }
                 0
             }
-            Err(_) => {
-                if let Some(member) = member {
-                    member.completed(false);
-                }
-                -1
-            }
+            Err(_) => -1,
         }
     })
 }
@@ -676,10 +774,11 @@ unsafe extern "C" fn peer_step_stop(context: *mut c_void, token: *mut c_void) {
     match unsafe { token.cast::<PeerRegistration>().as_ref() } {
         Some(PeerRegistration::Phone(token)) => token.request_stop(),
         Some(PeerRegistration::Echo(token)) => token.stop(),
-        Some(PeerRegistration::Iax(token, member)) => {
-            if let Some(member) = member {
-                member.retiring();
-            }
+        Some(PeerRegistration::Gateway(token, member)) => {
+            member.retiring();
+            token.stop();
+        }
+        Some(PeerRegistration::Iax(token)) => {
             if let Some(ingress) = unsafe { context.cast::<StandaloneHostContext>().as_ref() }
                 .and_then(StandaloneHostContext::selected_ingress)
             {
@@ -704,10 +803,7 @@ unsafe extern "C" fn peer_observe(
             return -1;
         }
         if let Some(HostPeer::Echo(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
-            let raw = match unsafe { peer.observe() } {
-                Ok(raw) => raw,
-                Err(_) => return -1,
-            };
+            let raw = unsafe { peer.snapshot() };
             let mut result: abi::rptadv_peer_observation_v1 = unsafe { std::mem::zeroed() };
             result.struct_size = size_of::<abi::rptadv_peer_observation_v1>() as u32;
             result.abi_version = 1;
@@ -804,10 +900,11 @@ unsafe extern "C" fn peer_step_detach(context: *mut c_void, token: *mut c_void) 
     match *token {
         PeerRegistration::Phone(token) => drop(token),
         PeerRegistration::Echo(token) => drop(token),
-        PeerRegistration::Iax(token, member) => {
-            if let Some(member) = member {
-                member.retiring();
-            }
+        PeerRegistration::Gateway(token, member) => {
+            member.retiring();
+            drop(token);
+        }
+        PeerRegistration::Iax(token) => {
             if let Some(ingress) = unsafe { context.cast::<StandaloneHostContext>().as_ref() }
                 .and_then(StandaloneHostContext::selected_ingress)
             {
@@ -982,16 +1079,17 @@ unsafe extern "C" fn peer_dial(
         if unsafe { current(current_context) } == 0 {
             return -1;
         }
-        let peer = destination
-            .strip_prefix("EchoLink/")
-            .and_then(|node| node.parse::<u32>().ok())
-            .and_then(|node| context.managed_echo.as_ref()?.dial(local, node));
-        let Some(peer) = peer else {
+        let Some(gateway) = &context.echo_gateway else {
             return -1;
         };
-        if unsafe { current(current_context) } == 0 {
+        let now = || (unsafe { current(current_context) }) != 0;
+        let peer = destination
+            .strip_prefix("EchoLink/")
+            .and_then(|s| s.parse().ok())
+            .and_then(|id| gateway.dial(local, id, now));
+        let Some(peer) = peer.filter(|p| p.selected(now)) else {
             return -1;
-        }
+        };
         *output = Box::into_raw(Box::new(PeerHandle::Echo(peer))).cast();
         0
     })
@@ -1001,12 +1099,20 @@ unsafe extern "C" fn peer_rate(_: *mut c_void, peer: *const c_void) -> u32 {
     match unsafe { peer.cast::<PeerHandle>().as_ref() } {
         Some(HostPeer::Phone(call)) => call.rate(),
         Some(HostPeer::Echo(_)) => 8000,
+        Some(HostPeer::Gateway(peer)) => peer.rate,
         Some(HostPeer::Iax(peer)) => peer.peer.sample_rate_hz(),
         None => 0,
     }
 }
 
 unsafe extern "C" fn peer_ready(_: *mut c_void, peer: *mut c_void) -> i32 {
+    if let Some(HostPeer::Gateway(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
+        return if peer.live() {
+            1
+        } else {
+            abi::RPTADV_PEER_REMOTE_HANGUP
+        };
+    }
     if let Some(HostPeer::Phone(call)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
         return i32::from(call.established());
     }
@@ -1023,6 +1129,9 @@ unsafe extern "C" fn peer_read(
     event_context: *mut c_void,
 ) -> i32 {
     boundary(-1, || {
+        if let Some(HostPeer::Gateway(peer)) = unsafe { peer.cast::<PeerHandle>().as_mut() } {
+            return event.map_or(-1, |event| unsafe { peer.read(event, event_context) });
+        }
         let (Some(peer), Some(event)) = (unsafe { iax_peer_mut(peer) }, event) else {
             return -1;
         };
@@ -1079,6 +1188,9 @@ unsafe extern "C" fn peer_send_text(
     text: *const c_char,
     length: usize,
 ) -> i32 {
+    if let Some(HostPeer::Gateway(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
+        return unsafe { input(text, length) }.map_or(-1, |text| peer.send_text(text.as_bytes()));
+    }
     boundary(-1, || {
         let (Some(peer), Some(text)) = (unsafe { iax_peer_mut(peer) }, unsafe {
             input(text, length)
@@ -1094,6 +1206,9 @@ unsafe extern "C" fn peer_send_text(
 }
 
 unsafe extern "C" fn peer_send_digit(_: *mut c_void, peer: *mut c_void, digit: u8) -> i32 {
+    if let Some(HostPeer::Gateway(peer)) = unsafe { peer.cast::<PeerHandle>().as_mut() } {
+        return peer.send_digit(digit);
+    }
     if let Some(HostPeer::Phone(call)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
         return call.send_digit(digit).unwrap_or(-1);
     }
@@ -1147,7 +1262,7 @@ unsafe extern "C" fn peer_prepare_audio(
         };
         Some((pcm, output))
     };
-    boundary(-1, || match unsafe { peer.cast::<PeerHandle>().as_ref() } {
+    boundary(-1, || match unsafe { peer.cast::<PeerHandle>().as_mut() } {
         Some(HostPeer::Phone(call)) => unsafe {
             rptadv_private_phone_host::frontend::prepare_audio(
                 call,
@@ -1159,12 +1274,13 @@ unsafe extern "C" fn peer_prepare_audio(
                 result.cast(),
             )
         },
-        Some(HostPeer::Echo(peer)) => buffers().map_or(-1, |(pcm, output)| {
-            unsafe { peer.prepare_audio(pcm, output, flush, result.cast()) }
-                .map_or(-1, |()| unsafe { (*result).status as i32 })
+        Some(HostPeer::Echo(peer)) => buffers().map_or(-1, |(pcm, output)| unsafe {
+            peer.serial(|io| io.tx.prepare(pcm, output, flush, &mut *result))
         }),
-        Some(HostPeer::Iax(_)) => buffers().map_or(-1, |(pcm, output)| {
-            let peer = unsafe { iax_peer_mut(peer) }.unwrap();
+        Some(HostPeer::Gateway(peer)) => buffers().map_or(-1, |(pcm, output)| {
+            peer.prepare(pcm, output, flush, unsafe { &mut *result })
+        }),
+        Some(HostPeer::Iax(peer)) => buffers().map_or(-1, |(pcm, output)| {
             peer.peer
                 .prepare_audio(pcm, output, flush, unsafe { &mut *result })
         }),
@@ -1172,12 +1288,15 @@ unsafe extern "C" fn peer_prepare_audio(
     })
 }
 unsafe extern "C" fn peer_reset_encoder(_: *mut c_void, peer: *mut c_void) -> i32 {
+    if let Some(HostPeer::Gateway(peer)) = unsafe { peer.cast::<PeerHandle>().as_mut() } {
+        return peer.reset();
+    }
     if let Some(HostPeer::Phone(call)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
         return call.reset_encoder().map_or(-1, |()| 0);
     }
     boundary(-1, || {
         if let Some(HostPeer::Echo(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
-            return unsafe { peer.reset_encoder() }.map_or(-1, |()| 0);
+            return unsafe { peer.serial(|io| io.tx.reset()) };
         }
         unsafe { iax_peer_mut(peer) }.map_or(-1, |peer| peer.peer.reset_encoder())
     })
@@ -1201,13 +1320,16 @@ unsafe extern "C" fn peer_send_prepared(
                 unsafe { std::slice::from_raw_parts(bytes, count) }
             }
         };
-        let result = match unsafe { peer.cast::<PeerHandle>().as_ref() } {
+        let result = match unsafe { peer.cast::<PeerHandle>().as_mut() } {
             Some(HostPeer::Echo(peer)) => {
-                unsafe { peer.send_prepared(payload(), frames, timestamp) }.map_err(|_| ())
+                return unsafe {
+                    peer.serial(|io| io.send(payload(), frames, peer.window.expires()))
+                };
             }
             Some(HostPeer::Phone(_)) => return -1,
-            Some(HostPeer::Iax(_)) => unsafe { iax_peer_mut(peer) }
-                .unwrap()
+            Some(HostPeer::Gateway(peer)) => peer.send(payload(), frames, timestamp),
+
+            Some(HostPeer::Iax(peer)) => peer
                 .peer
                 .send_prepared(payload(), frames, timestamp)
                 .map_err(|_| ()),
@@ -1221,13 +1343,14 @@ unsafe extern "C" fn peer_send_prepared(
     })
 }
 unsafe extern "C" fn peer_elapsed_ms(_: *mut c_void, peer: *mut c_void) -> u32 {
+    if let Some(HostPeer::Gateway(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
+        return peer.elapsed();
+    }
     if let Some(HostPeer::Phone(call)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
         return call.elapsed_ms().unwrap_or(u32::MAX);
     }
     if let Some(HostPeer::Echo(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
-        return peer
-            .elapsed_ms()
-            .map_or(0, |value| value.min(u64::from(u32::MAX)) as u32);
+        return peer.elapsed();
     }
     unsafe { iax_peer_ref(peer) }.map_or(0, |peer| peer.peer.elapsed_ms())
 }
@@ -1235,7 +1358,8 @@ unsafe extern "C" fn peer_step_wake(context: *mut c_void, registration: *mut c_v
     match unsafe { registration.cast::<PeerRegistration>().as_ref() } {
         Some(PeerRegistration::Phone(token)) => token.wake(),
         Some(PeerRegistration::Echo(token)) => token.wake(),
-        Some(PeerRegistration::Iax(token, _)) => {
+        Some(PeerRegistration::Gateway(token, _)) => token.wake(),
+        Some(PeerRegistration::Iax(token)) => {
             if let Some(ingress) = unsafe { context.cast::<StandaloneHostContext>().as_ref() }
                 .and_then(StandaloneHostContext::selected_ingress)
             {
@@ -1246,11 +1370,16 @@ unsafe extern "C" fn peer_step_wake(context: *mut c_void, registration: *mut c_v
     }
 }
 unsafe extern "C" fn peer_set_deadline(context: *mut c_void, peer: *mut c_void, after: u64) -> i32 {
+    if let Some(HostPeer::Gateway(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
+        peer.clock.set_deadline(after);
+        return 0;
+    }
     if let Some(HostPeer::Phone(call)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
         return call.set_deadline(after).map_or(-1, |()| 0);
     }
     if let Some(HostPeer::Echo(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
-        return unsafe { peer.set_deadline(after) }.map_or(-1, |()| 0);
+        peer.clock.set_deadline(after);
+        return 0;
     }
     let (Some(context), Some(peer)) = (
         unsafe { context.cast::<StandaloneHostContext>().as_ref() },
@@ -1285,63 +1414,28 @@ unsafe extern "C" fn peer_read_source(
         {
             return -1;
         }
-        let Some(HostPeer::Echo(peer)) = (unsafe { peer.cast::<PeerHandle>().as_ref() }) else {
-            return -1;
-        };
-        let output = unsafe { &mut *output };
-        // Echo consumes only the original 32-byte source prefix, including when
-        // the sender can also provide ordered private-phone digits and timing.
-        let Ok(sink) = (unsafe { echo::PcmSink::from_host_prefix(sink.cast()) }) else {
-            return -1;
-        };
-        struct Text {
-            callback: abi::rptadv_peer_source_text_v1,
-            context: *mut c_void,
+        if let Some(HostPeer::Echo(peer)) = unsafe { peer.cast::<PeerHandle>().as_ref() } {
+            let Ok(sink) = (unsafe { echo::PcmSink::from_host_prefix(sink.cast()) }) else {
+                return -1;
+            };
+            let span = |bytes: &[u8]| abi::rptadv_peer_bytes_v1 {
+                data: bytes.as_ptr(),
+                length: bytes.len(),
+            };
+            return unsafe {
+                peer.read(
+                    completion,
+                    sink.as_ref(),
+                    |message| {
+                        if let Some(callback) = text {
+                            callback(text_context, span(message.sender()), span(message.body()));
+                        }
+                    },
+                    &mut *output,
+                )
+            };
         }
-        unsafe extern "C" fn forward(
-            context: *mut c_void,
-            sender: echo::ByteSpan,
-            body: echo::ByteSpan,
-        ) {
-            let text = unsafe { &*context.cast::<Text>() };
-            if let Some(callback) = text.callback {
-                unsafe {
-                    callback(
-                        text.context,
-                        abi::rptadv_peer_bytes_v1 {
-                            data: sender.data,
-                            length: sender.length,
-                        },
-                        abi::rptadv_peer_bytes_v1 {
-                            data: body.data,
-                            length: body.length,
-                        },
-                    )
-                };
-            }
-        }
-        let mut text = Text {
-            callback: text,
-            context: text_context,
-        };
-        match unsafe {
-            peer.read(
-                completion,
-                sink.as_ref(),
-                Some(forward),
-                ptr::from_mut(&mut text).cast(),
-            )
-        } {
-            Ok(result) => {
-                output.progress = result.progress;
-                output.activity = result.activity;
-                output.finish_pending = result.finish_pending;
-                output.state = result.state;
-                output.represented_node_number = result.represented_node_number;
-                0
-            }
-            Err(_) => -1,
-        }
+        -1
     })
 }
 
@@ -1352,14 +1446,14 @@ unsafe extern "C" fn peer_send_human_text(
     body: abi::rptadv_peer_bytes_v1,
 ) -> i32 {
     boundary(-1, || {
-        let Some(peer) = (unsafe { peer.cast::<PeerHandle>().as_ref() }) else {
+        let Some(HostPeer::Echo(peer)) = (unsafe { peer.cast::<PeerHandle>().as_ref() }) else {
             return -1;
         };
         let span = |value: abi::rptadv_peer_bytes_v1| echo::ByteSpan {
             data: value.data,
             length: value.length,
         };
-        unsafe { peer.send_human_text(span(sender), span(body)) }.map_or(-1, |()| 0)
+        unsafe { peer.send_text(span(sender), span(body)) }
     })
 }
 
@@ -2159,6 +2253,18 @@ mod tests {
             -1
         );
 
+        assert_eq!(
+            unsafe {
+                super::echo_account_status(
+                    api.context,
+                    local.as_ptr(),
+                    local.to_bytes().len(),
+                    None,
+                    ptr::null_mut(),
+                )
+            },
+            -1
+        );
         assert_eq!(unsafe { super::peer_rate(ptr::null_mut(), ptr::null()) }, 0);
         assert_eq!(
             unsafe { super::peer_ready(ptr::null_mut(), ptr::null_mut()) },
@@ -2356,6 +2462,7 @@ mod tests {
         }
 
         let peer = crate::iax::tests::peer_for_host_callback(0, false, false);
+        let codec = peer.codec();
         let handle = owner.peer_handle(peer, "1000", "2000");
         let mut info: abi::rptadv_peer_info_v1 = unsafe { std::mem::zeroed() };
         info.struct_size = size_of::<abi::rptadv_peer_info_v1>() as u32;
@@ -2363,6 +2470,10 @@ mod tests {
         assert_eq!(
             unsafe { super::peer_info(owner.descriptor().context, handle, &mut info) },
             0
+        );
+        assert_eq!(
+            unsafe { super::peer_codec_name(handle) }.map(|name| name.into_owned()),
+            codec
         );
         assert_eq!(
             (info.protocol, info.capabilities, info.callsign.length),
@@ -2537,9 +2648,9 @@ mod tests {
             let peer = dial_client
                 .dial(address, "524950", "506315", "", 5000)
                 .unwrap();
-            Box::into_raw(Box::new(PeerHandle::Iax(IaxHandle::new(
+            Box::into_raw(Box::new(PeerHandle::Iax(Box::new(IaxHandle::new(
                 peer, "524950", "506315",
-            )))) as usize
+            ))))) as usize
         });
 
         let deadline = Instant::now() + Duration::from_secs(6);
@@ -2616,8 +2727,21 @@ mod tests {
             assert_eq!(observed, [message]);
             observed.clear();
         }
+        // Exercise the existing preconfigured local playout handoff as well
+        // as the ordinary lazy jitter setup in the other profiles.
+        let prepared_playout = if profile == Some(4) {
+            let peer = unsafe { super::iax_peer_mut(peer as *mut c_void) }.unwrap();
+            let delays = crate::iax::playout::Delays::new(20, 40, 100).unwrap();
+            Some(
+                host.prepare_managed_playout(&mut peer.peer, delays)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         verify_async_audio(&host, peer as *mut c_void, &mut inbound, profile.is_none());
         unsafe { super::peer_destroy(ptr::null_mut(), peer as *mut c_void) };
+        drop(prepared_playout);
         drop(inbound);
 
         let dial_client = host.context.selected_ingress().unwrap().client.clone();
@@ -2811,7 +2935,7 @@ mod tests {
             if matching_context {
                 super::peer_step_detach(host.descriptor().context, token);
             } else {
-                let PeerRegistration::Iax(raw, _) = *token.cast::<PeerRegistration>() else {
+                let PeerRegistration::Iax(raw) = *token.cast::<PeerRegistration>() else {
                     panic!("native IAX registration expected")
                 };
                 // A bad foreign context must not dereference an IAX token. Keep

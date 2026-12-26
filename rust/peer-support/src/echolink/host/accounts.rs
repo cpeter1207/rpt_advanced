@@ -600,21 +600,86 @@ impl Accounts {
         station: [u8; 16],
         timing: super::super::JitterTiming,
     ) -> Result<DirectEntry, Error> {
-        if config.enabled != 1 || config.transport.kind != 0 {
+        unsafe { self.prepare_gateway(config, directory, None, station, timing) }
+    }
+
+    /// Prepare a worker-managed Direct or standard Proxy account using private
+    /// borrowed credentials. No native executor runs until explicit activation.
+    /// # Safety
+    /// Configuration and all supplied credential spans must be readable for
+    /// this synchronous call. The caller retains authorization of the exact row.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn prepare_gateway(
+        &self,
+        config: &abi::AccountConfig,
+        directory: abi::ByteSpan,
+        proxy: Option<abi::ByteSpan>,
+        station: [u8; 16],
+        timing: super::super::JitterTiming,
+    ) -> Result<DirectEntry, Error> {
+        unsafe {
+            self.prepare_gateway_with(config, directory, proxy, station, timing, |secrets| {
+                self.provider.prepare(config, secrets)
+            })
+        }
+    }
+
+    /// Prepare a worker-managed account with an explicitly opted-in receive interval.
+    ///
+    /// # Safety
+    /// All configuration and credential spans must remain readable for this call.
+    /// The caller retains authorization of the exact row. A provider without
+    /// the timing companion cannot prepare this account.
+    #[cfg(target_os = "linux")]
+    pub unsafe fn prepare_gateway_timed(
+        &self,
+        config: &abi::TimedAccountConfig,
+        directory: abi::ByteSpan,
+        proxy: Option<abi::ByteSpan>,
+        station: [u8; 16],
+        timing: super::super::JitterTiming,
+    ) -> Result<DirectEntry, Error> {
+        unsafe {
+            self.prepare_gateway_with(
+                &config.prefix,
+                directory,
+                proxy,
+                station,
+                timing,
+                |secrets| self.provider.prepare_timed(config, secrets),
+            )
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_gateway_with(
+        &self,
+        config: &abi::AccountConfig,
+        directory: abi::ByteSpan,
+        proxy: Option<abi::ByteSpan>,
+        station: [u8; 16],
+        timing: super::super::JitterTiming,
+        prepare: impl FnOnce(&abi::AccountSecrets) -> Result<Arc<Account>, Error>,
+    ) -> Result<DirectEntry, Error> {
+        if config.enabled != 1
+            || !matches!((config.transport.kind, proxy), (0, None) | (1, Some(_)))
+        {
             return Err(Error::Contract);
         }
         let secrets = abi::AccountSecrets {
             struct_size: size_of::<abi::AccountSecrets>() as u32,
             abi_version: 1,
             directory_password: directory,
-            proxy_password: abi::ByteSpan::default(),
+            proxy_password: proxy.unwrap_or_default(),
         };
-        let account = unsafe { self.provider.prepare(config, &secrets) }?;
+        let account = prepare(&secrets)?;
         account
             .station
             .set(uuid::Uuid::from_bytes(station).to_string())
             .map_err(|_| Error::Contract)?;
-        account.stage_jitter(timing)?;
+        if config.transport.kind == 0 {
+            account.stage_jitter(timing)?;
+        }
         Ok(DirectEntry(Entry::new(account, self)))
     }
 

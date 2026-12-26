@@ -15,5 +15,5 @@ pub mod working_files;
 #[cfg(target_os = "linux")]
 pub mod https;
 
-#[cfg(all(target_os = "linux", feature = "webrtc"))]
+#[cfg(target_os = "linux")]
 pub mod webrtc;

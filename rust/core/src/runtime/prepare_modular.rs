@@ -311,8 +311,9 @@ pub(in crate::runtime) fn controller(
         morse_frequency_hz: telemetry.morse.frequency_hz,
         morse_level_db: telemetry.morse.level_db,
     };
+    let authority = super::OrdinaryMediaAuthority::new(port, scope.messages.clone(), generation);
     let mut station = media
-        .station(&name, generation)
+        .station_for_scope(authority.clone())
         .map_err(|_| RuntimeError::Preparation)?;
     super::set_timeout_media(
         &mut controller,
@@ -323,5 +324,5 @@ pub(in crate::runtime) fn controller(
         civil,
     )?;
     station.start().map_err(|_| RuntimeError::Preparation)?;
-    Ok((controller, control, status, station, recipes))
+    Ok((controller, control, status, station, recipes, authority))
 }

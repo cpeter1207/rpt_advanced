@@ -77,6 +77,19 @@ lookups for normal dialing and admission. It supplies ASL3-equivalent
 receive/transmit gain adjustment, a connection-announcement mode of off, node number, callsign, or
 both, and configurable EchoLink telemetry output behavior.
 
+The controller reserves each manual outbound EchoLink target once per local
+station before starting a dial. Disabled accounts reject manual calls
+before dispatch. The account's `max_stations` also bounds outstanding
+manual attempts independently of final QSO admission. Canceled workers
+retain their slot until their attempt returns. The incoming handshake
+budget stays separate. Management reports admission
+when it hands work to the dial worker. Link status and audio require a
+confirmed answer that still owns the reservation. A matching disconnect,
+link policy reload or shutdown revokes the pending attempt. A later selection
+of the same target receives a fresh reservation. If worker creation fails,
+the station owner settles the attempt without waiting for the gateway.
+Permanent retries and scheduled links keep their existing owners.
+
 The owner approved the complete [EchoLink design](../../../docs/superpowers/specs/2026-10-28-echolink-interoperability-design.md)
 on 2026-10-28. Use released GPLv2-compatible Rust RTP/RTCP libraries where
 fixture tests prove they fit EchoLink's legacy wire variants. Keep any required

@@ -74,6 +74,22 @@ The audio, radio-control, and GPIO adapters are separate selected capabilities,
 not a single hardware-services facade. ADR 0028 assigns their ownership and
 requires them to replace the current `res_usbradio` dependency.
 
+### File decoding across service accounts
+
+The station authorizes and opens an ordinary local file. A separate worker
+may lack permission to reopen the file by pathname or via its own procfs
+links. On Linux the selected file adapter therefore also exports
+`rptadv_file_adapter_open_readonly_fd_v1`. It duplicates the borrowed
+read-only regular file for FFmpeg and uses the existing stream operations.
+The caller owns the original descriptor and must leave its shared offset
+alone until playback ends.
+
+The additive entry point leaves the ABI 3 descriptor layout and
+`librptadv_file_adapter.so.2` unchanged. Consumers requiring this capability
+must depend on a version of `librptadv-file-adapter2` that exports the symbol
+and resolve it in the same adapter image as the descriptor. A missing
+capability must fail without falling back to a pathname.
+
 ### Protocol-neutral codec capabilities — implemented and released (reconciled 2026-11-08)
 
 Codec implementations belong behind independently replaceable, versioned

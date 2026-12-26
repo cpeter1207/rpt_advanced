@@ -3,7 +3,6 @@
 
 use rptadv_product as product;
 use rptadv_product::management::{Fault, Runtime};
-use std::path::Path;
 
 #[path = "support/read_only_runtime.rs"]
 mod read_only_runtime;
@@ -19,8 +18,9 @@ fn optional_management_operations_default_to_unavailable() {
         Err(Fault::Unavailable)
     );
     assert!(!host.supports_speech_model_uploads());
+    let unused = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
     assert_eq!(
-        host.verify_speech_model(Path::new("disabled.onnx"), &|| false),
+        host.verify_speech_model(&unused, &unused, &|| false),
         Err(Fault::Unavailable)
     );
 }

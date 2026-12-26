@@ -33,6 +33,23 @@ struct rptadv_file_descriptor {
 /** @brief Return an immutable process-lifetime descriptor, never freed by callers. */
 /** @return Immutable process-lifetime file capability table. */
 const struct rptadv_file_descriptor *rptadv_file_adapter_descriptor(void);
+#if defined(__linux__)
+/** @brief Open a stream from a borrowed read-only regular descriptor.
+ * The caller retains ownership. A duplicate shares its file offset; use a
+ * fresh, already authorized descriptor and do not read or seek it during
+ * playback. On error a valid handle output is initialized to null.
+ * The descriptor table owns the normal step and close operations.
+ * @param context Live file adapter context.
+ * @param fd Borrowed regular file opened read-only.
+ * @param cancellation Callback and context valid throughout this call.
+ * @param[out] handle Receives the stream on success or null on failure.
+ * @return RPTADV_MEDIA_OK on success or a media error status.
+ */
+int32_t
+rptadv_file_adapter_open_readonly_fd_v1(const void *context, int fd,
+                                        const struct rptadv_media_cancellation *cancellation,
+                                        void **handle);
+#endif
 #ifdef __cplusplus
 }
 #endif

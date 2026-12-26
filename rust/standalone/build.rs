@@ -71,6 +71,7 @@ fn main() {
         .allowlist_var("URP_NATIVE_.*")
         .allowlist_var("URP_RADIO_FEEDBACK_.*")
         .allowlist_var("URP_AST_.*")
+        .allowlist_var("URP_PRODUCT_NATIVE_DIRECT_CALLBACKS_ABI_VERSION")
         .allowlist_type("Urp.*")
         .allowlist_function("rptadv_product_descriptor_v1")
         .layout_tests(false)

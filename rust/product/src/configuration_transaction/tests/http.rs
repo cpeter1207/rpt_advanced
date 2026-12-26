@@ -214,6 +214,11 @@ pub(crate) struct RuntimeFixture {
     resume_preparation: Mutex<Option<mpsc::Receiver<()>>>,
     report_slow_save: Mutex<Option<mpsc::Sender<&'static str>>>,
     status_projection_arrival: Mutex<Option<mpsc::Sender<()>>>,
+    status_projection_disconnect_arrival: Mutex<Option<mpsc::Sender<()>>>,
+    status_projection_after: AtomicBool,
+    voice_request_arrival: Mutex<Option<mpsc::Sender<()>>>,
+    voice_committed_arrival: Mutex<Option<mpsc::Sender<()>>>,
+    voice_request_after_verification: AtomicBool,
     contend: Mutex<Option<std::path::PathBuf>>,
     release_competitor: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     fail_admission: AtomicBool,
@@ -635,7 +640,63 @@ impl Runtime for RuntimeFixture {
         self.commissioning_finish(id).map(drop)
     }
 
-    fn before_status_projection(&self, stopping: &AtomicBool) {
+    fn voice_request_wait(&self, after_verification: bool, stopping: &AtomicBool) {
+        if self
+            .voice_request_after_verification
+            .load(Ordering::Acquire)
+            != after_verification
+        {
+            return;
+        }
+        if let Some(arrival) = self.voice_request_arrival.lock().unwrap().take() {
+            arrival.send(()).unwrap();
+            let timeout = Instant::now() + Duration::from_secs(5);
+            while !stopping.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < timeout,
+                    "coordinator did not stop voice worker"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn voice_committed_wait(&self, stopping: &AtomicBool) {
+        if let Some(arrival) = self.voice_committed_arrival.lock().unwrap().take() {
+            arrival.send(()).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while !stopping.load(Ordering::Acquire) {
+                assert!(Instant::now() < until);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn status_projection_wait(
+        &self,
+        after: bool,
+        stopping: &AtomicBool,
+        connection: &rptadv_peer_support::https::ConnectionProof,
+    ) {
+        if self.status_projection_after.load(Ordering::Acquire) != after {
+            return;
+        }
+        let disconnect = self
+            .status_projection_disconnect_arrival
+            .lock()
+            .unwrap()
+            .take();
+        if let Some(arrival) = disconnect {
+            arrival.send(()).unwrap();
+            let timeout = Instant::now() + Duration::from_secs(5);
+            while connection.is_alive() {
+                assert!(
+                    Instant::now() < timeout,
+                    "abandoned connection was not retired"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
         let arrival = self.status_projection_arrival.lock().unwrap().take();
         if let Some(arrival) = arrival {
             arrival.send(()).unwrap();
@@ -650,13 +711,22 @@ impl Runtime for RuntimeFixture {
     fn supports_speech_model_uploads(&self) -> bool {
         !self.speech_uploads_unavailable.load(Ordering::Acquire)
     }
-    fn verify_speech_model(&self, model: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), Fault> {
+    fn verify_speech_model(
+        &self,
+        model: &fs::File,
+        config: &fs::File,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), Fault> {
         // The HTTP review exercises transactional upload and sees the actual staged bytes.
         // Native model admission and fallback are covered at the Sherpa adapter boundary.
         if cancelled() {
             return Err(Fault::Unavailable);
         }
-        let staged = fs::read(model).map_err(|_| Fault::Invalid)?;
+        let mut staged = Vec::new();
+        let mut reader = model;
+        std::io::Read::read_to_end(&mut reader, &mut staged).map_err(|_| Fault::Invalid)?;
+        let sidecar: Value = serde_json::from_reader(config).map_err(|_| Fault::Invalid)?;
+        assert_eq!(sidecar["audio"]["sample_rate"], 16000);
         if let Some((entered, resume)) = self.speech_verification_pause.lock().unwrap().take() {
             entered.send(()).unwrap();
             let _ = resume.recv();
@@ -738,7 +808,7 @@ impl Runtime for RuntimeFixture {
             )
             .map_err(|_| Fault::Unavailable)?;
             media
-                .validate_message_uploads(configuration.runtime(), None)
+                .validate_fixture_uploads(configuration.runtime(), None)
                 .map_err(|err| match err {
                     rpt_advanced_core::runtime::RuntimeError::Config(_) => Fault::Invalid,
                     _ => Fault::Unavailable,
@@ -1077,6 +1147,24 @@ impl Client<'_> {
         proxy_certificate: bool,
         identity: impl FnOnce(&mut Command),
     ) -> RawReply {
+        self.try_send_raw_with_identity(method, path, cond, body, proxy_certificate, identity)
+            .unwrap_or_else(|output| {
+                panic!(
+                    "curl transport failed for {method} {path}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })
+    }
+
+    fn try_send_raw_with_identity(
+        &self,
+        method: &str,
+        path: &str,
+        cond: Option<(&str, &str)>,
+        body: Option<&Value>,
+        proxy_certificate: bool,
+        identity: impl FnOnce(&mut Command),
+    ) -> Result<RawReply, std::process::Output> {
         let mut c = Command::new("curl");
         let certificate = if proxy_certificate { "nginx" } else { "cli" };
         c.args([
@@ -1137,11 +1225,9 @@ impl Client<'_> {
         } else {
             c.output().unwrap()
         };
-        assert!(
-            output.status.success(),
-            "curl transport failed for {method} {path}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if !output.status.success() {
+            return Err(output);
+        }
         let boundary = output
             .stdout
             .windows(4)
@@ -1164,11 +1250,11 @@ impl Client<'_> {
                 (k.to_lowercase(), v.trim().into())
             })
             .collect();
-        RawReply {
+        Ok(RawReply {
             code,
             headers,
             body: output.stdout[boundary + 4..].to_vec(),
-        }
+        })
     }
     fn get(&self, path: &str) -> Reply {
         self.send("GET", path, None, None)

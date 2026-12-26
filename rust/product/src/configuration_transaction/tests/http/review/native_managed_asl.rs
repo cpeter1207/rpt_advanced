@@ -49,8 +49,18 @@ pub(super) fn start_with(document: &Path, variable: Option<(&str, &str)>) -> For
 }
 
 pub(super) fn wait_service(client: &Client<'_>, address: SocketAddr, process: &mut Foreground) {
+    use std::os::unix::fs::FileTypeExt;
+
+    // The separate API listens before the foreground station is launched.
+    // Wait for its local peer as well before making the first health request.
+    let socket = PathBuf::from(std::env::var_os("RPT_ADVANCED_STATION_RUNTIME_DIRECTORY").unwrap())
+        .join("api.sock");
     let until = Instant::now() + Duration::from_secs(15);
-    while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(40)).is_err() {
+    while !socket
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_socket())
+        || std::net::TcpStream::connect_timeout(&address, Duration::from_millis(40)).is_err()
+    {
         process.running(until);
     }
     client.ready();

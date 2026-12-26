@@ -81,6 +81,13 @@ mod tests {
         );
         wire.loudness_valid = 1;
         wire.integrated_lufs = -23.0;
+        // A finite previous peak must not survive a cleared validity bit.
+        wire.true_peak_valid = 0;
+        let measured = ProviderOutputMeasurement::from_wire(&wire).unwrap();
+        assert_eq!(measured.integrated_lufs, Some(-23.0));
+        assert_eq!(measured.true_peak_dbtp, None);
+
+        wire.true_peak_valid = 1;
         wire.true_peak_dbtp = f64::NEG_INFINITY;
         let measured = ProviderOutputMeasurement::from_wire(&wire).unwrap();
         assert_eq!(measured.integrated_lufs, Some(-23.0));

@@ -64,7 +64,9 @@ fn observer_rejects_malformed_foreign_metadata_inside_the_registered_owner() {
 #[test]
 fn shared_media_preserves_provider_status_and_original_pacing_arguments() {
     let fixture = support::Fixture::new("network");
-    let peer = fixture.peer();
+    let (peer, account) = fixture.peer_with_account();
+    assert!(peer.belongs_to(&account));
+    assert_eq!(peer.station(), peer.identity().local);
     let observed = unsafe { peer.observe() }.unwrap();
     assert_eq!(
         (
@@ -98,6 +100,13 @@ fn shared_media_preserves_provider_status_and_original_pacing_arguments() {
     assert_eq!(result.required, 12);
     assert_eq!(unsafe { peer.reset_encoder() }, Ok(()));
     assert_eq!(peer.elapsed_ms(), Ok(0x1_0000_0007));
+    let library = unsafe { libloading::Library::new(&fixture.0) }.unwrap();
+    let fault =
+        unsafe { library.get::<unsafe extern "C" fn(usize)>(b"fixture_record_fault\0") }.unwrap();
+    unsafe { fault(57) };
+    let elapsed = peer.elapsed_ms();
+    unsafe { fault(0) };
+    assert_eq!(elapsed, Err(Error::Status(abi::Status::Failed)));
     assert_eq!(unsafe { peer.set_deadline(123456) }, Ok(()));
     assert_eq!(unsafe { peer.set_deadline(u64::MAX) }, Ok(()));
     for (packet, expected) in [
@@ -114,7 +123,11 @@ fn shared_media_preserves_provider_status_and_original_pacing_arguments() {
         data: value.as_ptr(),
         length: value.len(),
     };
-    let echo = HostPeer::<()>::Echo(peer);
+    let echo = HostPeer::<()>::native_echo(peer);
+    assert_eq!(
+        unsafe { echo.send_human_text(span(b"W1ABC"), span(b"hello")) },
+        Ok(())
+    );
     let iax = HostPeer::<()>::Iax(());
     assert_eq!(
         unsafe { iax.send_human_text(span(b"W1ABC"), span(b"hello")) },
@@ -220,4 +233,8 @@ fn shared_read_preserves_source_positions_credit_and_finite_completion() {
         result.progress, 0,
         "a state-only query must not invent source progress"
     );
+    assert!(matches!(
+        unsafe { peer.read(3, None, None, ptr::null_mut()) },
+        Err(Error::Status(abi::Status::Failed))
+    ));
 }

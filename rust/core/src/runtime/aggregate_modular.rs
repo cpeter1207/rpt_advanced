@@ -196,6 +196,24 @@ impl<A: Send, C: Send> Runtime<A, C> {
         Ok(())
     }
 
+    /// Confirm the actual configuration and expose its complete live media authority set.
+    ///
+    /// Collect on Product's serialized final confirmation turn, and keep each token to
+    /// recheck retirement before later use. The snapshot is not an acknowledgment
+    /// from a companion and does not activate any additional admission.
+    pub fn confirm_station_replacements_with_media(
+        &mut self,
+        configuration: &Arc<RuntimeConfiguration>,
+    ) -> Result<impl Iterator<Item = &crate::runtime::OrdinaryMediaAuthority>, RuntimeError> {
+        self.confirm_station_replacements(configuration)?;
+        Ok(self.nodes.iter().filter_map(|node| {
+            node.control
+                .ordinary_media
+                .as_ref()
+                .filter(|owner| owner.admits_new_work())
+        }))
+    }
+
     /// Prepare each registered station without opening or switching a physical device.
     pub fn prepare_configuration(
         &mut self,
@@ -248,7 +266,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 existing.and_then(|n| n.links.schedule()),
             )
             .map_err(|_| RuntimeError::Preparation)?;
-            let (mut controller, telemetry, status, media_session, messages) =
+            let (mut controller, telemetry, status, media_session, messages, ordinary_media) =
                 prepare::modular_controller(
                     &configuration,
                     port,
@@ -304,6 +322,7 @@ impl<A: Send, C: Send> Runtime<A, C> {
                 adapter_exposed: false,
                 telemetry,
                 media_session: Some(media_session),
+                ordinary_media: Some(ordinary_media),
                 digits,
                 activity,
                 started_ms: clock.now_ms,

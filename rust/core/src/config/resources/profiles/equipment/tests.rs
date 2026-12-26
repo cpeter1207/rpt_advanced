@@ -84,12 +84,8 @@ fn scoped_equipment_preserves_real_interface_observation_and_site_fan_ownership(
         let candidate = ModularCandidate::assemble(&registry, &caps).unwrap();
         let scope = if with_port { port } else { site };
         let commands = candidate.command_language(scope).unwrap();
-        let catalog = MessageCatalog::from_sources(
-            "en-US",
-            include_str!("../../../../../../../messages/en-US.ftl"),
-            None,
-        )
-        .unwrap();
+        let catalog =
+            MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
         let messages = candidate
             .message_profiles(
                 scope,
@@ -307,12 +303,8 @@ fn projected_with_capabilities(
         .map(|n| {
             let scope = owner(n);
             let commands = candidate.command_language(scope).unwrap();
-            let catalog = MessageCatalog::from_sources(
-                "en-US",
-                include_str!("../../../../../../../messages/en-US.ftl"),
-                None,
-            )
-            .unwrap();
+            let catalog =
+                MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
             let messages = candidate
                 .message_profiles(
                     scope,
@@ -347,12 +339,8 @@ fn equipment_reload_rejects_retired_port_commands_and_messages_independently() {
     let kept = ResourceScope::Port(SECOND.parse().unwrap());
     let prepare = |candidate: &ModularCandidate<'_>, scope| {
         let commands = candidate.command_language(scope).unwrap();
-        let catalog = MessageCatalog::from_sources(
-            "en-US",
-            include_str!("../../../../../../../messages/en-US.ftl"),
-            None,
-        )
-        .unwrap();
+        let catalog =
+            MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
         let (_, messages, _) = candidate
             .prepare_telemetry(scope, catalog, &"en-US".parse().unwrap())
             .unwrap();

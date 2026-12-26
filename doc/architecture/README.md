@@ -4,6 +4,15 @@ This directory is the maintained architecture source for rpt_advanced. Read it
 before designing a feature or structural change. Update it, the applicable ADR,
 and the affected configuration and test documentation in the same change.
 
+## Supported controller host
+
+Standalone is the only supported RPT Advanced host. Earlier decisions about
+loading the experimental Asterisk module describe retired deployments.
+[ADR 0026](decisions/0026-generational-real-time-runtime-lifecycle.md)
+continues to govern safe station reloads and device handoff. AllStarLink and
+EchoLink interoperability remain part of the gateway checks. USBRadioPlus
+maintains its own Asterisk integration.
+
 ## Modular JSON/REST implementation
 
 [ADR 0045](decisions/0045-modular-json-and-hal-management.md) records the approved
@@ -324,7 +333,7 @@ Rust's private ABI.
 | `librptadviax2.so.1` | Asterisk-independent IAX2 packet protocol used by the standalone network client |
 | `librptadv_asterisk_adapter.so.2` | Public Asterisk application/CLI, channel, codec, directory I/O, and frame services |
 | `librptadv_control_asterisk_adapter.so.1` | Replaceable serialized control executor backed by Asterisk's taskprocessor |
-| `librptadv_file_adapter.so.2` | Offline local-file decoding through FFmpeg |
+| `librptadv_file_adapter.so.2` | Offline FFmpeg decoding from local paths or borrowed read-only file descriptors |
 | `librptadv_speech_adapter.so.2` | Resident Sherpa synthesis and optional speech engines |
 | `librptadv_resolver_adapter.so.1` | Standalone system DNS/SRV resolution; no directory policy or Asterisk dependency |
 | `librptadv_gpiod_adapter.so.1` | Optional site digital lines through libgpiod; serialized non-audio ownership, no software PWM |
@@ -395,6 +404,12 @@ session behavior, but no socket operations. A separate network adapter owns
 datagram I/O; codec adapters use released codec libraries wherever available.
 These boundaries carry no controller routing policy or audio callback work,
 as defined by ADRs 0005, 0011, and 0012.
+
+Standalone asks systemd to start the AllStarLink listener, outbound dial and
+registration sockets before the station. EchoLink, Phone and WebRTC each use
+one socket. A connection starts the corresponding worker on demand. The
+station uses weak dependencies so that a gateway failure leaves local radio
+available. Check all six listening sockets without opening a worker connection.
 
 The approved codec expansion uses protocol-neutral, replaceable shared adapters
 under ADR 0022. Other protocol adapters can reuse them without an IAX2 dependency;
@@ -505,8 +520,11 @@ Controller-owned RF wording is stored in the packaged Fluent catalogs, with
 separate text, TTS, and Morse forms. The configuration generation validates its
 catalog before publication; built-in message formatting stays on the control
 plane, and optional translation attributes fall back to English independently.
-The package provides `en-US.ftl` under `/usr/share/asterisk/rpt_advanced/messages/`;
-administrator locale overlays live under `/etc/asterisk/rpt_advanced/messages/`.
+Standalone captures `/usr/share/rpt-advanced/messages/v1/en-US.ftl` from
+`rpt-advanced-lang-en-us` at startup. A valid package baseline is required
+before overlays from `/etc/asterisk/rpt_advanced/messages/` and
+`/etc/rpt_advanced/messages/` are applied. A new package takes effect on
+the next Standalone start.
 Operator-authored event templates remain unchanged. Scheduled warnings are
 localized by catalog ID, then queued through the same serialized telemetry path.
 See [ADR 0041](decisions/0041-fluent-localized-controller-telemetry.md).
@@ -668,7 +686,10 @@ defines the full reload, hardware-handoff, and failure policy.
   an audio callback.
   The EchoLink adapter supplies registration, direct/Proxy transport,
   callsign access control, and source media through the same controller audio
-  boundary. Isolated composition passes in both hosts. Standalone direct-mode
+  boundary. The station owner reserves manual EchoLink calls while the dial
+  worker waits for the remote answer. Management can cancel an unanswered
+  call without delaying the station ticker. Only the current reservation
+  can publish an answered peer. Standalone direct-mode
   receive and transmit audio are confirmed. Broader live-client/Proxy checks
   remain open under ADR 0007.
 - `rust/core/src/config/` parses, validates, and inherits configuration.
@@ -728,16 +749,10 @@ defines the full reload, hardware-handoff, and failure policy.
   compatibility adapter after the ADR 0028 hardware cutover. The separate thin
   rpt_advanced interface exchanges native 48 kHz PCM; resource-module API
   differences must not create duplicate channel implementations.
-- `app_rpt_advanced` may depend on public Asterisk APIs, not on ASL3. Any
-  unavoidable ASL3-specific code is confined to its optional compatibility
-  adapter under [ADR 0036](decisions/0036-asterisk-without-asl3-dependency.md).
-  Minimize new Asterisk dependencies and keep them in the thin module adapter.
-  The hardware appliance requires neither Asterisk nor ASL3 in its build,
-  installed packages, runtime services, or hardware-control path.
-  Controller execution and lifetime contracts are independent of Asterisk's
-  thread model. The control-path adapter may use its taskprocessor under
-  ADR 0038; other necessary Asterisk API thread handling stays in its adapter.
-  Standalone selects a non-Asterisk control backend.
+- Keep the Standalone build, packages, services and radio hardware control
+  independent of Asterisk and ASL3. The controller uses the Standalone control
+  adapter. [ADR 0036](decisions/0036-asterisk-without-asl3-dependency.md)
+  records the original dependency boundary.
 - Telemetry is serialized. Speech is preferred and falls back to Morse when
   speech cannot be prepared.
 - A received-traffic timeout mutes receive and regenerated traffic only at

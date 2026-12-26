@@ -1,26 +1,36 @@
 //! WebRTC transport setup and data-channel negotiation for an authorized controller session.
 
+#[cfg(feature = "webrtc")]
 use std::time::Instant;
 
 /// Versioned controller records for the negotiated data channels.
 pub mod channel;
+#[cfg(feature = "webrtc")]
 mod driver;
 /// Released mono Opus codec for the WebRTC media owner.
+#[cfg(feature = "webrtc")]
 pub mod opus;
 /// Sample-timed receiver RF quality observations.
 pub mod quality;
 /// Connection-owned TURN allocation and relayed datagrams.
+#[cfg(feature = "webrtc")]
 pub mod relay;
 /// Relative clock intervals reported by authenticated RTCP sender feedback.
 pub mod reports;
 mod timing;
+#[cfg(feature = "webrtc")]
 pub use driver::{ConnectionState, IceRestartBasis, RelaySocket, UdpDriver};
 pub use timing::{MediaAnchor, ReceiveGate, ReceiveLease, native_delta_ns};
 
+#[cfg(feature = "webrtc")]
 pub use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
+#[cfg(feature = "webrtc")]
 pub use str0m::channel::{ChannelConfig, ChannelId, Reliability};
+#[cfg(feature = "webrtc")]
 pub use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt, SenderFeedback};
+#[cfg(feature = "webrtc")]
 pub use str0m::rtp::{RtpPacket, RtpWrite, SeqNo, Ssrc};
+#[cfg(feature = "webrtc")]
 pub use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcError};
 
 /// Protocol announced in both DCEP channel descriptors.
@@ -36,6 +46,7 @@ pub enum ChannelKind {
 }
 
 /// Prepare an Opus RTP endpoint using full ICE and verified DTLS fingerprints.
+#[cfg(feature = "webrtc")]
 pub fn transport(now: Instant) -> Rtc {
     Rtc::builder()
         .set_ice_lite(false)
@@ -48,12 +59,14 @@ pub fn transport(now: Instant) -> Rtc {
 
 /// Accept a bounded offer already admitted by the session owner. Connection
 /// establishment, media permission and attachment are separate decisions.
+#[cfg(feature = "webrtc")]
 pub fn accept_offer(now: Instant, offer: SdpOffer) -> Result<(Rtc, SdpAnswer), RtcError> {
     let mut connection = transport(now);
     let answer = accept_radio_offer(&mut connection, offer)?;
     Ok((connection, answer))
 }
 
+#[cfg(feature = "webrtc")]
 fn accept_radio_offer(connection: &mut Rtc, offer: SdpOffer) -> Result<SdpAnswer, RtcError> {
     // Keep the first offered format and its RTP map without retaining ICE or DTLS attributes.
     let mut offered_formats: Vec<_> = offer
@@ -85,6 +98,7 @@ fn accept_radio_offer(connection: &mut Rtc, offer: SdpOffer) -> Result<SdpAnswer
     Ok(repaired.map(SdpAnswer::from).unwrap_or(answer))
 }
 
+#[cfg(feature = "webrtc")]
 fn missing_rejected_rtp_formats(
     answer: &SdpAnswer,
     offered_lines: usize,
@@ -103,6 +117,7 @@ fn missing_rejected_rtp_formats(
 
 /// Classify an in-band channel only when its reliability and version match the
 /// owner's timing contract. The owner still binds the channel to a live grant.
+#[cfg(feature = "webrtc")]
 pub fn channel_kind(
     config: &ChannelConfig,
     maximum_timing_lifetime_ms: u16,
@@ -121,7 +136,7 @@ pub fn channel_kind(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "webrtc"))]
 mod tests {
     use super::*;
 

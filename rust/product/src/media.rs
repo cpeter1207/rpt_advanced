@@ -1,26 +1,37 @@
-//! Offline descriptor-backed media preparation and native-rate conversion.
+//! Station-scoped preparation clients, finite playback and native-rate conversion.
 
 use crate::abi as ffi;
 use rpt_advanced_core::media::{
     Cancellation, FileRequest, MediaError, PreparedAudio, SpeechRequest, StationMediaSession,
 };
 use std::{
-    ffi::{CStr, CString, c_void},
+    ffi::{CStr, CString},
     mem::size_of,
     path::Path,
     ptr::{self, NonNull},
     sync::Arc,
 };
 
+#[cfg(test)]
+use std::ffi::c_void;
+
 #[path = "media/finite.rs"]
 mod finite;
 #[path = "media/prewarm.rs"]
 pub(crate) mod prewarm;
 pub use prewarm::ActivityGuard;
+#[cfg(test)]
 #[path = "media/speech.rs"]
 mod speech;
+#[cfg(target_os = "linux")]
+#[path = "media/speech_control.rs"]
+pub(crate) mod speech_control;
+#[cfg(test)]
 #[path = "media/speech_disk.rs"]
 mod speech_disk;
+#[cfg(any(test, target_os = "linux"))]
+#[path = "media/voice_identity.rs"]
+mod voice_identity;
 #[cfg(test)]
 pub(crate) const SPEECH_CACHE_READ_LIMIT: usize = speech_disk::MAX_RECORD_BYTES;
 #[path = "media/text.rs"]
@@ -30,22 +41,40 @@ mod upload;
 #[path = "media/worker.rs"]
 mod worker;
 
-/// Independent file and speech owners, composed with the released native-rate converter.
+/// Station preparation clients. Only provider fixtures create local adapter contexts.
 #[derive(Clone)]
 pub struct NativeMediaPreparer {
+    #[cfg(target_os = "linux")]
+    pub(crate) speech_selection: speech_control::Publisher,
+    #[cfg(all(test, target_os = "linux"))]
+    ordinary_file_peer: Option<OrdinaryFilePeer>,
     timeout_ms: u32,
     pub(crate) activity: Arc<prewarm::Activity>,
     lifecycle: Arc<std::sync::Mutex<Option<Arc<worker::Lifecycle>>>>,
+    #[cfg(test)]
     file_api: FileDescriptor,
+    #[cfg(test)]
     speech_api: SpeechDescriptor,
+    #[cfg(test)]
     file: Arc<Context>,
+    #[cfg(test)]
     speech: Arc<Context>,
 }
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone)]
+pub(crate) struct OrdinaryFilePeer {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) uid: u32,
+    pub(crate) pid: i32,
+    pub(crate) source_rate: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
 /// File capability descriptor selected by the composition loader.
 pub type FileDescriptor = ffi::rptadv_file_descriptor;
 /// Speech capability descriptor selected independently by the composition loader.
 pub type SpeechDescriptor = ffi::rptadv_speech_descriptor;
 
+#[cfg(test)]
 struct Context {
     handle: NonNull<c_void>,
     destroy: unsafe extern "C" fn(*mut c_void),
@@ -66,6 +95,7 @@ struct Context {
             *mut *mut c_void,
         ) -> i32,
     >,
+    fixture_prompts: bool,
     open_speech: Option<
         unsafe extern "C" fn(
             *const c_void,
@@ -77,14 +107,33 @@ struct Context {
 }
 // SAFETY: descriptor validation guarantees independent streams are concurrency-safe; the
 // context handle is immutable and is destroyed only after all session Arcs are released.
+#[cfg(test)]
 unsafe impl Send for Context {}
+#[cfg(test)]
 unsafe impl Sync for Context {}
 // SAFETY: each validated ABI permits concurrent independent requests. Context destruction
 // requires exclusive ownership and cannot race a method borrowing this owner.
+#[cfg(test)]
 unsafe impl Send for NativeMediaPreparer {}
+#[cfg(test)]
 unsafe impl Sync for NativeMediaPreparer {}
 
 impl NativeMediaPreparer {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_speech_selection(&self) -> std::io::Result<speech_control::Connection> {
+        self.speech_selection
+            .start(std::time::Duration::from_millis(u64::from(self.timeout_ms)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_prompt_fixture(mut self) -> Self {
+        Arc::get_mut(&mut self.speech)
+            .expect("configure the prompt provider before sharing it")
+            .fixture_prompts = true;
+        self
+    }
+
+    #[cfg(test)]
     /// Open literal speech incrementally at the provider's source rate.
     /// The returned owner retains the prepared speech context until close.
     pub fn open_speech_stream(
@@ -103,6 +152,7 @@ impl NativeMediaPreparer {
         Ok(SpeechStream(stream))
     }
 
+    #[cfg(test)]
     fn open_speech_until(
         &self,
         text: &str,
@@ -131,11 +181,13 @@ impl NativeMediaPreparer {
         Ok(stream)
     }
 
-    /// Select the provisioned service cache directory before media owners start.
+    /// Exercise the former writer solely in cache compatibility fixtures.
+    #[cfg(test)]
     pub(crate) fn use_speech_cache_directory(&self, directory: std::path::PathBuf) {
         self.speech.pcm.use_disk(directory);
     }
 
+    #[cfg(test)]
     /// Fill the shared source-rate cache without creating a playout ring or touching audio.
     pub(crate) fn warm_speech(
         &self,
@@ -146,6 +198,7 @@ impl NativeMediaPreparer {
             .speech_fragments(source, None, 0, true, cancelled, |_, _, _| Ok(()))
     }
 
+    #[cfg(test)]
     pub(crate) fn warm_timed_speech(
         &self,
         source: &rpt_advanced_core::media::SpeechSource,
@@ -163,16 +216,13 @@ impl NativeMediaPreparer {
         )
     }
 
-    pub(crate) fn speech_wall_time(&self) -> i64 {
-        self.speech.pcm.now()
-    }
-
+    #[cfg(test)]
     pub(crate) fn expire_speech(&self, now: i64) {
         self.speech.pcm.expire(now);
     }
 
-    /// Compose independent file/speech capabilities and the host's paired child-reaper guard.
-    /// Executable paths are literal local paths; timeout applies to each child.
+    /// Validate both legacy descriptor shapes without opening either provider.
+    /// Installed services own provider handles and process supervision.
     ///
     /// # Safety
     /// Each non-null pointer must provide a readable size/version prefix and truthfully back
@@ -218,56 +268,77 @@ impl NativeMediaPreparer {
         {
             return Err(MediaError::IncompatibleAdapter);
         }
+        #[cfg(not(test))]
+        let _ = reaper;
         let ffmpeg = path_string(ffmpeg)?;
         let piper = path_string(piper)?;
-        let mut config = ffi::rptadv_media_config {
-            struct_size: size_of::<ffi::rptadv_media_config>() as u32,
-            abi_version: ffi::RPTADV_MEDIA_ABI_VERSION,
-            executable: ffmpeg.as_ptr(),
-            timeout_ms,
-            reaper_acquire: Some(reaper.0),
-            reaper_release: Some(reaper.1),
-        };
-        let mut handle = ptr::null_mut();
-        // SAFETY: strings/config remain borrowed through synchronous creation.
-        status(unsafe { file_api.create.unwrap()(&config, &mut handle) })?;
-        let file = Context {
-            handle: NonNull::new(handle).ok_or(MediaError::IncompatibleAdapter)?,
-            destroy: file_api.destroy.unwrap(),
-            step_stream: file_api.step_stream.unwrap(),
-            close_stream: file_api.close_stream.unwrap(),
-            pcm: speech::SpeechCache::default(),
-            open_file: file_api.open_file,
-            open_speech: None,
-        };
-        config.executable = piper.as_ptr();
-        handle = ptr::null_mut();
-        // SAFETY: as above. The first owner rolls back if the second provider rejects creation.
-        status(unsafe { speech_api.create.unwrap()(&config, &mut handle) })?;
-        let speech = Context {
-            handle: NonNull::new(handle).ok_or(MediaError::IncompatibleAdapter)?,
-            destroy: speech_api.destroy.unwrap(),
-            step_stream: speech_api.step_stream.unwrap(),
-            close_stream: speech_api.close_stream.unwrap(),
-            pcm: speech::SpeechCache::default(),
-            open_file: None,
-            open_speech: speech_api.open_speech,
+        if timeout_ms == 0 || ffmpeg.as_bytes().is_empty() || piper.as_bytes().is_empty() {
+            return Err(MediaError::InvalidRequest);
+        }
+        #[cfg(test)]
+        let (file, speech) = {
+            let mut config = ffi::rptadv_media_config {
+                struct_size: size_of::<ffi::rptadv_media_config>() as u32,
+                abi_version: ffi::RPTADV_MEDIA_ABI_VERSION,
+                executable: ffmpeg.as_ptr(),
+                timeout_ms,
+                reaper_acquire: Some(reaper.0),
+                reaper_release: Some(reaper.1),
+            };
+            let mut handle = ptr::null_mut();
+            // SAFETY: strings/config remain borrowed through synchronous creation.
+            status(unsafe { file_api.create.unwrap()(&config, &mut handle) })?;
+            let file = Context {
+                handle: NonNull::new(handle).ok_or(MediaError::IncompatibleAdapter)?,
+                destroy: file_api.destroy.unwrap(),
+                step_stream: file_api.step_stream.unwrap(),
+                close_stream: file_api.close_stream.unwrap(),
+                pcm: speech::SpeechCache::default(),
+                open_file: file_api.open_file,
+                fixture_prompts: false,
+                open_speech: None,
+            };
+            config.executable = piper.as_ptr();
+            handle = ptr::null_mut();
+            // SAFETY: as above. The first owner rolls back if the second provider rejects creation.
+            status(unsafe { speech_api.create.unwrap()(&config, &mut handle) })?;
+            let speech = Context {
+                handle: NonNull::new(handle).ok_or(MediaError::IncompatibleAdapter)?,
+                destroy: speech_api.destroy.unwrap(),
+                step_stream: speech_api.step_stream.unwrap(),
+                close_stream: speech_api.close_stream.unwrap(),
+                pcm: speech::SpeechCache::default(),
+                open_file: None,
+                fixture_prompts: false,
+                open_speech: speech_api.open_speech,
+            };
+            (file, speech)
         };
         Ok(Self {
+            #[cfg(all(test, target_os = "linux"))]
+            ordinary_file_peer: None,
+            #[cfg(target_os = "linux")]
+            speech_selection: speech_control::Publisher::default(),
             timeout_ms,
             activity: Arc::default(),
             lifecycle: Arc::default(),
+            #[cfg(test)]
             file_api,
+            #[cfg(test)]
             speech_api,
+            #[cfg(test)]
             file: Arc::new(file),
+            #[cfg(test)]
             speech: Arc::new(speech),
         })
     }
 }
 
+#[cfg(test)]
 /// Exclusive source-rate speech stream. No collection, conversion or audio-thread work.
 pub struct SpeechStream(ProviderStream);
 
+#[cfg(test)]
 struct ProviderStream {
     context: Arc<Context>,
     handle: *mut c_void,
@@ -278,14 +349,17 @@ struct ProviderStream {
 }
 
 // SAFETY: the provider supports transferring an exclusively owned stream between workers.
+#[cfg(test)]
 unsafe impl Send for ProviderStream {}
 
+#[cfg(test)]
 enum StreamStep {
     Pending,
     Samples(usize),
     Eof,
 }
 
+#[cfg(test)]
 impl ProviderStream {
     fn step(
         &mut self,
@@ -367,6 +441,7 @@ impl ProviderStream {
     }
 }
 
+#[cfg(test)]
 impl SpeechStream {
     /// Provider PCM clock; conversion belongs solely to the consuming shared ring.
     pub fn sample_rate_hz(&self) -> u32 {
@@ -387,6 +462,7 @@ impl SpeechStream {
     }
 }
 
+#[cfg(test)]
 impl Drop for ProviderStream {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -396,6 +472,7 @@ impl Drop for ProviderStream {
     }
 }
 
+#[cfg(test)]
 impl Context {
     fn open_path(
         self: &Arc<Self>,
@@ -452,6 +529,7 @@ impl Context {
         native(rate, &samples, cancellation)
     }
 }
+#[cfg(test)]
 impl Context {
     fn render_speech(
         self: &Arc<Self>,
@@ -559,6 +637,7 @@ impl Context {
     }
 }
 
+#[cfg(test)]
 impl Drop for Context {
     fn drop(&mut self) {
         // SAFETY: exclusive owner drops only after all borrowed preparations return.
@@ -568,6 +647,13 @@ impl Drop for Context {
     }
 }
 impl rpt_advanced_core::runtime::NativeFilePreparer for NativeMediaPreparer {
+    #[cfg(not(test))]
+    fn file(&self, request: &FileRequest<'_>) -> Result<PreparedAudio, MediaError> {
+        let _ = request;
+        Err(MediaError::Unavailable)
+    }
+
+    #[cfg(test)]
     fn file(&self, request: &FileRequest<'_>) -> Result<PreparedAudio, MediaError> {
         let _foreground = self.activity.begin();
         let path = path_string(request.path)?;
@@ -585,12 +671,19 @@ impl rpt_advanced_core::runtime::NativeFilePreparer for NativeMediaPreparer {
         })
     }
 }
-impl rpt_advanced_core::runtime::NativeMediaPreparer for NativeMediaPreparer {
-    fn station(
+impl NativeMediaPreparer {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_ordinary_file_peer(mut self, peer: OrdinaryFilePeer) -> Self {
+        self.ordinary_file_peer = Some(peer);
+        self
+    }
+
+    fn build_station(
         &self,
         node: &str,
         generation: u64,
-    ) -> Result<Box<dyn StationMediaSession>, MediaError> {
+        ordinary_authority: Option<rpt_advanced_core::runtime::OrdinaryMediaAuthority>,
+    ) -> Result<worker::StationSession, MediaError> {
         let lifecycle = {
             let mut slot = self.lifecycle.lock().unwrap();
             match slot.as_ref() {
@@ -607,14 +700,66 @@ impl rpt_advanced_core::runtime::NativeMediaPreparer for NativeMediaPreparer {
         worker::StationSession::with_lifecycle(
             node.to_owned(),
             generation,
+            #[cfg(test)]
             Arc::clone(&self.file),
+            #[cfg(test)]
             Arc::clone(&self.speech),
             lifecycle,
+        )
+        .map(|session| {
+            let session = session.with_ordinary_authority(
+                ordinary_authority,
+                self.timeout_ms,
+                #[cfg(target_os = "linux")]
+                self.speech_selection.client(),
+            );
+            #[cfg(all(test, target_os = "linux"))]
+            let session = session.with_ordinary_file_peer(self.ordinary_file_peer.clone());
+            session
+        })
+    }
+}
+
+impl rpt_advanced_core::runtime::NativeMediaPreparer for NativeMediaPreparer {
+    #[cfg(not(test))]
+    fn station(
+        &self,
+        _node: &str,
+        _generation: u64,
+    ) -> Result<Box<dyn StationMediaSession>, MediaError> {
+        Err(MediaError::Unavailable)
+    }
+
+    #[cfg(test)]
+    fn station(
+        &self,
+        node: &str,
+        generation: u64,
+    ) -> Result<Box<dyn StationMediaSession>, MediaError> {
+        self.build_station(node, generation, None)
+            .map(|session| Box::new(session) as Box<dyn StationMediaSession>)
+    }
+
+    fn station_for_scope(
+        &self,
+        authority: rpt_advanced_core::runtime::OrdinaryMediaAuthority,
+    ) -> Result<Box<dyn StationMediaSession>, MediaError> {
+        self.build_station(
+            &authority.port().to_string(),
+            authority.generation(),
+            Some(authority),
         )
         .map(|session| Box::new(session) as Box<dyn StationMediaSession>)
     }
 }
 impl rpt_advanced_core::runtime::NativeSpeechPreparer for NativeMediaPreparer {
+    #[cfg(not(test))]
+    fn speech(&self, request: &SpeechRequest<'_>) -> Result<PreparedAudio, MediaError> {
+        let _ = request;
+        Err(MediaError::Unavailable)
+    }
+
+    #[cfg(test)]
     fn speech(&self, request: &SpeechRequest<'_>) -> Result<PreparedAudio, MediaError> {
         let _foreground = self.activity.begin();
         let text = CString::new(request.text).map_err(|_| MediaError::InvalidRequest)?;
@@ -642,6 +787,7 @@ impl rpt_advanced_core::runtime::NativeSpeechPreparer for NativeMediaPreparer {
 fn path_string(path: &Path) -> Result<CString, MediaError> {
     CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| MediaError::InvalidRequest)
 }
+#[cfg(test)]
 fn raw_cancellation(token: &Cancellation) -> ffi::rptadv_media_cancellation {
     unsafe extern "C" fn cancelled(context: *const c_void) -> u32 {
         // SAFETY: only raw_cancellation supplies this pointer; token outlives the call.
@@ -652,6 +798,7 @@ fn raw_cancellation(token: &Cancellation) -> ffi::rptadv_media_cancellation {
         is_cancelled: Some(cancelled),
     }
 }
+#[cfg(test)]
 fn closure_cancellation<F: Fn() -> bool>(cancelled: &F) -> ffi::rptadv_media_cancellation {
     unsafe extern "C" fn callback<F: Fn() -> bool>(context: *const c_void) -> u32 {
         // SAFETY: this pointer is borrowed for the synchronous provider invocation.
@@ -663,6 +810,7 @@ fn closure_cancellation<F: Fn() -> bool>(cancelled: &F) -> ffi::rptadv_media_can
     }
 }
 
+#[cfg(test)]
 fn status(code: i32) -> Result<(), MediaError> {
     Err(match code {
         0 => return Ok(()),

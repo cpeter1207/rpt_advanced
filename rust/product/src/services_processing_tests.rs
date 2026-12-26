@@ -353,6 +353,67 @@ fn peer_processor_failure_silences_only_its_block_and_preserves_bypass() {
 }
 
 #[test]
+fn webrtc_processed_peer_drains_admitted_originals_after_sample_expiry() {
+    use crate::link::ring::{InboundPolicy, InboundRing};
+
+    let reply = PeerSignals::for_webrtc(uuid::Uuid::from_u128(1)).reply_target();
+    let (mut producer, consumer) =
+        InboundRing::redirected(NATIVE_RATE, InboundPolicy::Peer, &reply).unwrap();
+    let (state, graph) = fixture_with_float(0, true, NATIVE_RATE);
+    let mut input = ProcessedPeer::modular(consumer, graph.unwrap(), 960).with_native_ingress();
+    let observer = producer.observer();
+    // A fresh talk after a hard release has a nonzero receive epoch. The
+    // converter can advance even when none of its samples may be heard.
+    let signals = observer.signals();
+    signals.revoke_webrtc_receive();
+    let epoch = signals.pcm_receive_epoch();
+    for packet in 0..14 {
+        assert_eq!(
+            producer.write_tagged(&[0.25; 960], 19, packet * 960, &[]),
+            Ok(960)
+        );
+    }
+    signals.set_radio_keyed(true);
+    signals.set_webrtc_deadline(100_000_000);
+    signals.set_webrtc_silent_loss_deadline(1_000_000_000);
+    let mut samples = [0.0; 960];
+    input.render(&mut samples).unwrap();
+    signals.expire_webrtc_pcm();
+
+    // Drain through the wrapped peer without a new packet or a finite seal.
+    let mut heard = false;
+    for block in 0..5 {
+        input.begin_observation_span(
+            SourcePosition {
+                generation: 19,
+                stream: 4,
+                sample: block * 960,
+                born_ns: Some(100_000_000 + block * 20_000_000),
+            },
+            samples.len(),
+        );
+        let real = input.render_admitted_tail(&mut samples).unwrap();
+        heard |= real > 0 && samples.iter().any(|s| (s - 0.125).abs() < 0.01);
+    }
+    assert!(
+        heard,
+        "the admitted tail must pass through the half-gain DSP"
+    );
+    assert_eq!(input.finite_playout(), None);
+    assert_eq!(signals.pcm_receive_epoch(), epoch);
+    let meters = observer.native_ingress().unwrap();
+    for stage in [meters.ring_output, meters.dsp_output] {
+        assert!(stage.measurement.unwrap().valid_samples > 0);
+    }
+
+    signals.set_dtmf_muted(true);
+    assert_eq!(input.render_admitted_tail(&mut samples), Some(0));
+    assert!(input.native_real_count(0) > 0);
+    assert_eq!(samples, [0.0; 960]);
+    assert_eq!(state.processed.load(Ordering::Relaxed), 7);
+}
+
+#[test]
 fn failed_native_peer_dsp_clears_its_meter_without_erasing_the_ring_meter() {
     use crate::{link::ring::tests::receive_render_endpoints, status_meter::Quality};
 

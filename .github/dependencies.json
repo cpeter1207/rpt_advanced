@@ -1,12 +1,12 @@
 [
   {
     "repository": "librptadvradio",
-    "sha": "1fad34db27b77804fdef2d6a98e572c770590d6f",
+    "sha": "5e91265876562e7b571ba54e17d640cabca3a611",
     "packages": ["librptadvradio5", "librptadvradio-dev"]
   },
   {
     "repository": "rptadv-gpio-adapter",
-    "sha": "da8ef4e7470c804f17423c66ff86e09db0b99d38",
+    "sha": "0cbdbe54ac56426cf1358d9f8fcbe37f8faf8759",
     "packages": ["librptadv-gpio-adapter1", "librptadv-gpio-adapter-dev"]
   },
   {
@@ -27,7 +27,7 @@
   },
   {
     "repository": "librptadviax2",
-    "sha": "d63cf314b551c53c54dbb03fac8e720234626c76",
+    "sha": "693351c29c7a8f4215e0d43cc186de09a88030f8",
     "packages": ["librptadv-iax2-client2", "librptadv-iax2-client-dev"]
   },
   {
@@ -60,12 +60,12 @@
   },
   {
     "repository": "USBRadioPlus",
-    "sha": "b2d7e53905ed68f0a3c6e7862acb92e54d3851ba",
+    "sha": "e20c47eae5ceef902fa2440c75214c4e7c1d589c",
     "packages": ["libusbradioplus-product1", "libusbradioplus-product-dev"]
   },
   {
     "repository": "librptadvecholink",
-    "sha": "057012bf6967b3329a7fb450fba7344b85215fbc",
+    "sha": "6ee2f028b2d6e4ebd1235787dd35cf712de2a27c",
     "packages": ["librptadvecholink1", "librptadvecholink-dev"]
   }
 ]

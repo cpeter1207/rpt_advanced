@@ -176,7 +176,7 @@ impl ActiveRadio {
         let feedback = callbacks.feedback;
         let callbacks = abi::UrpAstDirectCallbacks {
             struct_size: std::mem::size_of::<abi::UrpAstDirectCallbacks>() as u32,
-            abi_version: abi::URP_AST_DIRECT_CALLBACKS_ABI_VERSION,
+            abi_version: abi::URP_PRODUCT_NATIVE_DIRECT_CALLBACKS_ABI_VERSION,
             receive: callbacks.receive,
             receive_context: callbacks.receive_context,
             transmit: callbacks.transmit,
@@ -643,7 +643,7 @@ pub(crate) mod tests {
         assert_eq!(providers.abi_version, 1);
         assert_eq!(
             callbacks.abi_version,
-            abi::URP_AST_DIRECT_CALLBACKS_ABI_VERSION
+            abi::URP_PRODUCT_NATIVE_DIRECT_CALLBACKS_ABI_VERSION
         );
         assert_eq!(
             callbacks.struct_size as usize,

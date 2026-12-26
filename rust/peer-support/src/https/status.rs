@@ -1652,3 +1652,28 @@ mod tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod ordered_batch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn an_open_update_batch_preserves_each_ordered_event() {
+        let (publisher, mut stream) = StatusStream::new("boot".into(), Vec::new(), None);
+        for sequence in 1..=3 {
+            assert!(publisher.event(Arc::new(json!({"sequence":sequence}))));
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for sequence in 1..=3 {
+                let Outgoing::Event(event) = stream.next(false).await else {
+                    panic!("expected queued state event");
+                };
+                assert_eq!(event["sequence"], sequence);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(stream.events_in_update, 0);
+    }
+}

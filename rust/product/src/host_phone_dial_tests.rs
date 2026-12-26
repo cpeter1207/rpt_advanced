@@ -10,7 +10,7 @@ use crate::{
         State as PeerState, fixture_phone_provider, peer_table, pending_phone_answer,
     },
     management::status::edges::Payload,
-    media::text::tests::{SpeechFixture, preparer},
+    media::text::tests::{SpeechFixture, prompt_preparer},
 };
 use rpt_advanced_core::{
     command_language::prepare_runtime_action, config::resources::candidate::ResourceKind,
@@ -165,7 +165,7 @@ fn dial_station(speech: Option<Arc<SpeechFixture>>) -> (Arc<Engine>, impl Drop) 
             fixture::control_descriptor(),
             None,
             None,
-            speech.map(preparer),
+            speech.map(prompt_preparer),
         )
     }
     .unwrap();

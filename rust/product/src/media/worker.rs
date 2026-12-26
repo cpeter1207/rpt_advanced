@@ -1,13 +1,11 @@
 //! One station thread advances each active media source by a bounded turn.
 
-use super::{
-    Context, ProviderStream, StreamStep,
-    finite::{FiniteWriter, SegmentConsumer, SegmentProgress},
-};
-use crate::{
-    abi as ffi,
-    link::ring::{InboundConsumer, InboundPolicy, InboundProducer, InboundRing},
-};
+use super::finite::{FiniteWriter, SegmentConsumer, SegmentProgress};
+#[cfg(test)]
+use super::{Context, ProviderStream, StreamStep};
+#[cfg(test)]
+use crate::abi as ffi;
+use crate::link::ring::{InboundConsumer, InboundPolicy, InboundProducer, InboundRing};
 use rpt_advanced_core::{
     audio::{MorseRenderer, MorseSwitch, PcmRead, PcmStreamReader, ToneSequence},
     media::{MediaError, MediaProgram, MediaSource, PreparedAudio, StationMediaSession},
@@ -15,10 +13,9 @@ use rpt_advanced_core::{
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     collections::VecDeque,
-    ffi::{CString, c_void},
+    ffi::CString,
     future::{Future, poll_fn},
     pin::Pin,
-    ptr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -27,10 +24,34 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+#[cfg(test)]
+use std::{ffi::c_void, ptr};
 
+#[cfg(target_os = "linux")]
+#[path = "ordinary.rs"]
+mod ordinary;
+
+#[cfg(any(test, target_os = "linux"))]
 #[path = "lifecycle.rs"]
 mod lifecycle;
+#[cfg(any(test, target_os = "linux"))]
 pub(super) use lifecycle::Lifecycle;
+
+// Targets without the Linux transport still schedule local tone, Morse
+// and prepared PCM. They have no file-opening or retirement queue.
+#[cfg(not(any(test, target_os = "linux")))]
+pub(super) struct Lifecycle {
+    activity: Arc<super::prewarm::Activity>,
+}
+
+#[cfg(not(any(test, target_os = "linux")))]
+impl Lifecycle {
+    pub(super) fn with_activity(
+        activity: Arc<super::prewarm::Activity>,
+    ) -> Result<Self, MediaError> {
+        Ok(Self { activity })
+    }
+}
 
 const STREAM_CHUNK: usize = 4096;
 
@@ -305,13 +326,18 @@ impl Drop for StreamReader {
 pub(super) struct StationSession {
     node: String,
     generation: u64,
+    #[cfg(test)]
     file: Arc<Context>,
+    #[cfg(test)]
     speech: Arc<Context>,
     jobs: Vec<WorkerJob>,
     requests: Inbox,
     lifecycle: Arc<Lifecycle>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    _ordinary_authority: Option<rpt_advanced_core::runtime::OrdinaryMediaAuthority>,
+    #[cfg(target_os = "linux")]
+    ordinary: Option<Arc<ordinary::Route>>,
 }
 
 impl StationSession {
@@ -328,8 +354,8 @@ impl StationSession {
     pub(super) fn with_lifecycle(
         node: String,
         generation: u64,
-        file: Arc<Context>,
-        speech: Arc<Context>,
+        #[cfg(test)] file: Arc<Context>,
+        #[cfg(test)] speech: Arc<Context>,
         lifecycle: Arc<Lifecycle>,
     ) -> Result<Self, MediaError> {
         if node.is_empty() || generation == 0 {
@@ -338,14 +364,45 @@ impl StationSession {
         Ok(Self {
             node,
             generation,
+            #[cfg(test)]
             file,
+            #[cfg(test)]
             speech,
             jobs: Vec::new(),
             requests: Inbox::default(),
             lifecycle,
             stopping: Arc::new(AtomicBool::new(false)),
             worker: None,
+            _ordinary_authority: None,
+            #[cfg(target_os = "linux")]
+            ordinary: None,
         })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn with_ordinary_file_peer(mut self, peer: Option<super::OrdinaryFilePeer>) -> Self {
+        if let Some(route) = self.ordinary.as_mut() {
+            Arc::get_mut(route)
+                .expect("unshared route at setup")
+                .set_peer(peer);
+        }
+        self
+    }
+
+    pub(super) fn with_ordinary_authority(
+        mut self,
+        authority: Option<rpt_advanced_core::runtime::OrdinaryMediaAuthority>,
+        _timeout_ms: u32,
+        #[cfg(target_os = "linux")] speech: super::speech_control::Client,
+    ) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            self.ordinary = authority
+                .as_ref()
+                .map(|owner| Arc::new(ordinary::Route::new(owner.clone(), _timeout_ms, speech)));
+        }
+        self._ordinary_authority = authority;
+        self
     }
 }
 
@@ -397,15 +454,43 @@ impl StationMediaSession for StationSession {
         }
         let requests = self.requests.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
+        #[cfg(test)]
         let file = Arc::clone(&self.file);
+        #[cfg(test)]
         let speech = Arc::clone(&self.speech);
         let stopping = Arc::clone(&self.stopping);
+        #[cfg(target_os = "linux")]
+        let ordinary = self.ordinary.clone();
+        #[cfg(target_os = "linux")]
+        let reactor = ordinary
+            .as_ref()
+            .map(|_| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .max_blocking_threads(2)
+                    .build()
+            })
+            .transpose()
+            .map_err(|_| MediaError::Io)?;
         let jobs = std::mem::take(&mut self.jobs);
         let name = format!("rptadv-media-{}-{}", self.node, self.generation);
         self.worker = Some(
             thread::Builder::new()
                 .name(name)
-                .spawn(move || schedule(jobs, requests, file, speech, stopping, lifecycle))
+                .spawn(move || {
+                    schedule(
+                        jobs,
+                        requests,
+                        #[cfg(test)]
+                        (file, speech),
+                        stopping,
+                        lifecycle,
+                        #[cfg(target_os = "linux")]
+                        ordinary,
+                        #[cfg(target_os = "linux")]
+                        reactor,
+                    )
+                })
                 .map_err(|_| MediaError::Io)?,
         );
         Ok(())
@@ -520,11 +605,14 @@ async fn yield_visit() {
 fn schedule(
     initial: Vec<WorkerJob>,
     requests: Inbox,
-    file: Arc<Context>,
-    speech: Arc<Context>,
+    #[cfg(test)] (file, speech): (Arc<Context>, Arc<Context>),
     stopping: Arc<AtomicBool>,
     lifecycle: Arc<Lifecycle>,
+    #[cfg(target_os = "linux")] ordinary: Option<Arc<ordinary::Route>>,
+    #[cfg(target_os = "linux")] reactor: Option<tokio::runtime::Runtime>,
 ) {
+    #[cfg(target_os = "linux")]
+    let _entered = reactor.as_ref().map(tokio::runtime::Runtime::enter);
     let mut jobs: Vec<Option<Slot>> = initial
         .into_iter()
         .map(|job| Some(Slot::Idle(job)))
@@ -558,22 +646,24 @@ fn schedule(
                         && job.control.consumer_outstanding.load(Ordering::Acquire) == 0
                     {
                         job.handled = generation;
-                        let (file, speech, stop, life) = (
-                            file.clone(),
-                            speech.clone(),
-                            stopping.clone(),
-                            lifecycle.clone(),
-                        );
+                        let (stop, life) = (stopping.clone(), lifecycle.clone());
+                        #[cfg(test)]
+                        let (file, speech) = (file.clone(), speech.clone());
+                        #[cfg(target_os = "linux")]
+                        let ordinary = ordinary.clone();
                         Slot::Running(Box::pin(async move {
                             let _foreground = life.activity.begin();
                             produce(
                                 &mut job,
                                 generation,
-                                &file,
-                                &speech,
+                                #[cfg(test)]
+                                (&file, &speech),
                                 &stop,
+                                #[cfg(any(test, target_os = "linux"))]
                                 &life,
                                 InboundRing::open,
+                                #[cfg(target_os = "linux")]
+                                ordinary.as_ref(),
                             )
                             .await;
                             job
@@ -590,9 +680,15 @@ fn schedule(
             *slot = Some(next);
             true
         });
+        #[cfg(target_os = "linux")]
+        if let Some(reactor) = &reactor {
+            reactor.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            continue;
+        }
         thread::sleep(Duration::from_millis(1));
     }
     drop(jobs);
+    #[cfg(any(test, target_os = "linux"))]
     lifecycle.drain_station(&stopping);
 }
 
@@ -602,6 +698,7 @@ struct Cancellation<'a> {
     generation: u64,
 }
 
+#[cfg(test)]
 unsafe extern "C" fn is_cancelled(context: *const c_void) -> u32 {
     // SAFETY: raw_cancellation is used only during synchronous provider calls.
     let cancellation = unsafe { &*context.cast::<Cancellation<'_>>() };
@@ -612,6 +709,7 @@ unsafe extern "C" fn is_cancelled(context: *const c_void) -> u32 {
     )
 }
 
+#[cfg(test)]
 fn raw_cancellation(cancellation: &Cancellation<'_>) -> ffi::rptadv_media_cancellation {
     ffi::rptadv_media_cancellation {
         context: ptr::from_ref(cancellation).cast(),
@@ -619,22 +717,40 @@ fn raw_cancellation(cancellation: &Cancellation<'_>) -> ffi::rptadv_media_cancel
     }
 }
 
+#[cfg(target_os = "linux")]
+enum Admission {
+    Speech(super::speech_control::Permit),
+    Upload(Arc<ordinary::Route>),
+}
+
 enum WorkerStream {
+    #[cfg(test)]
     Provider(lifecycle::Ticket, f32),
-    Prepared(PreparedAudio, usize),
+    #[cfg(target_os = "linux")]
+    Ordinary(ordinary::Stream, f32),
+    Prepared(
+        PreparedAudio,
+        usize,
+        #[cfg(target_os = "linux")] Option<Admission>,
+    ),
     Tone(ToneSequence),
     Morse(MorseRenderer),
 }
 impl WorkerStream {
     fn rate(&self) -> u32 {
         match self {
+            #[cfg(test)]
             Self::Provider(ticket, _) => match ticket.stream.as_ref().unwrap() {
                 lifecycle::Opened::Provider(stream) => {
                     stream.rate.expect("real samples follow format")
                 }
                 lifecycle::Opened::Speech(speech) => speech.sample_rate_hz(),
+                #[cfg(target_os = "linux")]
+                lifecycle::Opened::OrdinaryFile(..) => unreachable!("file ticket handed off"),
             },
-            Self::Prepared(clip, _) => clip.sample_rate_hz(),
+            #[cfg(target_os = "linux")]
+            Self::Ordinary(stream, _) => stream.rate(),
+            Self::Prepared(clip, ..) => clip.sample_rate_hz(),
             _ => 48000,
         }
     }
@@ -643,7 +759,15 @@ impl WorkerStream {
         out: &mut [f32],
         cancel: &Cancellation<'_>,
     ) -> Result<usize, MediaError> {
+        #[cfg(not(any(test, target_os = "linux")))]
+        if cancel
+            .control
+            .is_cancelled(cancel.stopping, cancel.generation)
+        {
+            return Err(MediaError::Cancelled);
+        }
         match self {
+            #[cfg(test)]
             Self::Provider(ticket, gain) => loop {
                 if cancel
                     .control
@@ -660,6 +784,8 @@ impl WorkerStream {
                         stream.step(out, &raw_cancellation(cancel))?
                     }
                     lifecycle::Opened::Speech(speech) => speech.step(out),
+                    #[cfg(target_os = "linux")]
+                    lifecycle::Opened::OrdinaryFile(..) => return Err(MediaError::Io),
                 };
                 match event {
                     StreamStep::Pending => yield_visit().await,
@@ -672,7 +798,17 @@ impl WorkerStream {
                     }
                 }
             },
-            Self::Prepared(clip, pos) => {
+            #[cfg(target_os = "linux")]
+            Self::Ordinary(stream, gain) => {
+                let out = <&mut [f32; STREAM_CHUNK]>::try_from(out)
+                    .map_err(|_| MediaError::InvalidRequest)?;
+                let count = stream.read(out, cancel).await?;
+                for sample in &mut out[..count] {
+                    *sample *= *gain;
+                }
+                Ok(count)
+            }
+            Self::Prepared(clip, pos, ..) => {
                 let n = out.len().min(clip.samples().len().saturating_sub(*pos));
                 out[..n].copy_from_slice(&clip.samples()[*pos..*pos + n]);
                 *pos += n;
@@ -723,53 +859,142 @@ fn validate_source(source: &MediaSource) -> Result<(), MediaError> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn prepared_prefix(
+    audio: PreparedAudio,
+    first: &mut [f32; STREAM_CHUNK],
+    admission: Option<Admission>,
+) -> (WorkerStream, usize) {
+    // PreparedAudio is nonempty and first has a fixed nonzero capacity.
+    let count = first.len().min(audio.samples().len());
+    first[..count].copy_from_slice(&audio.samples()[..count]);
+    (WorkerStream::Prepared(audio, count, admission), count)
+}
+
 /// Select a segment's first playable source. Fallback is allowed only before PCM.
 async fn open_source(
     source: &MediaSource,
-    (file, speech): (&Arc<Context>, &Arc<Context>),
-    control: &Arc<JobControl>,
+    #[cfg(test)] (file, speech): (&Arc<Context>, &Arc<Context>),
+    (control, generation): (&Arc<JobControl>, u64),
     stopping: &Arc<AtomicBool>,
-    generation: u64,
-    life: &Lifecycle,
+    #[cfg(any(test, target_os = "linux"))] life: &Lifecycle,
     first: &mut [f32; STREAM_CHUNK],
+    #[cfg(target_os = "linux")] ordinary: Option<&Arc<ordinary::Route>>,
 ) -> Option<(WorkerStream, usize)> {
     let cancellation = Cancellation {
         control,
         stopping,
         generation,
     };
+    #[cfg(any(test, target_os = "linux"))]
     let gain = 10_f32.powf(f32::from(source.provider_gain_db) / 20.0);
+    #[cfg(any(test, target_os = "linux"))]
     for provider in 0..2 {
         if control.is_cancelled(stopping, generation) {
             return None;
         }
-        let (context, input) = match provider {
-            0 => match (&source.upload, &source.file) {
-                (Some(upload), _) => (file, lifecycle::Input::Upload(upload.clone())),
-                (None, Some(path)) => (file, lifecycle::Input::File(path.clone())),
-                (None, None) => continue,
-            },
-            _ => match &source.speech {
-                Some(s) => (speech, lifecycle::Input::Speech(s.clone(), None)),
-                None => continue,
-            },
-        };
-        let request = lifecycle::Request {
-            context: context.clone(),
-            input,
-            control: control.clone(),
-            station: stopping.clone(),
-            generation,
-        };
-        if let Ok(ticket) = life.submit(request) {
-            let mut stream = WorkerStream::Provider(ticket, gain);
-            // A new provider stream reports EOF only after PCM. Prepared speech
-            // contains samples, and the first output buffer is a full chunk.
-            if let Ok(n) = stream.read(first, &cancellation).await {
-                return Some((stream, n));
+        #[cfg(target_os = "linux")]
+        if provider == 0
+            && let (Some(route), Some(upload)) = (ordinary, &source.upload)
+        {
+            if let Ok(audio) = route.upload(upload, &cancellation, gain).await {
+                return Some(prepared_prefix(
+                    audio,
+                    first,
+                    Some(Admission::Upload(Arc::clone(route))),
+                ));
             }
+            if !route.active(&cancellation) {
+                return None;
+            }
+            // Only the next authored fallback may replace a refused upload.
+            continue;
         }
-        yield_visit().await;
+        #[cfg(target_os = "linux")]
+        if provider == 0
+            && source.upload.is_none()
+            && let (Some(route), Some(path)) = (ordinary, &source.file)
+        {
+            if !route.active(&cancellation) {
+                return None;
+            }
+            if let Ok(reader) = route.open(path, control, stopping, generation, life).await {
+                let mut stream = WorkerStream::Ordinary(reader, gain);
+                if let Ok(count @ 1..) = stream.read(first, &cancellation).await {
+                    return Some((stream, count));
+                }
+            }
+            if !route.active(&cancellation) {
+                return None;
+            }
+            // Only the authored next source can replace this worker failure.
+            yield_visit().await;
+            continue;
+        }
+        #[cfg(test)]
+        #[cfg(target_os = "linux")]
+        let ordinary = if provider == 1 && source.speech.is_some() && speech.fixture_prompts {
+            // Select the controlled descriptor before the first request. A failed
+            // ordinary request must never retry through a local provider.
+            if ordinary.is_some_and(|route| !route.active(&cancellation)) {
+                return None;
+            }
+            None
+        } else {
+            ordinary
+        };
+        #[cfg(target_os = "linux")]
+        if provider == 1
+            && let (Some(route), Some(request)) = (ordinary, &source.speech)
+        {
+            if !route.active(&cancellation) {
+                return None;
+            }
+            let fallback = source.tone.is_some() || source.morse.is_some();
+            let prepared = route.speech(request, &cancellation, gain, fallback).await;
+            if let Ok((audio, permit)) = prepared {
+                return Some(prepared_prefix(
+                    audio,
+                    first,
+                    Some(Admission::Speech(permit)),
+                ));
+            }
+            if !route.active(&cancellation) {
+                return None;
+            }
+            // The station retains the authored tone/Morse fallback. Do not
+            // retry on the local speech engine after a service refusal.
+            continue;
+        }
+        // Legacy provider fixtures exercise the same scheduling and retirement
+        // rules. Installed stations can offer files or speech only via a route.
+        #[cfg(test)]
+        {
+            let input = match provider {
+                0 => match (&source.upload, &source.file) {
+                    (Some(upload), _) => lifecycle::Input::Upload(file.clone(), upload.clone()),
+                    (None, Some(path)) => lifecycle::Input::File(file.clone(), path.clone()),
+                    (None, None) => continue,
+                },
+                _ => match &source.speech {
+                    Some(s) => lifecycle::Input::Speech(speech.clone(), s.clone(), None),
+                    None => continue,
+                },
+            };
+            let request = lifecycle::Request {
+                input,
+                control: control.clone(),
+                station: stopping.clone(),
+                generation,
+            };
+            if let Ok(ticket) = life.submit(request) {
+                let mut stream = WorkerStream::Provider(ticket, gain);
+                if let Ok(n) = stream.read(first, &cancellation).await {
+                    return Some((stream, n));
+                }
+            }
+            yield_visit().await;
+        }
     }
     let mut stream = if let Some(tone) = &source.tone {
         WorkerStream::Tone(
@@ -825,14 +1050,14 @@ async fn write_chunk(
 async fn produce(
     job: &mut WorkerJob,
     generation: u64,
-    file: &Arc<Context>,
-    speech: &Arc<Context>,
+    #[cfg(test)] (file, speech): (&Arc<Context>, &Arc<Context>),
     stopping: &Arc<AtomicBool>,
-    lifecycle: &Lifecycle,
+    #[cfg(any(test, target_os = "linux"))] lifecycle: &Lifecycle,
     open_ring: fn(
         u32,
         InboundPolicy,
     ) -> Result<(InboundProducer, InboundConsumer), crate::link::ring::RingError>,
+    #[cfg(target_os = "linux")] ordinary: Option<&Arc<ordinary::Route>>,
 ) {
     let control = &job.control;
     control.failed.store(0, Ordering::Release);
@@ -867,12 +1092,15 @@ async fn produce(
             let mut first = [0.0; STREAM_CHUNK];
             let Some((stream, count)) = open_source(
                 source,
+                #[cfg(test)]
                 (file, speech),
-                control,
+                (control, generation),
                 stopping,
-                generation,
+                #[cfg(any(test, target_os = "linux"))]
                 lifecycle,
                 &mut first,
+                #[cfg(target_os = "linux")]
+                ordinary,
             )
             .await
             else {
@@ -904,7 +1132,12 @@ async fn produce(
         let mut first = [0.0; STREAM_CHUNK];
         let selected = match &job.source {
             WorkerSource::Prepared(audio) => {
-                let mut stream = WorkerStream::Prepared(audio.clone(), 0);
+                let mut stream = WorkerStream::Prepared(
+                    audio.clone(),
+                    0,
+                    #[cfg(target_os = "linux")]
+                    None,
+                );
                 stream
                     .read(&mut first, &cancellation)
                     .await
@@ -929,12 +1162,15 @@ async fn produce(
             WorkerSource::Program(program) => {
                 open_source(
                     &program.primary[index],
+                    #[cfg(test)]
                     (file, speech),
-                    control,
+                    (control, generation),
                     stopping,
-                    generation,
+                    #[cfg(any(test, target_os = "linux"))]
                     lifecycle,
                     &mut first,
+                    #[cfg(target_os = "linux")]
+                    ordinary,
                 )
                 .await
             }
@@ -944,6 +1180,16 @@ async fn produce(
                 fail(control, generation);
             }
             break 'segments;
+        };
+        #[cfg(target_os = "linux")]
+        let admission = match &mut stream {
+            WorkerStream::Prepared(_, _, permit) => permit.take(),
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
+        let ordinary_stream = match &stream {
+            WorkerStream::Ordinary(stream, _) => Some(stream.admission()),
+            _ => None,
         };
         let Ok((producer, ring)) = open_ring(stream.rate(), InboundPolicy::Media) else {
             fail(control, generation);
@@ -957,9 +1203,30 @@ async fn produce(
         };
         let delay = writer.delay();
         let cancelled = || control.is_cancelled(stopping, generation);
-        if write_chunk(&mut writer, &first[..count], &cancelled)
+        let stopped_admitting = || {
+            #[cfg(target_os = "linux")]
+            if ordinary_stream
+                .as_ref()
+                .is_some_and(|route| !route.active(&cancellation))
+            {
+                return true;
+            }
+            cancelled()
+        };
+        let first_cancelled = || {
+            #[cfg(target_os = "linux")]
+            if admission.as_ref().is_some_and(|permit| match permit {
+                Admission::Speech(permit) => !permit.current(),
+                Admission::Upload(route) => !route.active(&cancellation),
+            }) {
+                return true;
+            }
+            stopped_admitting()
+        };
+        if write_chunk(&mut writer, &first[..count], &first_cancelled)
             .await
             .is_err()
+            || first_cancelled()
         {
             if !control.is_cancelled(stopping, generation) {
                 fail(control, generation);
@@ -990,7 +1257,7 @@ async fn produce(
             match stream.read(&mut chunk, &cancellation).await {
                 Ok(0) => break,
                 Ok(count)
-                    if write_chunk(&mut writer, &chunk[..count], &cancelled)
+                    if write_chunk(&mut writer, &chunk[..count], &stopped_admitting)
                         .await
                         .is_ok() => {}
                 _ => {
@@ -1068,7 +1335,16 @@ fn run_job(
     ) -> Result<(InboundProducer, InboundConsumer), crate::link::ring::RingError>,
 ) {
     let life = Lifecycle::new().unwrap();
-    let mut run = std::pin::pin!(produce(job, generation, file, speech, stop, &life, open));
+    let mut run = std::pin::pin!(produce(
+        job,
+        generation,
+        (file, speech),
+        stop,
+        &life,
+        open,
+        #[cfg(target_os = "linux")]
+        None,
+    ));
     while run
         .as_mut()
         .poll(&mut std::task::Context::from_waker(Waker::noop()))

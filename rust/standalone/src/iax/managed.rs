@@ -2,6 +2,7 @@
 
 use super::{IaxClient, IaxError, IaxPeer, IaxServer};
 use crate::host_services::input;
+pub use rptadv_peer_support::allstarlink::Authority;
 use std::ffi::c_void;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,21 +23,6 @@ fn drain_iax_datagrams(
         }
     }
     Ok(())
-}
-
-/// Exact local identity supplied by the authenticated product selection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Authority {
-    /// Registered local port UUID, independent of the operator's display key.
-    pub station: [u8; 16],
-    /// Registered account UUID. Deleting and recreating an account changes this.
-    pub account: [u8; 16],
-    /// Generation of this account authority, stable for retained peer media.
-    pub generation: NonZeroU64,
-    /// Numeric IAX called/calling number on the wire.
-    pub wire: NonZeroU64,
-    /// UDP port shared by accounts at this local endpoint.
-    pub port: NonZeroU16,
 }
 
 type Groups = BTreeMap<NonZeroU16, BTreeMap<NonZeroU64, Authority>>;

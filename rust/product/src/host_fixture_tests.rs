@@ -262,6 +262,10 @@ impl Host {
         let inputs = configuration.inputs().clone();
         let ticket = self.stage_radio_plans(&domain)?;
         let attempt = ticket.attempt();
+        self.media.validate_message_uploads(
+            &domain,
+            self.runtime.modular_configuration().map(Arc::as_ref),
+        )?;
         self.prepare_core(&ticket, domain.clone(), clock)?;
         let credentials = self.bind_core_credentials(&ticket, &domain, credentials)?;
         let basis = self.modular_site_basis(&ticket)?;

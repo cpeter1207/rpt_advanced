@@ -146,7 +146,8 @@ unsafe extern "C" fn radio_activate(
                                 samples / 48_000 % 7 != 6,
                                 samples,
                                 count as u32,
-                            ),
+                            )
+                            .v1,
                             input.as_mut_ptr(),
                             count as u32,
                         );

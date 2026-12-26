@@ -200,6 +200,55 @@ unsafe extern "C" fn open_file(
     })))
 }
 
+/// Preserve errno immediately for either descriptor operation.
+#[cfg(all(file_adapter, target_os = "linux"))]
+fn descriptor_result(value: libc::c_int) -> Result<libc::c_int, MediaError> {
+    if value < 0 {
+        return Err(crate::process::io_error(std::io::Error::last_os_error()));
+    }
+    Ok(value)
+}
+
+/// Open a stream from a borrowed read-only regular file, without reopening it.
+///
+/// # Safety
+/// Context and cancellation must be live ABI objects and output must be writable
+/// for one handle. The descriptor must remain open for this call and should not
+/// be read concurrently with the decoder: the duplicate shares its cursor.
+#[cfg(all(file_adapter, target_os = "linux"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rptadv_file_adapter_open_readonly_fd_v1(
+    context: *const c_void,
+    fd: libc::c_int,
+    cancellation: *const RawCancellation,
+    output: *mut *mut c_void,
+) -> i32 {
+    use std::{fs::File, os::fd::FromRawFd};
+
+    // SAFETY: the foreign caller supplies live objects; open_arguments checks nulls.
+    boundary(catch_unwind(AssertUnwindSafe(|| unsafe {
+        let (preparation, cancellation) = open_arguments(context, cancellation, output)?;
+        let cancelled = || cancelled(cancellation);
+        if cancelled() {
+            return Err(MediaError::Cancelled);
+        }
+        // Validate after duplicating so every later operation uses the same file.
+        let owned = descriptor_result(libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0))?;
+        let input = File::from_raw_fd(owned);
+        let flags = descriptor_result(libc::fcntl(owned, libc::F_GETFL))?;
+        if flags & (libc::O_ACCMODE | libc::O_PATH) != libc::O_RDONLY
+            || !input
+                .metadata()
+                .map_err(crate::process::io_error)?
+                .is_file()
+        {
+            return Err(MediaError::InvalidRequest);
+        }
+        publish(output, preparation.decode_file(input, &cancelled)?);
+        Ok(())
+    })))
+}
+
 #[cfg(speech_adapter)]
 unsafe extern "C" fn open_speech(
     context: *const c_void,

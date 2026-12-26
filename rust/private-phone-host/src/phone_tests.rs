@@ -1,5 +1,6 @@
 //! Validate the prepared private account before any provider can register it.
 use super::*;
+#[cfg(feature = "native-fixtures")]
 use crate::accounts::Route;
 
 fn sip_row() -> AccountRow<'static> {
@@ -163,7 +164,7 @@ fn a_rejected_configuration_cannot_prepare_a_transport_account() {
     ];
     for (label, row) in cases {
         assert!(
-            matches!(PreparedAccount::copy(row), Err(Error::Contract)),
+            matches!(PreparedAccount::copy(row), Err(Error::Input)),
             "{label}"
         );
     }
@@ -218,6 +219,7 @@ fn reuse_requires_the_same_transport_identity_but_allows_jitter_changes() {
 }
 
 #[test]
+#[cfg(feature = "native-fixtures")]
 fn sip_addresses_preserve_literal_identity_and_only_route_to_usable_endpoints() {
     let account = Arc::new(
         PreparedAccount::copy(AccountRow {
@@ -243,6 +245,7 @@ fn sip_addresses_preserve_literal_identity_and_only_route_to_usable_endpoints() 
 }
 
 #[test]
+#[cfg(feature = "native-fixtures")]
 fn native_preparation_keeps_the_account_inert_until_activation() {
     use std::{
         path::PathBuf,
@@ -267,11 +270,11 @@ fn native_preparation_keeps_the_account_inert_until_activation() {
     let route = "127.0.0.1:5060".parse().unwrap();
     assert!(matches!(
         wrong_protocol.open_sip(&provider, route),
-        Err(Error::Contract)
+        Err(SipError::Contract)
     ));
     assert!(matches!(
         row.open_sip(&provider, "127.0.0.1:5061".parse().unwrap()),
-        Err(Error::Contract)
+        Err(SipError::Contract)
     ));
     let account = row.open_sip(&provider, route).unwrap();
     assert_eq!(account.status().unwrap().state, 0);

@@ -58,10 +58,6 @@ impl Host {
         {
             return Err(RuntimeError::Preparation);
         }
-        self.media.validate_message_uploads(
-            &configuration,
-            self.runtime.modular_configuration().map(Arc::as_ref),
-        )?;
         let basis = self.modular_site_basis(ticket)?;
         let services = self.services;
         let epoch = self.epoch;

@@ -19,6 +19,7 @@ pub(crate) struct CommandProfile {
     pub owner: ResourceScope,
     pub public_key: crate::config::resources::PortKey,
     pub network_node: Option<String>,
+    pub echo_stations: usize,
     pub route_generation: Option<u64>,
     pub language: Arc<CommandLanguage>,
 }
@@ -203,6 +204,7 @@ mod tests {
                 owner: ResourceScope::Port("00000000-0000-4000-8000-000000000001".parse().unwrap()),
                 public_key: PortKey::new("repeater"),
                 network_node: None,
+                echo_stations: 0,
                 route_generation: None,
                 language: Arc::clone(&language),
             })
@@ -256,6 +258,7 @@ mod tests {
             owner: ResourceScope::Port("00000000-0000-4000-8000-000000000001".parse().unwrap()),
             public_key: PortKey::new("repeater"),
             network_node: None,
+            echo_stations: 0,
             route_generation: None,
             language: Arc::new(CommandLanguage::standard()),
         });

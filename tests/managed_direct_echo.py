@@ -73,6 +73,7 @@ def listen(events, port):
         deadline = time.monotonic() + 100
         for boot in (1, 2):
             connected = False
+            unanswered = None
             pcm_seen = False
             while time.monotonic() < deadline:
                 readable, _, _ = select.select([directory, control, audio], [], [], 0.2)
@@ -84,10 +85,18 @@ def listen(events, port):
                     if b"K1ABC-R" in packet and packet.startswith(b"\xc0\xc9"):
                         assert source == ("127.0.0.1", port + 1)
                         assert (events / f"fresh-{boot}").exists()
-                        control.sendto(EchoProxy.SDES, source)
-                        connected = True
+                        if boot == 1 and not connected:
+                            if unanswered is None:
+                                unanswered = source
+                                (events / "answer-pending").touch()
+                            assert source == unanswered
+                        else:
+                            control.sendto(EchoProxy.SDES, source)
+                            connected = True
                 if audio in readable:
                     packet, source = audio.recvfrom(2048)
+                    if boot == 1:
+                        assert connected, "station audio before EchoLink answer"
                     if (
                         connected
                         and not pcm_seen
@@ -99,6 +108,10 @@ def listen(events, port):
                         if decoded_signal(packet[12:]):
                             (events / f"pcm-{boot}").touch()
                             pcm_seen = True
+                if unanswered is not None and (events / "answer-ready").is_file():
+                    control.sendto(EchoProxy.SDES, unanswered)
+                    connected = True
+                    unanswered = None
             else:
                 raise TimeoutError("direct foreground peer timed out")
 

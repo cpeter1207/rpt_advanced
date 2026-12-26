@@ -1,0 +1,58 @@
+# A stop can cancel accepted work. Only the owner of the maintenance
+# window can withdraw admission, finish playback and then stop all units.
+if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    paired_stopped() {
+        query_status=0
+        details=$(systemctl --system show --all \
+            --property=LoadState,ActiveState,Result,MainPID,ControlPID,Job "$1") || query_status=$?
+        load='' active='' outcome='' pid='' control='' job=unknown
+        while IFS='=' read -r key value; do
+            case "$key" in
+                LoadState) load=$value ;;
+                ActiveState) active=$value ;;
+                Result) outcome=$value ;;
+                MainPID) pid=$value ;;
+                ControlPID) control=$value ;;
+                Job) job=$value ;;
+            esac
+        done <<UNIT
+$details
+UNIT
+        # The first paired upgrade can precede installation of a worker.
+        # Exit 4 alone does not establish that the unit is absent and idle.
+        case "$query_status:$load" in
+            0:*|4:not-found) ;;
+            *) return 1 ;;
+        esac
+        case "$job" in ''|0) ;; *) return 1 ;; esac
+        case "$load:$active" in
+            loaded:inactive) [ "$outcome:$pid:$control" = success:0:0 ] ;;
+            masked:inactive|not-found:inactive)
+                case "$outcome" in ''|success) ;; *) return 1 ;; esac
+                [ "${pid:-0}:${control:-0}" = 0:0 ]
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    case "$DPKG_MAINTSCRIPT_NAME:$1" in
+        preinst:upgrade|prerm:upgrade|prerm:remove|prerm:deconfigure)
+            for unit in rpt-advanced.service rpt-advanced-speech.service rpt-advanced-media.service; do
+                if ! paired_stopped "$unit"; then
+                    echo "rpt-advanced: maintenance requires a cleanly stopped $unit" >&2
+                    exit 1
+                fi
+            done
+            ;;
+        prerm:failed-upgrade)
+            # An incoming prerm must not override the outgoing package's refusal.
+            exit 1
+            ;;
+        postinst:configure)
+            # Only first installation keeps Debian's normal start policy.
+            # On upgrade the maintenance owner restores the prior active set.
+            if [ -z "${2:-}" ]; then
+                deb-systemd-invoke start rpt-advanced.service >/dev/null || true
+            fi
+            ;;
+    esac
+fi

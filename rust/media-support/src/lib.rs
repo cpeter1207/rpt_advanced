@@ -62,7 +62,16 @@ impl Preparation {
         if cancelled() {
             return Err(MediaError::Cancelled);
         }
-        let input = process::open_local(path)?;
+        self.decode_file(process::open_local(path)?, cancelled)
+    }
+
+    // Both file entry points give the same decoder its owned stdin.
+    #[cfg(file_adapter)]
+    fn decode_file(
+        &self,
+        input: std::fs::File,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<provider::MediaStream, MediaError> {
         let mut command = std::process::Command::new(&self.config.ffmpeg);
         command.args([
             "-nostdin",

@@ -295,6 +295,20 @@ impl Host {
             .map(|app| app.port)
             .collect();
         for id in ports {
+            // Closing a sibling already revoked its session. Publishing a
+            // replacement graph now would strand the current talker's ring.
+            // The next pump retries cleanup after release or revocation.
+            if self.applications.iter().any(|app| {
+                app.port == id
+                    && app.transceive
+                    && app.live()
+                    && app.observer.as_ref().is_some_and(|observer| {
+                        let signals = observer.signals();
+                        !signals.ended() && signals.output_radio_keyed(signals.receive_epoch())
+                    })
+            }) {
+                continue;
+            }
             let local = id.to_string();
             if self.runtime.node(&local).is_none() || self.try_refresh(&local, clock)? {
                 self.applications.retain(|app| app.port != id || app.live());
@@ -376,6 +390,12 @@ impl Host {
 mod tests {
     use super::*;
     use rpt_advanced_core::{access::AccessPolicy, command::DtmfCommandMap};
+
+    impl Endpoint {
+        pub(crate) fn test_playout_admission(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.admitted)
+        }
+    }
 
     fn routes(binding: ResourceId) -> (MediaRoutes, SyncSender<Endpoint>) {
         let grant =
@@ -593,6 +613,150 @@ mod tests {
         .unwrap();
         assert!(receipt.admit(&mut links, 1).unwrap().is_none());
         assert!(!endpoint.admitted());
+    }
+
+    #[test]
+    fn closing_listener_keeps_the_talkers_graph_until_the_last_accepted_sample() {
+        check_sibling_release(false);
+    }
+
+    #[test]
+    fn a_retired_talker_endpoint_cannot_hold_a_closed_listeners_graph() {
+        check_sibling_release(true);
+    }
+
+    fn check_sibling_release(endpoint_lost: bool) {
+        use crate::{
+            fixture::station::LOCAL,
+            host::tests::{clock, host, pump_until},
+            link::ring::FinishState,
+        };
+        use rpt_advanced_core::link::SourcePosition;
+
+        let _serial = crate::fixture::LIFECYCLE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut host = host();
+        let clock = clock();
+        let port = LOCAL.parse().unwrap();
+        let owner = host.runtime.node(LOCAL).unwrap().command_work().unwrap();
+        let request = |connection: u64, transceive: bool| PortAdmission {
+            port,
+            session: format!("00000000-0000-4000-8001-{connection:012}")
+                .parse()
+                .unwrap(),
+            transceive,
+            keys: transceive.then(|| Arc::new(ReceiveStatus::unkeyed())),
+            closed: Arc::default(),
+            observation: Arc::new(Mutex::new(WebRtcObservation {
+                binding: format!("00000000-0000-4000-8000-{connection:012}")
+                    .parse()
+                    .unwrap(),
+                connection_generation: connection,
+                transceive,
+                graph_generation: 0,
+                anchor: None,
+                codec_input: None,
+                decoded: None,
+                ingress: None,
+                sender_rate: None,
+                receiver_quality: Vec::new(),
+            })),
+        };
+        let mut listener = host
+            .attach_webrtc(request(1, false), owner.clone(), clock)
+            .unwrap();
+        let first = listener.take().unwrap();
+        pump_until(&mut host, |h| {
+            first.admitted() && h.runtime.status(clock.now_ms)[0].1.retiring.is_none()
+        });
+        let mut speaker = host.attach_webrtc(request(2, true), owner, clock).unwrap();
+        let mut listening = None;
+        let mut talk = None;
+        pump_until(&mut host, |h| {
+            if listening.is_none() {
+                listening = listener.take();
+            }
+            if talk.is_none() {
+                talk = speaker.take();
+            }
+            listening.as_ref().is_some_and(Endpoint::admitted)
+                && talk.as_ref().is_some_and(Endpoint::admitted)
+                && h.runtime.status(clock.now_ms)[0].1.retiring.is_none()
+        });
+        let listening = listening.unwrap();
+        let mut talk = talk.unwrap();
+        assert!(!first.admitted());
+        let active = host.runtime.status(clock.now_ms)[0].1.active.unwrap();
+
+        // Control exactly when the original consumer can acknowledge the prefix.
+        let lease = Arc::clone(&host.leases[0].1);
+        assert!(lease.lock().unwrap().quiesce());
+        let mut owners = lease.lock().unwrap().owners.take().unwrap();
+        let observer = talk.ingress.observer();
+        let samples = [0.25; 2_880];
+        let n = talk.ingress.write_tagged(&samples, active, 0, &[]).unwrap();
+        assert_eq!(n, samples.len());
+        let signals = observer.signals();
+        let now = talk.clock.now_ns();
+        signals.set_webrtc_deadline(now + 100_000_000);
+        signals.set_webrtc_silent_loss_deadline(now + 1_000_000_000);
+        signals.set_radio_keyed(true);
+        let token = talk.ingress.finish().unwrap();
+        let pending = (n as u64, token, FinishState::Pending);
+        assert_eq!(observer.test_finite_prefix(), pending);
+        drop(listener);
+        assert!(!listening.admitted());
+        host.pump(clock).unwrap();
+        assert_eq!(
+            host.runtime.status(clock.now_ms)[0].1.active,
+            Some(active),
+            "listener retirement replaced the sealed graph"
+        );
+        assert!(speaker.take().is_none());
+        assert_eq!(observer.test_finite_prefix(), pending);
+        let mut heard = false;
+        for block in 0..12 {
+            let mut generation = owners.1.acquire().unwrap();
+            let transmit = generation.state();
+            let mut pcm = [0.; 480];
+            transmit
+                .adapter
+                .process(
+                    &mut transmit.controller,
+                    false,
+                    &mut pcm,
+                    SourcePosition {
+                        sample: block * 480,
+                        ..SourcePosition::default()
+                    },
+                )
+                .unwrap();
+            heard |= pcm.iter().any(|sample| *sample > 0.01);
+            if observer.test_finite_prefix().2 == FinishState::Drained {
+                break;
+            }
+        }
+        assert!(heard);
+        assert_eq!(
+            observer.test_finite_prefix(),
+            (n as u64, token, FinishState::Drained)
+        );
+        if endpoint_lost {
+            signals.end();
+            assert!(speaker.live());
+        } else {
+            signals.revoke_webrtc_receive();
+        }
+        lease.lock().unwrap().owners = Some(owners);
+        host.pump(clock).unwrap();
+        assert_eq!(host.applications.len(), 1);
+        assert_ne!(host.runtime.status(clock.now_ms)[0].1.active, Some(active));
+        drop(speaker);
+        drop(talk);
+        drop(listening);
+        drop(first);
+        assert!(host.fixture_stop(clock.now_ms + 1));
     }
 
     #[test]

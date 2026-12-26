@@ -111,6 +111,8 @@ pub struct EchoLinkSettings {
     pub heartbeat_interval_ms: u32,
     /// Timeout since a valid peer packet.
     pub heartbeat_timeout_ms: u32,
+    /// Receive quiet interval after the last accepted voice packet.
+    pub receive_silence_timeout_ms: u32,
     /// Initial QSO setup timeout.
     pub connect_timeout_ms: u32,
     /// Per-directory operation deadline.
@@ -172,6 +174,7 @@ pub(super) fn default_value(key: &str) -> Option<&'static str> {
         "max_stations" | "max_pending_handshakes" => "20",
         "heartbeat_interval_ms" | "directory_timeout_ms" => "10000",
         "heartbeat_timeout_ms" => "100000",
+        "receive_silence_timeout_ms" => "500",
         "connect_timeout_ms" => "30000",
         "registration_refresh_ms" => "300000",
         "directory_refresh_ms" => "240000",
@@ -253,6 +256,7 @@ pub(super) fn value_valid(key: &str, value: &str) -> bool {
         | "max_pending_handshakes"
         | "heartbeat_interval_ms"
         | "heartbeat_timeout_ms"
+        | "receive_silence_timeout_ms"
         | "connect_timeout_ms"
         | "directory_timeout_ms"
         | "registration_refresh_ms"
@@ -336,6 +340,7 @@ impl EchoLinkSettings {
             max_pending_handshakes: number("max_pending_handshakes"),
             heartbeat_interval_ms: number("heartbeat_interval_ms"),
             heartbeat_timeout_ms: number("heartbeat_timeout_ms"),
+            receive_silence_timeout_ms: number("receive_silence_timeout_ms"),
             connect_timeout_ms: number("connect_timeout_ms"),
             directory_timeout_ms: number("directory_timeout_ms"),
             registration_refresh_ms: number("registration_refresh_ms"),

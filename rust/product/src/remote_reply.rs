@@ -329,7 +329,8 @@ mod tests {
     #[test]
     fn remote_scan_queries_and_complete_status_include_retained_failure_and_hold() {
         use rpt_advanced_core::messages::MessageCatalog;
-        let catalog = MessageCatalog::load("en-US").unwrap();
+        let catalog =
+            MessageCatalog::from_sources("en-US", crate::fixture::english::ENGLISH, None).unwrap();
         let scan = serde_json::json!({"list":7,"running":true,"paused":false,"activity_hold":true,
             "direction":1,"priority":3,"memory":1,"failed_memory":2,"last_error":-42,
             "deadline_ms":9000,"dwell_ms":500,"resume_delay_ms":2000,"skipped":1});
@@ -359,7 +360,8 @@ mod tests {
     #[test]
     fn remote_reply_uses_localized_forms_and_retains_truthful_units() {
         use rpt_advanced_core::{messages::MessageCatalog, remote_base_command::RemoteCommand};
-        let catalog = MessageCatalog::load("en-US").unwrap();
+        let catalog =
+            MessageCatalog::from_sources("en-US", crate::fixture::english::ENGLISH, None).unwrap();
         for (source, success, words) in [
             (
                 r#"{"version":1,"kind":"value","setting":{"selector":14,"units":3,"decimal_places":0},"value":165}"#,

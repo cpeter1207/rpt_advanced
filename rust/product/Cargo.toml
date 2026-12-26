@@ -11,34 +11,38 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 base64 = "0.22.1"
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+uuid = { version = "1", default-features = false, features = ["serde"] }
 crossbeam-queue = "0.3"
 libc = "0.2"
 libloading = "0.8"
 rpt-advanced-core = { path = "../core" }
 rptadv-json = { path = "../json" }
 rptadv-station-ipc = { path = "../station-ipc" }
-rptadv-peer-support = { path = "../peer-support" }
+rptadv-peer-support = { path = "../peer-support", default-features = false }
 rtrb = "0.3.2"
 zeroize = "1"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 url = "2.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rptadv-jitter-client = { path = "../jitter-client" }
+rptadv-media-ipc = { git = "https://github.com/cpeter1207/rpt-advanced-media", rev = "fbed68c70ab11b8ef5a604ef5e5cd6c340c1e550", features = ["speech-peer"] }
+rptadv-gateway-media-sdk = { package = "rptadv-gateway-pcm-sdk", git = "https://github.com/cpeter1207/rpt-advanced-asl-gateway", rev = "dc3eb5f1a89211e07906b814879285bbb731de14" }
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 rptadv-controller-api-client = { path = "../api-client" }
 rptadv-controller-routes = { git = "https://github.com/cpeter1207/librptadvcontrollerapi", rev = "a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667", features = ["presentation"] }
 
 [dev-dependencies]
-rptadv-private-phone-host = {path = "../private-phone-host"}
+rptadv-private-phone-host = {path = "../private-phone-host", features = ["native-fixtures"]}
 rpt-advanced-standalone = { path = "../standalone" }
 rptadv-file-adapter = { path = "../file-adapter" }
 rptadv-speech-adapter = { path = "../speech-adapter" }
 rptadv-control-standalone-adapter = { path = "../control-standalone-adapter" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+rptadv-jitter-client = { path = "../jitter-client" }
+rptadv-peer-support = { path = "../peer-support", default-features = false, features = ["webrtc"] }
 str0m = { version = "=0.24.1", default-features = false, features = ["openssl"] }
 
 [build-dependencies]

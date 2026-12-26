@@ -1058,7 +1058,7 @@ fn pending_station_prompts_allow_an_independent_login_without_radio_attachment()
         )
     }
     .unwrap();
-    let mut host = mailbox_host_with(media);
+    let mut host = mailbox_host_with(media.with_prompt_fixture());
     // Declared after Host: unwind releases the provider before Host joins it.
     let resume = Resume(Some(resume_tx));
     let (phone, _) = crate::link::session::tests::phone_peer_on(LOCAL);
@@ -1387,14 +1387,14 @@ impl Host {
 #[cfg(target_os = "linux")]
 #[test]
 fn failed_radio_attachment_keeps_the_call_and_returns_a_private_prompt() {
-    use crate::media::text::tests::{SpeechFixture, preparer};
+    use crate::media::text::tests::{SpeechFixture, prompt_preparer};
 
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let speech = Arc::<SpeechFixture>::default();
     let mut host = mailbox_host_with_rows(
-        preparer(Arc::clone(&speech)),
+        prompt_preparer(Arc::clone(&speech)),
         &[(
             Kind::TelemetrySettings,
             "",
@@ -2352,14 +2352,14 @@ fn collect_marked_link_audio(
 
 #[test]
 fn authenticated_phone_hears_link_status_on_its_private_reply_queue() {
-    use crate::media::text::tests::{SpeechFixture, preparer};
+    use crate::media::text::tests::{SpeechFixture, prompt_preparer};
 
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let speech = Arc::<SpeechFixture>::default();
     let mut host = mailbox_host_with_rows(
-        preparer(Arc::clone(&speech)),
+        prompt_preparer(Arc::clone(&speech)),
         &[(
             Kind::TelemetrySettings,
             "",
@@ -2388,13 +2388,13 @@ fn authenticated_phone_hears_link_status_on_its_private_reply_queue() {
 
 #[test]
 fn phone_link_commands_speak_the_existing_rf_connection_and_rejection_messages() {
-    use crate::media::text::tests::{SpeechFixture, preparer};
+    use crate::media::text::tests::{SpeechFixture, prompt_preparer};
 
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut host = mailbox_host_with_rows(
-        preparer(Arc::new(SpeechFixture::with_fragment_samples(
+        prompt_preparer(Arc::new(SpeechFixture::with_fragment_samples(
             link_fragment_sample,
         ))),
         &[(
@@ -2490,7 +2490,7 @@ fn phone_link_commands_speak_the_existing_rf_connection_and_rejection_messages()
 
 #[test]
 fn phone_echolink_confirmation_obeys_the_originating_ports_announcement_setting() {
-    use crate::media::text::tests::{SpeechFixture, preparer};
+    use crate::media::text::tests::{SpeechFixture, prompt_preparer};
 
     let _serial = crate::fixture::LIFECYCLE
         .lock()
@@ -2501,7 +2501,7 @@ fn phone_echolink_confirmation_obeys_the_originating_ports_announcement_setting(
     ] {
         let speech = Arc::<SpeechFixture>::default();
         let mut host = mailbox_host_with_rows(
-            preparer(Arc::clone(&speech)),
+            prompt_preparer(Arc::clone(&speech)),
             &[
                 (
                     Kind::TelemetrySettings,
@@ -2546,14 +2546,14 @@ fn phone_echolink_confirmation_obeys_the_originating_ports_announcement_setting(
 
 #[test]
 fn local_rf_uses_the_same_generic_results_as_the_phone_for_silent_commands() {
-    use crate::media::text::tests::{SpeechFixture, preparer};
+    use crate::media::text::tests::{SpeechFixture, prompt_preparer};
 
     let _serial = crate::fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let speech = Arc::<SpeechFixture>::default();
     let mut host = mailbox_host_with_rows(
-        preparer(Arc::clone(&speech)),
+        prompt_preparer(Arc::clone(&speech)),
         &[(
             Kind::TelemetrySettings,
             "",

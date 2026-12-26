@@ -10,8 +10,8 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from collections import Counter
-from copy import deepcopy
 from itertools import pairwise
 from pathlib import Path
 
@@ -118,9 +118,13 @@ def aggregate_keys(original, combined):
                 metadata.setdefault(mapping(function), {})[shape] = branches
     # LLVM can omit aggregate function branches while retaining their file spans.
     # Supplement a private key-only view; raw aggregate and per-object data stay intact.
-    baseline = deepcopy(original)
-    for unit in baseline["data"]:
-        for function in unit.get("functions", []):
+    # Copy the dictionaries we edit, keeping the large read-only segment and
+    # region arrays shared. The original report and counters remain untouched.
+    baseline = {**original, "data": []}
+    for unit in original["data"]:
+        functions = [dict(function) for function in unit.get("functions", [])]
+        baseline["data"].append({**unit, "functions": functions})
+        for function in functions:
             if not function.get("branches"):
                 candidates = metadata.get(mapping(function), {})
                 if len(candidates) > 1:
@@ -129,19 +133,79 @@ def aggregate_keys(original, combined):
                     )
                 if candidates:
                     function["branches"] = next(iter(candidates.values()))
+    del metadata
     return measurement_keys(baseline)
 
 
-def reconcile(original, reports):
+class ReportUnits:
+    """Re-open the same report for the global filename, key and counter passes."""
+
+    def __init__(self, path, header):
+        self.path = path
+        self.header = header
+
+    def __iter__(self):
+        with self.path.open(encoding="utf-8") as source:
+            if source.readline() != self.header:
+                raise ValueError("coverage header changed")
+            for line in source:
+                more = line.endswith(",\n")
+                yield json.loads(line[:-2] if more else line)
+                if not more:
+                    if source.readline() != "]}\n" or source.read(1):
+                        raise ValueError("invalid coverage report terminator")
+                    return
+            raise ValueError("truncated coverage report")
+
+
+def read_report(path):
+    """Read our unit-per-line JSON or the ordinary single-document fixtures."""
+    with path.open(encoding="utf-8") as source:
+        header = source.readline()
+        if not header.endswith(', "data": [\n'):
+            return json.loads(header + source.read())
+    report = json.loads(header + "]}")
+    report["data"] = ReportUnits(path, header)
+    return report
+
+
+def reconcile(original, reports, output=None):
     """Retain all object records and reject a changed measurement denominator."""
-    combined = {**original, "data": []}
-    for report in reports:
-        if any(report[key] != original[key] for key in ["type", "version"]):
-            raise ValueError("LLVM report formats differ")
-        combined["data"].extend(report["data"])
-    if measurement_keys(combined) != aggregate_keys(original, combined):
-        raise ValueError("per-object coverage changed the measured line/branch keyset")
-    return combined
+
+    def units():
+        for report in reports:
+            if any(report[k] != original[k] for k in ("type", "version")):
+                raise ValueError("LLVM report formats differ")
+            yield from report["data"]
+
+    def verify(combined):
+        if measurement_keys(combined) != aggregate_keys(original, combined):
+            raise ValueError(
+                "per-object coverage changed the measured line/branch keyset"
+            )
+
+    if output is None:
+        combined = {**original, "data": list(units())}
+        verify(combined)
+        return combined
+
+    # Validate all keys before replacing the unmodified aggregate report.
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        staged = Path(directory) / output.name
+        # Standard JSON, with whitespace between whole units. Only one decoded
+        # object at a time is needed, even when metadata crosses unit boundaries.
+        fields = {k: v for k, v in original.items() if k != "data"}
+        with staged.open("w", encoding="utf-8") as destination:
+            destination.write(json.dumps(fields)[:-1] + ', "data": [\n')
+            for index, unit in enumerate(units()):
+                if index:
+                    destination.write(",\n")
+                destination.write(json.dumps(unit))
+                del unit
+            destination.write("\n]}\n")
+        verify(read_report(staged))
+        staged.replace(output)
+    return read_report(output)
 
 
 def main(command):
@@ -160,8 +224,7 @@ def main(command):
         )
         for args in commands
     )
-    combined = reconcile(original, reports)
-    output.write_text(json.dumps(combined), encoding="utf-8")
+    reconcile(original, reports, output)
     print(
         f"Coverage export: {len(commands)} objects, one profile, unchanged measurement keys"
     )

@@ -10,7 +10,7 @@ use std::{io::Write, sync::atomic::Ordering};
 use uuid::{Builder, Uuid};
 
 mod voices;
-pub use voices::{STAGED_VOICE_MODEL, VOICE_DIRECTORY, VOICE_MODEL, VoiceUpload};
+pub use voices::{STAGED_VOICE_MODEL, VOICE_DIRECTORY, VOICE_MODEL, VoiceDraft, VoiceUpload};
 
 /// Allocate a fresh version-4 identity for a newly created resource.
 pub fn new_identity() -> Result<Uuid, CaptureError> {

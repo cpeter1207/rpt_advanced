@@ -20,6 +20,43 @@ pub struct VoiceUpload {
     pub ready: bool,
 }
 
+struct DraftLeaf {
+    file: File,
+    version: FileVersion,
+}
+
+impl DraftLeaf {
+    fn open(dir: &File, name: &str, uid: u32) -> Result<Self, CaptureError> {
+        let (handle, metadata) = file_handle(dir, Path::new(name), uid)?;
+        let version = FileVersion::from(&metadata);
+        let file = reopen_regular(&handle, &version)?;
+        Ok(Self { file, version })
+    }
+}
+
+/// A complete upload pinned across an off-lock speech probe. Keep the directory
+/// and all three files open so their inodes cannot be recycled during the probe.
+pub struct VoiceDraft {
+    store: File,
+    id: Uuid,
+    dir: File,
+    model: DraftLeaf,
+    config: DraftLeaf,
+    metadata: DraftLeaf,
+}
+
+impl VoiceDraft {
+    /// Read-only model descriptor for the speech provider.
+    pub fn model(&self) -> &File {
+        &self.model.file
+    }
+
+    /// Read-only companion descriptor shared by the staged and final names.
+    pub fn config(&self) -> &File {
+        &self.config.file
+    }
+}
+
 fn write_leaf(dir: &File, leaf: &str, bytes: &[u8]) -> Result<(), InstallError> {
     let mut scratch = stage(dir, bytes)?;
     publish(&mut scratch, dir, Path::new(leaf), true)
@@ -173,19 +210,63 @@ impl EditGuard<'_> {
         Ok(next == size)
     }
 
-    /// Expose an already validated complete draft at the normal provider path.
-    pub fn commit_voice(
+    /// Pin the complete model, companion, and upload metadata before unlocking.
+    pub fn open_voice_draft(
         &self,
         lease: &WriterLease,
         id: Uuid,
         size: u64,
-    ) -> Result<(), InstallError> {
+    ) -> Result<VoiceDraft, InstallError> {
         self.check_writer_lease(lease)?;
+        let uid = self.store.uid;
         let dir = self.voice_dir(&self.voice_root()?, id)?;
-        let (_, metadata) = file_handle(&dir, Path::new(STAGED_VOICE_MODEL), self.store.uid)?;
-        if metadata.len() != size {
+        let model = DraftLeaf::open(&dir, STAGED_VOICE_MODEL, uid)?;
+        if size == 0 || model.version.size != size {
             return Err(InstallError::Conflict);
         }
+        let draft = VoiceDraft {
+            store: directory_handle(&self.store.root, Path::new("."))?,
+            id,
+            model,
+            config: DraftLeaf::open(&dir, PART_CONFIG, uid)?,
+            metadata: DraftLeaf::open(&dir, METADATA, uid)?,
+            dir,
+        };
+        self.check_voice_draft(&draft)?;
+        Ok(draft)
+    }
+
+    fn check_voice_draft(&self, draft: &VoiceDraft) -> Result<(), CaptureError> {
+        check_inode(&draft.store, &self.store.root)?;
+        let root = self.voice_root()?;
+        let uid = self.store.uid;
+        recheck_protected_directory(&draft.dir, &root, Path::new(&draft.id.to_string()), uid)?;
+        // Compare both configuration names against the same pinned inode and
+        // version. Only this pair intentionally has a second hard link.
+        for (name, held, links) in [
+            (STAGED_VOICE_MODEL, &draft.model, 1),
+            (PART_CONFIG, &draft.config, 2),
+            (CONFIG, &draft.config, 2),
+            (METADATA, &draft.metadata, 1),
+        ] {
+            let (current, metadata) = file_handle(&draft.dir, Path::new(name), uid)?;
+            if metadata.nlink() != links {
+                return Err(CaptureError::UnsafeFile);
+            }
+            check_version(&current, &held.version)?;
+        }
+        self.check_lock()
+    }
+
+    /// Publish only the exact draft held during successful provider validation.
+    pub fn commit_voice(&self, lease: &WriterLease, draft: VoiceDraft) -> Result<(), InstallError> {
+        self.check_writer_lease(lease)?;
+        self.check_voice_draft(&draft)
+            .map_err(|error| match error {
+                CaptureError::Changed | CaptureError::Missing => InstallError::Conflict,
+                error => error.into(),
+            })?;
+        let dir = draft.dir;
         fs::renameat_with(
             &dir,
             STAGED_VOICE_MODEL,

@@ -1187,12 +1187,7 @@ mod tests {
         visit(&candidate, port)
     }
     fn english() -> MessageCatalog {
-        MessageCatalog::from_sources(
-            "en-US",
-            include_str!("../../../../../../../messages/en-US.ftl"),
-            None,
-        )
-        .unwrap()
+        MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap()
     }
     fn prepare_fixture(
         c: &ModularCandidate<'_>,

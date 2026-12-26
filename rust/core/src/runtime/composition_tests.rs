@@ -11,19 +11,29 @@ use std::sync::Arc;
 use crate::station_fixture::projected_telemetry;
 use serde_json::{Value, json};
 
-fn recipe(content: &str) -> Composition {
-    registered_recipe(content, &[])
+fn english_catalog() -> MessageCatalog {
+    MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap()
 }
 
-fn registered_recipe(content: &str, members: &[(&str, Value)]) -> Composition {
+fn recipe(content: &str) -> Composition {
+    registered_recipe(content, &[]).0
+}
+
+// Match the production owner. A compiled fragment is valid only for the
+// scoped catalog that supplied its checked references and bindings.
+fn registered_recipe(
+    content: &str,
+    members: &[(&str, Value)],
+) -> (Composition, Arc<MessageCatalog>) {
     let rows = members
         .iter()
         .map(|(name, body)| (ResourceKind::Message, *name, body.clone()))
         .collect::<Vec<_>>();
     let (_, messages, _) = projected_telemetry(&rows).unwrap();
-    messages
+    let recipe = messages
         .compile_inline(content, MorseRequirement::Required)
-        .unwrap()
+        .unwrap();
+    (recipe, Arc::clone(&messages.catalog))
 }
 
 #[test]
@@ -49,7 +59,7 @@ fn composition_catalog_contract_is_checked_before_admission() {
 fn runtime_preparation_rejects_speech_expansion_beyond_the_telemetry_bound() {
     // The public callsign stays within 63 bytes, but spelling its characters
     // and the literal prefix would exceed the independently bounded speech form.
-    let recipe = recipe("ID { $node-callsign }");
+    let recipe = registered_recipe("ID { $node-callsign }", &[]);
     let mut values = snapshot();
     values.callsign = format!("{}A", "A1".repeat(31));
     assert_eq!(values.callsign.len(), 63);
@@ -60,8 +70,7 @@ fn runtime_preparation_rejects_speech_expansion_beyond_the_telemetry_bound() {
             json!({"speech":{"text":"ID { $node-callsign }"},"morse":{"text":"ID"}}),
         )],
     );
-    let catalog = MessageCatalog::load("en-US").unwrap();
-    for composition in [&recipe, &speech] {
+    for (composition, catalog) in [recipe, speech] {
         assert!(composition.prepare(&catalog, &snapshot()).is_ok());
         assert_eq!(
             composition.prepare(&catalog, &values).err(),
@@ -125,7 +134,7 @@ fn composition_admission_rejects_duplicate_selectors() {
 
 #[test]
 fn composition_value_forms_and_invalid_observations() {
-    let catalog = MessageCatalog::load("en-US").unwrap();
+    let catalog = english_catalog();
     let mut values = snapshot();
     for (source, speech, morse) in [
         (BindingSource::Node, "node,5,2,4,9,5,0", "524950"),
@@ -248,11 +257,11 @@ fn optional_compositions_never_emit_a_partial_morse_substitute() {
         "Spoken update."
     );
     assert!(speech_only.morse.is_empty());
-    let recipe = registered_recipe(
+    let (recipe, catalog) = registered_recipe(
         "Before. { attention } After.",
         &[("attention", json!({"tone":{"sequence":"500/10"}}))],
     );
-    let p = recipe.prepare(&messages.catalog, &snapshot()).unwrap();
+    let p = recipe.prepare(&catalog, &snapshot()).unwrap();
     assert_eq!(p.primary.len(), 3);
     assert!(p.primary[1].tone.is_some());
     assert_eq!(
@@ -284,14 +293,13 @@ fn snapshot() -> MessageValueSnapshot {
 
 #[test]
 fn composition_values_are_data_and_stale_reading_replaces_only_its_segment() {
-    let recipe = registered_recipe(
+    let (recipe, catalog) = registered_recipe(
         "Before. { site-temperature } After.",
         &[(
             "site-temperature",
             json!({"bindings":{"temperature":"sensor:outdoor"}}),
         )],
     );
-    let catalog = MessageCatalog::load("en-US").unwrap();
     let mut values = snapshot();
     values.sensors.insert(
         "outdoor".into(),
@@ -323,11 +331,10 @@ fn composition_values_are_data_and_stale_reading_replaces_only_its_segment() {
 
 #[test]
 fn composition_prepares_new_values_without_mutating_prior_attempt() {
-    let recipe = registered_recipe(
+    let (recipe, catalog) = registered_recipe(
         "{ site-time }",
         &[("site-time", json!({"bindings":{"time":"time"}}))],
     );
-    let catalog = MessageCatalog::load("en-US").unwrap();
     let mut values = snapshot();
     let first = recipe.prepare(&catalog, &values).unwrap();
     values.civil = CivilTime::new(2026, 10, 18, Weekday::Sunday, 13, 26).unwrap();
@@ -345,22 +352,33 @@ fn composition_prepares_new_values_without_mutating_prior_attempt() {
 
 #[test]
 fn composition_literal_inherits_its_defining_macro_not_the_invoker() {
-    let recipe = registered_recipe(
+    let (recipe, catalog) = registered_recipe(
         "{ root }",
         &[
             (
                 "root",
-                json!({"content":"Root { quiet }","speech":{"level_db":-6},"morse":{"level_db":-10}}),
+                json!({
+                    "content":"Root { quiet }",
+                    "speech":{"model":"root.onnx","level_db":-6},
+                    "morse":{"level_db":-10}
+                }),
             ),
             (
                 "quiet",
-                json!({"content":"Quiet","speech":{"level_db":-20},"morse":{"level_db":-30}}),
+                json!({
+                    "content":"Quiet",
+                    "speech":{"model":"quiet.onnx","level_db":-20},
+                    "morse":{"level_db":-30}
+                }),
             ),
         ],
     );
-    let program = recipe
-        .prepare(&MessageCatalog::load("en-US").unwrap(), &snapshot())
-        .unwrap();
+    let program = recipe.prepare(&catalog, &snapshot()).unwrap();
+    let rendered = program
+        .primary
+        .iter()
+        .map(|part| part.speech.as_ref().unwrap().model.as_os_str());
+    assert!(recipe.speech_selectors().eq(rendered));
     assert_eq!(program.primary[0].speech.as_ref().unwrap().level_db, -6);
     assert_eq!(program.primary[1].speech.as_ref().unwrap().level_db, -20);
     assert_eq!(program.morse[0].level_db, -10);
@@ -369,7 +387,7 @@ fn composition_literal_inherits_its_defining_macro_not_the_invoker() {
 
 #[test]
 fn composition_numeric_values_do_not_become_node_numbers() {
-    let recipe = registered_recipe(
+    let (recipe, catalog) = registered_recipe(
         "{ site-temperature }",
         &[(
             "site-temperature",
@@ -385,9 +403,7 @@ fn composition_numeric_values_do_not_become_node_numbers() {
             quality: ReadingQuality::Valid,
         },
     );
-    let program = recipe
-        .prepare(&MessageCatalog::load("en-US").unwrap(), &values)
-        .unwrap();
+    let program = recipe.prepare(&catalog, &values).unwrap();
     assert_eq!(
         program.primary[0].speech.as_ref().unwrap().text,
         "Temperature is 75."
@@ -397,7 +413,7 @@ fn composition_numeric_values_do_not_become_node_numbers() {
 
 #[test]
 fn composition_civil_and_deadline_bindings_keep_their_own_context() {
-    let catalog = MessageCatalog::load("en-US").unwrap();
+    let catalog = english_catalog();
     let mut values = snapshot();
     for (source, expected) in [
         (BindingSource::DayOfWeek, "Sunday"),
@@ -448,14 +464,13 @@ fn composition_civil_and_deadline_bindings_keep_their_own_context() {
 
 #[test]
 fn composition_media_and_attention_preserve_order_and_fallback() {
-    let recipe = registered_recipe(
+    let (recipe, catalog) = registered_recipe(
         "{ attention } { recording } { attention }",
         &[
             ("attention", json!({"tone":{"sequence":"1000/200"}})),
             ("recording", json!({"file":"id.wav","morse":{"text":"E"}})),
         ],
     );
-    let catalog = MessageCatalog::load("en-US").unwrap();
     let program = recipe.prepare(&catalog, &snapshot()).unwrap();
     assert!(recipe.validate_catalog(&catalog).is_ok());
     assert_eq!(program.primary.len(), 3);
@@ -488,7 +503,7 @@ fn composition_media_and_attention_preserve_order_and_fallback() {
 
 #[test]
 fn composition_site_selectors_respect_command_size_and_report_active_input() {
-    let catalog = MessageCatalog::load("en-US").unwrap();
+    let catalog = english_catalog();
     use crate::config::resources::candidate::ResourceScope;
     use crate::station_fixture::{PORT, configuration};
     let domain = configuration(
@@ -522,12 +537,7 @@ fn composition_site_selectors_respect_command_size_and_report_active_input() {
 #[test]
 fn flat_identity_arguments_use_the_immutable_peer_and_explicit_port() {
     use crate::config::IdentitySource::*;
-    let catalog = MessageCatalog::from_sources(
-        "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
-        None,
-    )
-    .unwrap();
+    let catalog = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
     let mut observed = snapshot();
     observed.port.allstarlink_number = Some("987".into());
     observed.port.allstarlink_callsign = Some("K1ABC".into());
@@ -584,14 +594,10 @@ fn public_fluent_media_parts_use_one_attempt_and_never_dispatch_formatted_input(
     settings
         .bindings
         .insert("observed".into(), BindingSource::Sensor("a/b".into()));
-    let (catalog, _) = MessageCatalog::from_sources(
-        "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
-        None,
-    )
-    .unwrap()
-    .project_locales(&"en-US".parse().unwrap(), &BTreeMap::new())
-    .unwrap();
+    let (catalog, _) = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None)
+        .unwrap()
+        .project_locales(&"en-US".parse().unwrap(), &BTreeMap::new())
+        .unwrap();
     let pattern = NativePattern::parse("Reading { $observed }").unwrap();
     let compiled = Composition::compile_public(
         settings.clone(),
@@ -633,14 +639,10 @@ fn review35_explicit_media_requires_valid_static_morse() {
     use crate::{
         composition::PublicMessageSource, media::MorseSource, messages::patterns::NativePattern,
     };
-    let (catalog, _) = MessageCatalog::from_sources(
-        "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
-        None,
-    )
-    .unwrap()
-    .project_locales(&"en-US".parse().unwrap(), &Default::default())
-    .unwrap();
+    let (catalog, _) = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None)
+        .unwrap()
+        .project_locales(&"en-US".parse().unwrap(), &Default::default())
+        .unwrap();
     let mut settings = recipe("Literal").settings_for(None).clone();
     settings.media.file = Some("recording.wav".into());
     settings.media.morse = Some(MorseSource {
@@ -678,17 +680,13 @@ fn review35_captured_typed_and_ordinary_values_share_the_actual_format_call() {
             "text".into(),
             NativePattern::parse("{ $greeting_text } / { $node-name }").unwrap(),
         );
-    let (catalog, bindings) = MessageCatalog::from_sources(
-        "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
-        None,
-    )
-    .unwrap()
-    .project_locales(
-        &"en-US".parse().unwrap(),
-        &BTreeMap::from([("time-announcement".into(), projected)]),
-    )
-    .unwrap();
+    let (catalog, bindings) = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None)
+        .unwrap()
+        .project_locales(
+            &"en-US".parse().unwrap(),
+            &BTreeMap::from([("time-announcement".into(), projected)]),
+        )
+        .unwrap();
     let mut settings = recipe("Literal").settings_for(None).clone();
     settings.message_id = Some("time-announcement".into());
     settings.bindings = bindings["time-announcement"].clone();
@@ -710,7 +708,7 @@ fn review35_captured_typed_and_ordinary_values_share_the_actual_format_call() {
 #[test]
 fn real_argument_fallback_resolves_the_installed_forms_own_normal_binding() {
     use crate::messages::{patterns::NativePattern, projection::LocalizedMessage};
-    let en = include_str!("../../../../messages/en-US.ftl");
+    let en = crate::messages::ENGLISH;
     let mut def = LocalizedMessage::default();
     def.locales
         .entry("fr".parse().unwrap())
@@ -765,12 +763,7 @@ fn captured_link_count_remains_numeric_and_unitless_rig_settings_stay_silent() {
         values.builtin["link-status"]["count"],
         crate::messages::MessageArgument::Number(2.0)
     );
-    let catalog = MessageCatalog::from_sources(
-        "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
-        None,
-    )
-    .unwrap();
+    let catalog = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None).unwrap();
     for (units, expected) in [(0.0, ""), (4.0, "DB")] {
         let arguments = BTreeMap::from([(
             "units".into(),
@@ -785,17 +778,13 @@ fn captured_link_count_remains_numeric_and_unitless_rig_settings_stay_silent() {
 
 #[test]
 fn sparse_builtin_presentation_retains_its_captured_arguments() {
-    let (catalog, bindings) = MessageCatalog::from_sources(
-        "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
-        None,
-    )
-    .unwrap()
-    .project_locales(
-        &"en-US".parse().unwrap(),
-        &BTreeMap::from([("time-announcement".into(), Default::default())]),
-    )
-    .unwrap();
+    let (catalog, bindings) = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None)
+        .unwrap()
+        .project_locales(
+            &"en-US".parse().unwrap(),
+            &BTreeMap::from([("time-announcement".into(), Default::default())]),
+        )
+        .unwrap();
     let mut settings = recipe("Literal").settings_for(None).clone();
     settings.message_id = Some("time-announcement".into());
     settings.bindings = bindings["time-announcement"].clone();
@@ -829,14 +818,10 @@ fn round_two_media_native_reference_validates_english_and_uses_optional_morse_fa
             }
         }
         let localized = BTreeMap::from([("label".into(), label)]);
-        let (catalog, _) = MessageCatalog::from_sources(
-            "en-US",
-            include_str!("../../../../messages/en-US.ftl"),
-            None,
-        )
-        .unwrap()
-        .project_locales(&"fr".parse().unwrap(), &localized)
-        .unwrap();
+        let (catalog, _) = MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None)
+            .unwrap()
+            .project_locales(&"fr".parse().unwrap(), &localized)
+            .unwrap();
         let mut settings = recipe("Literal").settings_for(None).clone();
         settings.media.file = Some("recording.wav".into());
         settings.media.morse = Some(MorseSource {
@@ -905,19 +890,16 @@ fn round_two_site_fallback_keeps_its_alias_binding() {
         );
     let previous = BTreeMap::from([("notice".into(), site)]);
     let current = BTreeMap::from([("notice".into(), port)]);
-    let (catalog, bindings, _) = MessageCatalog::from_sources(
-        "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
-        None,
-    )
-    .unwrap()
-    .project_message_sources(
-        &"fr".parse().unwrap(),
-        &current,
-        &Default::default(),
-        &previous,
-    )
-    .unwrap();
+    let (catalog, bindings, _) =
+        MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None)
+            .unwrap()
+            .project_message_sources(
+                &"fr".parse().unwrap(),
+                &current,
+                &Default::default(),
+                &previous,
+            )
+            .unwrap();
     let mut settings = recipe("Literal").settings_for(None).clone();
     settings.message_id = Some("notice".into());
     settings.bindings = bindings["notice"].clone();
@@ -1016,7 +998,7 @@ fn round_three_site_candidate_localizes_unavailable_readings_only_when_selected(
         let previous = BTreeMap::from([("notice".into(), site)]);
         let current = BTreeMap::from([("notice".into(), port)]);
         let selected = "fr".parse().unwrap();
-        let (catalog,bindings,_)=MessageCatalog::from_sources("fr",include_str!("../../../../messages/en-US.ftl"),Some("site-value-unavailable =\n    .text = { $label } indisponible\n    .tts = { $label } absent\n    .morse = { $label } ABSENT\n")).unwrap().project_message_sources(&selected,&current,&Default::default(),&previous).unwrap();
+        let (catalog,bindings,_)=MessageCatalog::from_sources("fr",crate::messages::ENGLISH,Some("site-value-unavailable =\n    .text = { $label } indisponible\n    .tts = { $label } absent\n    .morse = { $label } ABSENT\n")).unwrap().project_message_sources(&selected,&current,&Default::default(),&previous).unwrap();
         let mut settings = recipe("Literal").settings_for(None).clone();
         settings.message_id = Some("notice".into());
         settings.bindings = bindings["notice"].clone();
@@ -1065,7 +1047,7 @@ fn round_three_site_candidate_localizes_unavailable_readings_only_when_selected(
 fn scheduled_greeting_and_day_bindings_use_the_captured_civil_time_and_catalog() {
     let catalog = MessageCatalog::from_sources(
         "fr-CA",
-        include_str!("../../../../messages/en-US.ftl"),
+        crate::messages::ENGLISH,
         Some("day-of-week =\n    .text = Vendredi\n    .tts = Vendredi\n    .morse = VENDREDI\n"),
     )
     .unwrap();
@@ -1096,36 +1078,34 @@ fn site_queries_keep_their_selector_bounds_and_render_readings_in_the_selected_v
     use crate::station_fixture::{PORT, configuration};
 
     let too_long = "9".repeat(128);
-    let domain = configuration(
-        &[(PORT, "ridge")],
-        &[
-            (PORT, ResourceKind::Input, "door", json!({"dtmf_id":"1"})),
-            (
-                PORT,
-                ResourceKind::Input,
-                "oversized",
-                json!({"dtmf_id":too_long}),
-            ),
-            (
-                PORT,
-                ResourceKind::Sensor,
-                "cabinet",
-                json!({
-                    "label": "Cabinet", "dtmf_id": "2", "precision": 1, "unit": "celsius",
-                    "enabled": true, "source": {"type":"hwmon","device":"board","channel":"temp1_input"}
-                }),
-            ),
-            (
-                PORT,
-                ResourceKind::Alarm,
-                "heat",
-                json!({
-                    "source": "cabinet", "condition": "above", "trip_value": 30,
-                    "clear_value": 29, "trip_message": "Cabinet is hot."
-                }),
-            ),
-        ],
-    );
+    let mut resources = vec![
+        (PORT, ResourceKind::Input, "door", json!({"dtmf_id":"1"})),
+        (
+            PORT,
+            ResourceKind::Input,
+            "oversized",
+            json!({"dtmf_id":too_long}),
+        ),
+        (
+            PORT,
+            ResourceKind::Sensor,
+            "cabinet",
+            json!({
+                "label": "Cabinet", "dtmf_id": "2", "precision": 1, "unit": "celsius",
+                "enabled": true, "source": {"type":"hwmon","device":"board","channel":"temp1_input"}
+            }),
+        ),
+        (
+            PORT,
+            ResourceKind::Alarm,
+            "heat",
+            json!({
+                "source": "cabinet", "condition": "above", "trip_value": 30,
+                "clear_value": 29, "trip_message": "Cabinet is hot."
+            }),
+        ),
+    ];
+    let domain = configuration(&[(PORT, "ridge")], &resources);
     let scope = &domain.scopes[&ResourceScope::Port(PORT.parse().unwrap())];
     let recipes = MessageRecipes::modular(scope, "ridge").unwrap();
     assert_eq!(
@@ -1180,14 +1160,22 @@ fn site_queries_keep_their_selector_bounds_and_render_readings_in_the_selected_v
         report(meter, en),
         "Cabinet is \u{2062}22.4\u{2069} degrees Celsius."
     );
-    let fr = MessageCatalog::from_sources(
-        "fr",
-        include_str!("../../../../messages/en-US.ftl"),
+    resources.push((PORT, ResourceKind::Metadata, "", json!({"language":"fr"})));
+    let translated = crate::station_fixture::configuration_with_translation(
+        &[(PORT, "ridge")],
+        &resources,
+        crate::messages::ENGLISH,
         Some("site-meter-report =\n    .tts = { $label } mesure { $value }{ $unit }.\n"),
-    )
-    .unwrap();
+    );
+    let french = &translated.scopes[&ResourceScope::Port(PORT.parse().unwrap())];
+    let localized = MessageRecipes::modular(french, "ridge").unwrap();
+    let fr = &french.messages.catalog;
     assert_eq!(
-        report(meter, &fr),
+        meter.prepare(fr, &values).err(),
+        Some(CompositionError::Preparation)
+    );
+    assert_eq!(
+        report(&localized.items[localized.site_selectors["2"]], fr),
         "Cabinet mesure \u{2066}22.4\u{2069} degrees Celsius."
     );
     values.inputs.clear();
@@ -1581,12 +1569,15 @@ fn media_rejects_a_morse_reference_missing_from_the_playback_catalog() {
 
 #[test]
 fn station_identifier_has_one_spoken_callsign_and_one_morse_alternative() {
-    let (_, messages, _) = projected_telemetry(&[]).unwrap();
-    let recipe = registered_recipe("{ $node-callsign }", &[]);
+    let (recipe, catalog) = registered_recipe("{ $node-callsign }", &[]);
+    assert_eq!(
+        recipe.prepare(&english_catalog(), &snapshot()).err(),
+        Some(CompositionError::Preparation)
+    );
     for callsign in ["N0ACT", "K9ALT"] {
         let mut values = snapshot();
         values.callsign = callsign.to_owned();
-        let p = recipe.prepare(&messages.catalog, &values).unwrap();
+        let p = recipe.prepare(&catalog, &values).unwrap();
         assert_eq!(p.primary.len(), 1);
         assert_eq!(
             p.primary[0]

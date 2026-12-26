@@ -352,6 +352,28 @@ fn abi_opens_and_streams_source_rate_media() {
             0
         );
     }
+    let samples = read_and_close(stream, &cancellation);
+    #[cfg(file_adapter)]
+    assert_eq!(samples.len(), 2);
+    #[cfg(speech_adapter)]
+    assert_eq!(samples.len(), 2205);
+    #[cfg(all(file_adapter, target_os = "linux"))]
+    assert_borrowed_file_stream(context, &source, &cancellation, &samples);
+    unsafe { destroy(context) };
+    #[cfg(not(all(file_adapter, target_os = "linux")))]
+    std::fs::remove_file(source).unwrap();
+    #[cfg(speech_adapter)]
+    std::fs::remove_file(piper_path).unwrap();
+    #[cfg(speech_adapter)]
+    {
+        let mut model_config = model_path.as_os_str().to_os_string();
+        model_config.push(".json");
+        std::fs::remove_file(model_config).unwrap();
+    }
+    std::fs::remove_dir(directory).unwrap();
+}
+
+fn read_and_close(stream: *mut c_void, cancellation: &RawCancellation) -> Vec<f32> {
     assert!(!stream.is_null());
     let mut rate = None;
     let mut samples = Vec::new();
@@ -362,7 +384,7 @@ fn abi_opens_and_streams_source_rate_media() {
             unsafe {
                 step_stream(
                     stream,
-                    &cancellation,
+                    cancellation,
                     chunk.as_mut_ptr(),
                     chunk.len(),
                     &mut result,
@@ -394,24 +416,59 @@ fn abi_opens_and_streams_source_rate_media() {
         }
     }
     assert_eq!(rate, Some(22050));
-    #[cfg(file_adapter)]
-    assert_eq!(samples.len(), 2);
-    #[cfg(speech_adapter)]
-    assert_eq!(samples.len(), 2205);
-    unsafe {
-        close_stream(stream);
-        destroy(context);
+    unsafe { close_stream(stream) };
+    samples
+}
+
+#[cfg(all(file_adapter, target_os = "linux"))]
+fn assert_borrowed_file_stream(
+    context: *mut c_void,
+    source: &std::path::Path,
+    cancellation: &RawCancellation,
+    expected: &[f32],
+) {
+    use std::fs::File;
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+    extern "C" fn stop(_: *const c_void) -> u32 {
+        1
     }
+
+    let stopped = RawCancellation {
+        context: std::ptr::null(),
+        is_cancelled: stop,
+    };
+    let readable = File::open(source).unwrap();
+    let writable = File::options().write(true).open(source).unwrap();
+    let path_only = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(source)
+        .unwrap();
+    let directory = File::open(source.parent().unwrap()).unwrap();
     std::fs::remove_file(source).unwrap();
-    #[cfg(speech_adapter)]
-    std::fs::remove_file(piper_path).unwrap();
-    #[cfg(speech_adapter)]
-    {
-        let mut model_config = model_path.as_os_str().to_os_string();
-        model_config.push(".json");
-        std::fs::remove_file(model_config).unwrap();
+
+    let open = |fd, cancel: &RawCancellation, output: &mut *mut c_void| {
+        // SAFETY: the caller holds the live context, callback and output slot.
+        unsafe { rptadv_file_adapter_open_readonly_fd_v1(context, fd, cancel, output) }
+    };
+    for (fd, cancel, status) in [
+        (readable.as_raw_fd(), &stopped, -6),
+        (-1, cancellation, -3),
+        (writable.as_raw_fd(), cancellation, -1),
+        (path_only.as_raw_fd(), cancellation, -1),
+        (directory.as_raw_fd(), cancellation, -1),
+    ] {
+        let mut stream = std::ptr::dangling_mut::<c_void>();
+        assert_eq!(open(fd, cancel, &mut stream), status);
+        assert!(stream.is_null());
     }
-    std::fs::remove_dir(directory).unwrap();
+
+    let mut stream = std::ptr::null_mut();
+    assert_eq!(open(readable.as_raw_fd(), cancellation, &mut stream), 0);
+    assert!(readable.metadata().unwrap().is_file());
+    drop(readable);
+    assert_eq!(read_and_close(stream, cancellation), expected);
 }
 
 #[test]

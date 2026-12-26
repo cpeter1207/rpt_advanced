@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::resources::candidate::ResourceKind;
+use crate::config::resources::candidate::{ResourceKind, ResourceScope};
 use crate::station_fixture::{PORT, configuration, projected_telemetry};
 use crate::{
     media::{FileRequest, SpeechRequest},
@@ -233,7 +233,7 @@ fn prepared_timeout_sources_reach_the_controller_priority_playback() {
     let node = PORT.parse().unwrap();
     let resolved = config.station_settings(node).unwrap();
     let media = media(false, false);
-    let (mut controller, _, _, _station, _) =
+    let (mut controller, _, _, _station, _, _) =
         modular_controller(&config, node, &resolved, &media, 7, None).unwrap();
     controller.process_audio(true, false, &[], &mut [0.8; 48]);
     let mut notice = [0.8; 2];
@@ -369,7 +369,7 @@ fn static_telemetry_is_registered_and_identifiers_request_fresh_attempts() {
     );
     let id = PORT.parse().unwrap();
     let media = media(false, false);
-    let (mut controller, mut control, _, _station, recipes) = modular_controller(
+    let (mut controller, mut control, _, _station, recipes, _) = modular_controller(
         &config,
         id,
         &config.station_settings(id).unwrap(),
@@ -923,7 +923,35 @@ fn speech_prewarm_keeps_only_resolved_speech_for_enabled_ports() {
             ),
         ],
     );
+    let selected =
+        |id: &str| config.scopes[&ResourceScope::Port(id.parse().unwrap())].speech_selectors();
+    let site = std::ffi::OsStr::new("site.onnx");
+    let id = std::ffi::OsStr::new("id.onnx");
+    assert!(selected(PORT).into_iter().eq([id, site]));
+    assert!(selected(THIRD).into_iter().eq([site]));
+    assert!(selected(SECOND).is_empty());
+    assert!(
+        config.scopes[&ResourceScope::Site(SITE.parse().unwrap())]
+            .speech_selectors()
+            .is_empty()
+    );
     let requests = config.speech_prewarm();
+    let scoped = config.scoped_speech_prewarm();
+    assert!(scoped.iter().map(|item| &item.source).eq(requests.iter()));
+    assert_eq!(scoped[0].origins, vec![(PORT.parse().unwrap(), -9)]);
+    let shared = scoped
+        .iter()
+        .find(|item| item.source.text == "Saved message.")
+        .unwrap();
+    assert_eq!(shared.origins.len(), 2);
+    assert!(shared.origins.contains(&(PORT.parse().unwrap(), -5)));
+    assert!(shared.origins.contains(&(THIRD.parse().unwrap(), -5)));
+    assert!(scoped.iter().all(|item| {
+        !item
+            .origins
+            .iter()
+            .any(|(port, _)| *port == SECOND.parse().unwrap())
+    }));
     let texts: Vec<_> = requests
         .iter()
         .map(|request| request.text.as_str())
@@ -984,6 +1012,76 @@ fn speech_prewarm_keeps_only_resolved_speech_for_enabled_ports() {
 }
 
 #[test]
+fn speech_selectors_follow_effective_segments_even_without_static_text() {
+    use crate::station_fixture::SITE;
+    use std::{collections::BTreeSet, ffi::OsStr};
+
+    let config = configuration(
+        &[(PORT, "ridge")],
+        &[
+            (
+                SITE,
+                ResourceKind::TelemetrySettings,
+                "",
+                json!({"speech":{"voice":"site.onnx"}}),
+            ),
+            (
+                SITE,
+                ResourceKind::Message,
+                "clock",
+                json!({"content":"{ $time }","speech":{"model":"replaced.onnx"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "clock",
+                json!({"speech":{"model":"voices/./clock.onnx"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "bulletin",
+                json!({
+                    "locales":{"en-US":{"text":"Stand by","tts":"Stand by","morse":"WAIT"}},
+                    "speech":{"model":"voices/clock.onnx"}
+                }),
+            ),
+            (
+                PORT,
+                ResourceKind::Tail,
+                "summary",
+                json!({"content":"{ clock }","speech":{"model":"unused-wrapper.onnx"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Message,
+                "beep",
+                json!({"tone":{"sequence":"500/10"},"speech":{"model":"unused-tone.onnx"}}),
+            ),
+            (
+                PORT,
+                ResourceKind::Announcement,
+                "news",
+                json!({
+                    "file":"clip.wav",
+                    "speech":{"text":"Backup.","model":"voice.part.onnx"}
+                }),
+            ),
+        ],
+    );
+    let scope = &config.scopes[&ResourceScope::Port(PORT.parse().unwrap())];
+    assert_eq!(
+        scope.speech_selectors(),
+        BTreeSet::from([
+            OsStr::new("site.onnx"),
+            OsStr::new("voices/./clock.onnx"),
+            OsStr::new("voices/clock.onnx"),
+            OsStr::new("voice.part.onnx"),
+        ])
+    );
+}
+
+#[test]
 fn speech_prewarm_skips_a_station_with_only_morse_telemetry() {
     let config = configuration(
         &[(PORT, "morse")],
@@ -1003,6 +1101,11 @@ fn speech_prewarm_skips_a_station_with_only_morse_telemetry() {
         ],
     );
     assert!(config.speech_prewarm().is_empty());
+    assert!(
+        config.scopes[&ResourceScope::Port(PORT.parse().unwrap())]
+            .speech_selectors()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1265,4 +1368,31 @@ fn experimental_speech_warmup_uses_static_sentences_and_preserves_inherited_voic
             .any(|request| request.text.contains(['\u{2067}', '\u{2068}'])
                 || request.text == "Dormant only.")
     );
+}
+
+#[test]
+fn speech_prewarm_keeps_exact_voice_names_and_their_own_ports() {
+    use crate::station_fixture::SECOND;
+    use std::ffi::OsStr;
+
+    let voices = [(PORT, "voices/main.onnx"), (SECOND, "voices/./main.onnx")];
+    let settings = voices.map(|(port, voice)| {
+        (
+            port,
+            ResourceKind::TelemetrySettings,
+            "",
+            json!({"speech":{"voice":voice}}),
+        )
+    });
+    let config = configuration(&[(PORT, "one"), (SECOND, "two")], &settings);
+    let warm = config.scoped_speech_prewarm();
+    for (port, voice) in voices {
+        let entry = warm
+            .iter()
+            .find(|item| {
+                item.source.model.as_os_str() == OsStr::new(voice) && item.source.text == "0"
+            })
+            .unwrap();
+        assert_eq!(entry.origins, [(port.parse().unwrap(), 0)]);
+    }
 }

@@ -264,7 +264,12 @@ pub(in super::super) fn run(scenario: &PairedScenario<'_>, case: &str) {
     let witness = std::path::PathBuf::from(
         std::env::var_os("RPTADV_TEST_PHONE_AUDIO").expect("isolated station programme witness"),
     );
-    let mut process = managed_asl::start(&document);
+    let provisional_witness = matches!(
+        case,
+        "standalone-managed-phone-progress" | "standalone-managed-phone-progress-terminal"
+    )
+    .then_some(("RPTADV_TEST_PHONE_PROGRESS_WITNESS", "1"));
+    let mut process = managed_asl::start_with(&document, provisional_witness);
     managed_asl::wait_service(&client, address, &mut process);
     let port = port(&client);
     let station = port.trim_end_matches('/').rsplit('/').next().unwrap();

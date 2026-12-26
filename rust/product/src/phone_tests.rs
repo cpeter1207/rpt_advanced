@@ -1048,6 +1048,8 @@ fn recording_waits_for_private_phone_transport_and_detachment() {
     assert_eq!(calls.reply(&other), Some(other_reply));
     calls.attach_radio(&source, &reply).unwrap();
     calls.confirm_radio_attachment(&reply);
+    // A repeated attach on a live route must not restart publication.
+    calls.attach_radio(&source, &reply).unwrap();
     assert!(calls.radio_attachment_confirmed(&source, &reply));
     assert!(calls.pending_radio_attachments().is_empty());
     assert_eq!(
@@ -1141,4 +1143,64 @@ fn private_voice_playback_stays_with_each_authenticated_call_and_revokes_only_it
     assert_eq!(second_playback.render(false, &mut second_pcm), 4);
     assert_eq!(second_pcm, [-0.5; 4]);
     assert!(second_receipt.pending());
+}
+
+#[test]
+fn private_login_expiry_retains_only_the_first_new_digit_and_skips_retired_calls() {
+    let mut calls = PhoneCalls::new(1, 1).unwrap();
+    let source = calls.admit(peer(false), 0).unwrap();
+    let reply = calls.reply(&source).unwrap();
+    let mut digit = |symbol, received| {
+        calls
+            .login_digit(
+                &source,
+                &reply,
+                Digit {
+                    symbol,
+                    received,
+                    revision: received,
+                },
+                100,
+            )
+            .unwrap()
+    };
+    assert!(digit('4', 10).is_none());
+    assert!(matches!(digit('#', 15), Some(LoginField::Password)));
+    assert!(digit('9', 20).is_none());
+    // The next digit arrives exactly at expiry, before the field sweep.
+    assert!(matches!(digit('8', 120), Some(LoginField::Expired)));
+    assert!(matches!(digit('#', 121), Some(LoginField::Password)));
+    assert!(digit('3', 122).is_none());
+    let Some(LoginField::Submitted(number, pin)) = digit('#', 123) else {
+        panic!("expected the new login fields");
+    };
+    assert_eq!(number, "8");
+    assert_eq!(pin.as_str(), "3");
+    assert!(digit('7', 124).is_none());
+    reply.retire();
+    assert!(
+        calls
+            .expired_login_fields(224, |_| panic!("retired calls cannot request a retry"))
+            .is_empty()
+    );
+}
+
+#[test]
+fn private_login_rejects_a_whole_invalid_field_and_resets_at_its_terminator() {
+    let mut login = login::Collector::default();
+    let Some(LoginField::Submitted(number, pin)) = login.digit('#', 1) else {
+        panic!("empty login is a submission, never a PIN prompt");
+    };
+    assert!(number.is_empty() && pin.is_empty());
+    assert!(login.digit('*', 2).is_none());
+    assert!(login.digit('5', 3).is_none());
+    assert!(matches!(login.digit('#', 4), Some(LoginField::Retry)));
+    assert!(login.digit('8', 5).is_none());
+    assert!(matches!(login.digit('#', 6), Some(LoginField::Password)));
+    assert!(login.digit('3', 7).is_none());
+    let Some(LoginField::Submitted(number, pin)) = login.digit('#', 8) else {
+        panic!("next login should start with an empty field");
+    };
+    assert_eq!(number, "8");
+    assert_eq!(pin.as_str(), "3");
 }

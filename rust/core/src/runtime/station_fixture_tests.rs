@@ -28,17 +28,22 @@ pub(crate) fn configuration(
     stations: &[(&str, &str)],
     resources: &[(&str, ResourceKind, &str, Value)],
 ) -> Arc<RuntimeConfiguration> {
-    configuration_with_catalog(
-        stations,
-        resources,
-        include_str!("../../../../messages/en-US.ftl"),
-    )
+    configuration_with_catalog(stations, resources, crate::messages::ENGLISH)
 }
 
 pub(crate) fn configuration_with_catalog(
     stations: &[(&str, &str)],
     resources: &[(&str, ResourceKind, &str, Value)],
     english: &str,
+) -> Arc<RuntimeConfiguration> {
+    configuration_with_translation(stations, resources, english, None)
+}
+
+pub(crate) fn configuration_with_translation(
+    stations: &[(&str, &str)],
+    resources: &[(&str, ResourceKind, &str, Value)],
+    english: &str,
+    translation: Option<&str>,
 ) -> Arc<RuntimeConfiguration> {
     let fixture = crate::capture::Fixture::new(stations, resources);
     let registry = &fixture.registry;
@@ -57,7 +62,8 @@ pub(crate) fn configuration_with_catalog(
                 .effective(candidate.site_metadata()),
         };
         let commands = candidate.command_language(scope).unwrap();
-        let catalog = MessageCatalog::from_sources(&metadata.language, english, None).unwrap();
+        let catalog =
+            MessageCatalog::from_sources(&metadata.language, english, translation).unwrap();
         let (telemetry, messages, media) = candidate
             .prepare_telemetry(scope, catalog, &metadata.language.parse().unwrap())
             .unwrap();
@@ -402,12 +408,9 @@ pub(crate) fn projected_telemetry(
         .map(|(kind, key, body)| (PORT, *kind, *key, body.clone()))
         .collect();
     let fixture = crate::capture::Fixture::new(&[(PORT, "radio")], &resources);
-    let catalog = crate::messages::MessageCatalog::from_sources(
-        "en-US",
-        include_str!("../../../../messages/en-US.ftl"),
-        None,
-    )
-    .unwrap();
+    let catalog =
+        crate::messages::MessageCatalog::from_sources("en-US", crate::messages::ENGLISH, None)
+            .unwrap();
     fixture.candidate().prepare_telemetry(
         ResourceScope::Port(PORT.parse().unwrap()),
         catalog,

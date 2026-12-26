@@ -422,14 +422,18 @@ unsafe extern "C" fn receive(
     frames: u32,
 ) -> i32 {
     // SAFETY: the native owner retains this callback context through confirmed retirement.
-    let (Some(callback), Some(metadata)) =
-        (unsafe { (context.cast::<Callbacks>().as_ref(), info.as_ref()) })
-    else {
+    let Some(callback) = (unsafe { context.cast::<Callbacks>().as_ref() }) else {
         return -1;
     };
-    if metadata.abi_version != 1
-        || metadata.struct_size as usize != size_of_val(metadata)
-        || metadata.status != 0
+    if info.is_null() {
+        return -1;
+    }
+    // SAFETY: the native endpoint supplies the promised v8 prefix and full record.
+    let Some(metadata) = (unsafe { abi::native_receive_v2(info) }).map(|record| &record.v1) else {
+        callback.receive_ms.store(0, Ordering::Release);
+        return -1;
+    };
+    if metadata.status != 0
         || metadata.frame_count != frames
         || metadata.raw_receiver_keyed > 1
         || samples.is_null()
