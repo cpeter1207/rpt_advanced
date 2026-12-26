@@ -834,10 +834,27 @@ mod tests {
             Some(changed)
         );
         assert!(UdpSocket::bind(address).is_err());
-        listeners.prepare(Some(number(5)), number(6), &[]).unwrap();
-        listeners.apply(number(6), &client, |_| Ok(())).unwrap();
+        // An unchanged retained listener must succeed without rebinding. Exercise
+        // this independently of the random order of occupied ephemeral ports.
+        listeners
+            .prepare(Some(number(5)), number(6), &[changed])
+            .unwrap();
+        listeners
+            .apply(number(6), &client, |_| panic!("retained listener rebound"))
+            .unwrap();
         listeners.publish(number(6)).unwrap();
         listeners.finish(number(6)).unwrap();
+        assert_eq!(
+            listeners.authority(changed.port, changed.wire),
+            Some(changed)
+        );
+        assert!(UdpSocket::bind(address).is_err());
+        check_wire(&mut listeners, client.clone(), changed, None);
+
+        listeners.prepare(Some(number(6)), number(7), &[]).unwrap();
+        listeners.apply(number(7), &client, |_| Ok(())).unwrap();
+        listeners.publish(number(7)).unwrap();
+        listeners.finish(number(7)).unwrap();
         drop(UdpSocket::bind(address).unwrap());
     }
 

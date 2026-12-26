@@ -204,6 +204,8 @@ impl StandaloneExecutor {
             self.joined.store(true, Ordering::Release);
         } else {
             while !self.joined.load(Ordering::Acquire) {
+                #[cfg(test)]
+                tests::observe_join_wait();
                 thread::sleep(Duration::from_millis(1));
             }
         }

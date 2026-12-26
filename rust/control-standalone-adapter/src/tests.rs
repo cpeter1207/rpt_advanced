@@ -521,3 +521,56 @@ fn concurrent_external_stops_share_the_single_worker_join() {
         }
     }
 }
+
+thread_local! {
+    static JOIN_WAIT_OBSERVER: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+}
+
+pub(super) fn observe_join_wait() {
+    JOIN_WAIT_OBSERVER.with(|observer| {
+        if let Some(entered) = observer.take() {
+            entered.send(()).unwrap();
+        }
+    });
+}
+
+#[test]
+fn concurrent_join_waits_for_the_original_join_owner() {
+    // Hold actual thread termination until the second caller is observed in the
+    // wait loop. This tests the real join ownership transfer, not scheduling luck.
+    let (release, blocked) = mpsc::channel();
+    let worker = thread::spawn(move || blocked.recv().unwrap());
+    let executor = Arc::new(StandaloneExecutor {
+        shared: Arc::new(Shared {
+            queue: ArrayQueue::new(1),
+            state: AtomicUsize::new(STOPPED),
+            capacity: 1,
+        }),
+        worker: worker.thread().clone(),
+        join: AtomicPtr::new(Box::into_raw(Box::new(worker))),
+        joining: AtomicBool::new(false),
+        joined: AtomicBool::new(false),
+    });
+    let owner = Arc::clone(&executor);
+    let first = thread::spawn(move || owner.stop_and_drain());
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !executor.joining.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+        thread::yield_now();
+    }
+    let joining = executor.joining.load(Ordering::Acquire);
+    let (entered, observed) = mpsc::channel();
+    let waiter = Arc::clone(&executor);
+    let second = thread::spawn(move || {
+        JOIN_WAIT_OBSERVER.with(|observer| observer.set(Some(entered)));
+        waiter.stop_and_drain()
+    });
+    let waited = observed.recv_timeout(Duration::from_secs(2));
+    let still_joining = !executor.joined.load(Ordering::Acquire);
+    release.send(()).unwrap();
+    assert_eq!(first.join().unwrap(), Ok(()));
+    assert_eq!(second.join().unwrap(), Ok(()));
+    assert!(joining && still_joining, "original join remained in flight");
+    waited.expect("second caller entered the real join wait loop");
+    assert!(executor.joined.load(Ordering::Acquire));
+    assert!(executor.join.load(Ordering::Acquire).is_null());
+}
