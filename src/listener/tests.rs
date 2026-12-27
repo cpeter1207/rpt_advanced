@@ -212,7 +212,42 @@ fn unavailable_malformed_and_oversize_inputs_are_value_free() {
     let (mut server, client) = UnixStream::pair().unwrap();
     server.write_all(b"too big").unwrap();
     server.shutdown(Shutdown::Write).unwrap();
-    assert_eq!(exchange(client, json!({}), 3), Err(DOWN));
+    assert_eq!(exchange(client, json!({}), 3, DEFAULT_IO), Err(DOWN));
+}
+
+#[test]
+fn slow_package_reads_leave_other_services_and_writes_on_the_normal_budget() {
+    assert_eq!(read_budget(&Call::Packages), Duration::from_secs(30));
+    for call in [
+        Call::Backups,
+        Call::Destination,
+        Call::Receipt { id: Uuid::nil() },
+    ] {
+        assert_eq!(read_budget(&call), Duration::from_secs(6));
+    }
+    let (mut server, client) = UnixStream::pair().unwrap();
+    let witness = client.try_clone().unwrap();
+    server.write_all(b"[]").unwrap();
+    server.shutdown(Shutdown::Write).unwrap();
+    let wait = read_budget(&Call::Packages);
+    assert_eq!(exchange(client, json!({}), 2, wait), Ok(json!([])));
+    assert_eq!(witness.read_timeout().unwrap(), Some(wait));
+    assert_eq!(witness.write_timeout().unwrap(), Some(DEFAULT_IO));
+}
+
+#[test]
+fn package_scan_is_exclusive_and_other_reads_bypass_the_guard() {
+    let client = Local {
+        accounts: "unused",
+        socket: "",
+    };
+    let gate = std::sync::Mutex::new(());
+    let first = gate.lock().unwrap();
+    assert_eq!(client.query_with_gate(Call::Packages, &gate), Err("busy"));
+    assert_eq!(client.query_with_gate(Call::Destination, &gate), Err(DOWN));
+    drop(first);
+    assert_eq!(client.query_with_gate(Call::Packages, &gate), Err(DOWN));
+    assert!(gate.try_lock().is_ok());
 }
 
 #[test]

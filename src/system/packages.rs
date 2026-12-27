@@ -89,7 +89,28 @@ fn candidates(rows: &mut Inventory) -> Result<()> {
     let native = query("dpkg", &["--print-architecture"])?;
     let keys = rows.keys().map(String::as_str).collect::<Vec<_>>();
     let mut policy = BTreeMap::new();
-    for chunk in keys.chunks(512) {
+    // With disk caches disabled each invocation rebuilds APT's policy
+    // database. Group normal Pi inventories in a single invocation, while
+    // bounding argv bytes (including the NULs and native pointer array).
+    let mut remaining = keys.as_slice();
+    while !remaining.is_empty() {
+        let mut available = 64 * 1024;
+        let count = remaining
+            .iter()
+            .take_while(|key| {
+                let needed = key.len() + 1 + size_of::<usize>();
+                if needed > available {
+                    return false;
+                }
+                available -= needed;
+                true
+            })
+            .count();
+        if count == 0 {
+            return Err(FAILURE);
+        }
+        let (chunk, tail) = remaining.split_at(count);
+        remaining = tail;
         let mut args = vec![
             "-o",
             "Dir::Cache::pkgcache=",

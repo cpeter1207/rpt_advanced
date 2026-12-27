@@ -29,10 +29,31 @@ const ACCOUNTS: &str = "/run/rpt-advanced-accounts/management.sock";
 const DOWN: &str = "unavailable";
 const BAD: &str = "bad_request";
 
-fn exchange(mut stream: UnixStream, payload: Value, max: usize) -> Result<Value> {
-    let limit = Some(Duration::from_secs(6));
-    stream.set_read_timeout(limit).map_err(|_| DOWN)?;
-    stream.set_write_timeout(limit).map_err(|_| DOWN)?;
+const DEFAULT_IO: Duration = Duration::from_secs(6);
+const POLICY_READ: Duration = Duration::from_secs(30);
+
+// A local uncached APT scan on Pi 3 can take longer than the general
+// worker deadline. Keep three accept loops available to other operations.
+static PACKAGE_SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_budget(call: &Call) -> Duration {
+    if matches!(call, Call::Packages) {
+        POLICY_READ
+    } else {
+        DEFAULT_IO
+    }
+}
+
+fn exchange(
+    mut stream: UnixStream,
+    payload: Value,
+    max: usize,
+    read_wait: Duration,
+) -> Result<Value> {
+    stream.set_read_timeout(Some(read_wait)).map_err(|_| DOWN)?;
+    stream
+        .set_write_timeout(Some(DEFAULT_IO))
+        .map_err(|_| DOWN)?;
     stream
         .write_all(payload.to_string().as_bytes())
         .map_err(|_| DOWN)?;
@@ -54,6 +75,7 @@ fn authorize(stream: UnixStream, identity: &Identity) -> Result<Uuid> {
         json!({"op":"authorize","issuer":identity.issuer,
         "subject":identity.subject,"principal":identity.principal}),
         4096,
+        DEFAULT_IO,
     )?;
     if reply["error"] == "unavailable" {
         return Err(DOWN);
@@ -77,10 +99,21 @@ impl Services for Local<'_> {
         )
     }
     fn query(&self, call: Call) -> Result<Value> {
+        self.query_with_gate(call, &PACKAGE_SCAN)
+    }
+}
+
+impl Local<'_> {
+    fn query_with_gate(&self, call: Call, gate: &std::sync::Mutex<()>) -> Result<Value> {
+        let _scan = matches!(call, Call::Packages)
+            .then(|| gate.try_lock().map_err(|_| "busy"))
+            .transpose()?;
+        let read_wait = read_budget(&call);
         let response = exchange(
             UnixStream::connect(self.socket).map_err(|_| DOWN)?,
             json!(call),
             16 * 1024 * 1024,
+            read_wait,
         )?;
         match response["error"].as_str() {
             Some("busy") => Err("busy"),
