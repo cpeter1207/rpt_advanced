@@ -121,6 +121,45 @@ fn package_parameters_are_exact_debian_coordinates() {
 }
 
 #[test]
+fn package_inventory_amortizes_cold_policy_reads_without_unbounded_argv() {
+    packages();
+    let rows = |count| {
+        (0..count)
+            .map(|i| format!("fixture-{i:04}\tamd64\t1\tii \n"))
+            .collect::<String>()
+    };
+    // No candidate for these installed-only packages; no version subprocess.
+    put("policy", "");
+    put("installed", &rows(1025));
+    assert_eq!(inventory().unwrap().as_array().unwrap().len(), 1025);
+    assert_eq!(log().matches("apt-cache ").count(), 1);
+    put("log", "");
+    put("installed", &rows(4096));
+    assert_eq!(inventory().unwrap().as_array().unwrap().len(), 4096);
+    let commands = log();
+    let scans = commands
+        .lines()
+        .filter(|line| line.starts_with("apt-cache "))
+        .collect::<Vec<_>>();
+    assert_eq!(scans.len(), 2);
+    assert!(scans.iter().all(|line| line.len() < 65536));
+    for (i, id) in scans
+        .iter()
+        .flat_map(|line| line.split_once(" policy ").unwrap().1.split_whitespace())
+        .enumerate()
+    {
+        assert_eq!(id, format!("fixture-{i:04}:amd64"));
+    }
+    assert_eq!(commands.matches(":amd64").count(), 4096);
+
+    // A single valid package identifier must fit before apt-cache is spawned.
+    let oversized = "a".repeat(65536);
+    put("installed", &format!("{oversized}\tamd64\t1\tii \n"));
+    assert_eq!(inventory(), Err("package_failure"));
+    assert_eq!(log().matches("apt-cache ").count(), 2);
+}
+
+#[test]
 fn local_read_is_stable_without_package_writes() {
     packages();
     let rows = inventory().unwrap();

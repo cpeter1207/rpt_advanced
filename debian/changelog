@@ -1,3 +1,10 @@
+rpt-advanced-management (0.1.0~alpha5-1) trixie; urgency=medium
+
+  * Allow 30 seconds for the package inventory lookup and avoid repeated
+    APT scans on Raspberry Pi installations.
+
+ -- Codex <codex@users.noreply.github.com>  Sun, 27 Dec 2026 19:46:00 +0000
+
 rpt-advanced-management (0.1.0~alpha4-1) trixie; urgency=medium
 
   * Optionally activate a pending restore on the dedicated station channel.
