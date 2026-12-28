@@ -72,7 +72,11 @@ units=/usr/lib/systemd/system
 property() {
     local value
     value=$(systemctl show -p "$2" --value "$1")
-    [[ $value == "$3" ]]
+    if [[ $value != "$3" ]]; then
+        printf "UNIT_PROPERTY_MISMATCH unit=%s key=%s expected_bytes=%d actual_bytes=%d\n" \
+            "$1" "$2" "${#3}" "${#value}" >&2
+        return 1
+    fi
 }
 for name in "${names[@]}"; do
     socket=$name.socket
@@ -185,8 +189,14 @@ if [[ $mode == coverage ]]; then
     install -Dm644 "$workspace/debian/rpt-advanced.service" /usr/lib/systemd/system/rpt-advanced.service
     install -Dm644 "$workspace/examples/rpt_advanced.service.json" /etc/rpt_advanced/rpt_advanced.service.json
     install -d -m700 -o "$uid" -g "$gid" /run/rpt-advanced-control
-    install -d -m755 /etc/systemd/system/rpt-advanced.service.d
-    cat >/etc/systemd/system/rpt-advanced.service.d/90-coverage-extra.conf <<DROPIN
+    # The ordinary reviews use a transient station. Start from the installed unit
+    # without overrides. Let PID 1 stage only the runtime coverage drop-in.
+    unset LD_LIBRARY_PATH
+    systemctl daemon-reload
+    property rpt-advanced.service FragmentPath /usr/lib/systemd/system/rpt-advanced.service
+    property rpt-advanced.service Transient no
+    property rpt-advanced.service DropInPaths ""
+    systemctl edit --runtime --stdin --drop-in=90-coverage-extra.conf rpt-advanced.service <<DROPIN
 [Service]
 ExecStart=
 ExecStart=$reviewer --ignored --exact media::speech_control::promotion_tests::installed_control_discards_retired_and_superseded_selections media::speech_control::promotion_tests::installed_control_never_acknowledges_a_snapshot_superseded_during_receipt media::speech_control::promotion_tests::installed_control_suppresses_selection_retired_during_binding_or_ack media::text::tests::installed_linked_text_uses_literal_service_transport media::tests::installed_upload_uses_authenticated_media_service --nocapture --test-threads=1
@@ -196,11 +206,8 @@ Environment=RPT_ADVANCED_LIBDIR=$workspace/build
 Restart=no
 RuntimeMaxSec=120
 DROPIN
-    # Do not propagate the review's loader path to systemd or the signed workers.
-    unset LD_LIBRARY_PATH
-    systemctl daemon-reload
     property rpt-advanced.service FragmentPath /usr/lib/systemd/system/rpt-advanced.service
-    property rpt-advanced.service DropInPaths /etc/systemd/system/rpt-advanced.service.d/90-coverage-extra.conf
+    property rpt-advanced.service DropInPaths /run/systemd/system/rpt-advanced.service.d/90-coverage-extra.conf
     for unit in rpt-advanced.service rpt-advanced-speech.service; do
         property "$unit" User rpt-advanced
         property "$unit" NoNewPrivileges yes
