@@ -189,13 +189,24 @@ if [[ $mode == coverage ]]; then
     install -Dm644 "$workspace/debian/rpt-advanced.service" /usr/lib/systemd/system/rpt-advanced.service
     install -Dm644 "$workspace/examples/rpt_advanced.service.json" /etc/rpt_advanced/rpt_advanced.service.json
     install -d -m700 -o "$uid" -g "$gid" /run/rpt-advanced-control
-    # The ordinary reviews use a transient station. Start from the installed unit
-    # without overrides. Let PID 1 stage only the runtime coverage drop-in.
+    # The quality image includes the signed management ordering rule. The
+    # minimal guest has no management package. Reject any other override.
     unset LD_LIBRARY_PATH
     systemctl daemon-reload
     property rpt-advanced.service FragmentPath /usr/lib/systemd/system/rpt-advanced.service
     property rpt-advanced.service Transient no
-    property rpt-advanced.service DropInPaths ""
+    management=/usr/lib/systemd/system/rpt-advanced.service.d/management.conf
+    installed_overrides=
+    if [[ -e $management ]]; then
+        [[ -f $management && ! -L $management && ! -e /etc/rpt-advanced-management/enabled ]]
+        cmp "$management" - <<'ORDERING'
+[Unit]
+Requires=rpt-advanced-management-offline.service
+After=rpt-advanced-management-offline.service
+ORDERING
+        installed_overrides=$management
+    fi
+    property rpt-advanced.service DropInPaths "$installed_overrides"
     systemctl edit --runtime --stdin --drop-in=90-coverage-extra.conf rpt-advanced.service <<DROPIN
 [Service]
 ExecStart=
@@ -207,7 +218,8 @@ Restart=no
 RuntimeMaxSec=120
 DROPIN
     property rpt-advanced.service FragmentPath /usr/lib/systemd/system/rpt-advanced.service
-    property rpt-advanced.service DropInPaths /run/systemd/system/rpt-advanced.service.d/90-coverage-extra.conf
+    coverage_override=/run/systemd/system/rpt-advanced.service.d/90-coverage-extra.conf
+    property rpt-advanced.service DropInPaths "$coverage_override${installed_overrides:+ $installed_overrides}"
     for unit in rpt-advanced.service rpt-advanced-speech.service; do
         property "$unit" User rpt-advanced
         property "$unit" NoNewPrivileges yes
