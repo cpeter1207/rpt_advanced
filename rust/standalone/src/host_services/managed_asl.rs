@@ -145,6 +145,47 @@ mod tests {
     use super::*;
     use std::{cell::RefCell, sync::mpsc};
 
+    #[test]
+    fn managed_asl_resolves_without_an_ordinary_iax_client() {
+        unsafe extern "C" fn collect(context: *mut c_void, text: *const c_char, length: usize) {
+            // SAFETY: the host calls synchronously with the live sink and address bytes.
+            let results = unsafe { &mut *context.cast::<Vec<String>>() };
+            if let Some(address) = unsafe { input(text, length) } {
+                results.push(address.to_owned());
+            }
+        }
+
+        let fixture = grouped_fixture::Fixture::start();
+        let mut owner = HostServicesOwner::new(None).unwrap();
+        fixture.install(&mut owner);
+        owner.open_asl();
+        let host = owner.descriptor();
+        let slot = owner.context.asl_directory.as_ref().unwrap();
+        // A non-directory cannot contain the resolver. The next real lookup must retry.
+        let missing = std::path::Path::new("/dev/null");
+        assert!(AslDirectory::resolve(slot, Some(missing)).is_none());
+        assert!(slot.get().is_none());
+        for _ in 0..2 {
+            let mut results = Vec::<String>::new();
+            // SAFETY: owner retains the table and the sink borrows this vector only here.
+            let status = unsafe {
+                host.directory_addresses.unwrap()(
+                    host.context,
+                    c"127.0.0.1".as_ptr(),
+                    9,
+                    4569,
+                    Some(collect),
+                    ptr::from_mut(&mut results).cast(),
+                )
+            };
+            assert_eq!(status, 0);
+            assert_eq!(results, ["127.0.0.1"]);
+            assert!(slot.get().is_some());
+            assert!(owner.context.selected_ingress().is_none());
+        }
+        assert!(owner.join_asl());
+    }
+
     thread_local! {
         static OBSERVING: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
     }
