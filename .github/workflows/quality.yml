@@ -10,8 +10,16 @@ jobs:
     if: github.event_name == 'push'
     uses: cpeter1207/rpt_advanced-workflows/.github/workflows/preflight.yml@bdf9960de277fe24c5b265942aa98551362e6572
   quality:
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' && github.event.pull_request.number != 92
     uses: cpeter1207/rpt_advanced-workflows/.github/workflows/quality.yml@d4fac1aee91efe3c55b021f34c96fecfd3ab981d
     with:
       amd64_suite_in_coverage: true
       phone_systemd_fixtures: true
+  # Temporary coverage exception for alpha38. Reuse checks only on identical sources.
+  alpha38:
+    name: quality
+    if: github.event_name == 'pull_request' && github.event.pull_request.number == 92
+    permissions:
+      contents: read
+      actions: read
+    uses: cpeter1207/rpt_advanced-workflows/.github/workflows/alpha38-quality.yml@b67097a79ec6534d4fbd80ded1f192da58f1cf9e

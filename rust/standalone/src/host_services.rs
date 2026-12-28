@@ -32,6 +32,7 @@ pub struct StandaloneHostContext {
     pub(crate) resolver: Option<directory::Resolver>,
     ingress: Option<Arc<PeerIngress>>,
     managed_network: Arc<std::sync::OnceLock<ManagedNetwork>>,
+    asl_directory: Option<std::sync::OnceLock<AslDirectory>>,
     phone: Option<rptadv_private_phone_host::selection::PhoneHost>,
     asl: Option<managed_asl::Frontend>,
     asl_outbound: Option<crate::iax::gateway_outbound::Outbound>,
@@ -43,6 +44,42 @@ struct PeerIngress {
     executor: crate::iax::executor::Executor,
     jitter: &'static abi::rptadv_jitter_descriptor_v1,
     client: IaxClient,
+}
+
+// The managed ASL gateway owns IAX. Its directory needs only the resolver,
+// and a station using static nodes may never need to load even that.
+struct AslDirectory {
+    resolver: directory::Resolver,
+    _providers: Box<crate::providers::ProviderSet>,
+}
+
+impl AslDirectory {
+    fn load(root: Option<&std::path::Path>) -> Result<Self, crate::providers::ProviderError> {
+        let providers = Box::new(crate::providers::ProviderSet::load_selected(
+            root,
+            |name| name == "librptadv_resolver_adapter.so.1",
+        )?);
+        // SAFETY: As in ManagedNetwork, the boxed provider set remains at a stable
+        // address and is dropped after the last resolver callback and its context.
+        let retained = unsafe { &*std::ptr::from_ref(providers.as_ref()) };
+        let resolver = directory::Resolver::new(retained.resolver_descriptor()?)?;
+        Ok(Self {
+            resolver,
+            _providers: providers,
+        })
+    }
+
+    fn resolve<'a>(
+        slot: &'a std::sync::OnceLock<Self>,
+        root: Option<&std::path::Path>,
+    ) -> Option<&'a directory::Resolver> {
+        if slot.get().is_none() {
+            // Concurrent lookups retain the first successful load. Errors leave
+            // the slot empty so the next directory request can retry.
+            let _ = slot.set(Self::load(root).ok()?);
+        }
+        slot.get().map(|service| &service.resolver)
+    }
 }
 
 // The resolver and executor must drop before their implementing provider DSOs.
@@ -79,11 +116,14 @@ impl StandaloneHostContext {
         let context = raw.cast::<Self>();
         // Borrow only the immutable resolver fields; other callbacks may stage a radio.
         unsafe {
-            (&*ptr::addr_of!((*context).resolver)).as_ref().or_else(|| {
-                (&*ptr::addr_of!((*context).managed_network))
-                    .get()
-                    .map(|n| &n.resolver)
-            })
+            if let Some(resolver) = (&*ptr::addr_of!((*context).resolver)).as_ref() {
+                return Some(resolver);
+            }
+            if let Some(network) = (&*ptr::addr_of!((*context).managed_network)).get() {
+                return Some(&network.resolver);
+            }
+            let directory = (&*ptr::addr_of!((*context).asl_directory)).as_ref()?;
+            AslDirectory::resolve(directory, None)
         }
     }
 }
@@ -132,6 +172,7 @@ impl HostServicesOwner {
         let frontend = managed_asl::Frontend::start(config)
             .map_err(|_| crate::runtime::RuntimeError::Start)?;
         self.context.asl = Some(frontend);
+        self.context.asl_directory = Some(std::sync::OnceLock::new());
         self.context.asl_outbound = Some(outbound);
         self.descriptor.asl_provider = &managed_asl::OPERATIONS;
         Ok(())
@@ -289,6 +330,7 @@ impl HostServicesOwner {
             resolver,
             ingress: ingress.map(Arc::new),
             managed_network: Arc::default(),
+            asl_directory: None,
             phone: None,
             asl: None,
             asl_outbound: None,
