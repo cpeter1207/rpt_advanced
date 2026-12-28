@@ -135,7 +135,7 @@ export function VoiceInbox({ api, entry, t, onInboxChanged }) {
     <Feedback error={error} t={t} />
   </form>;
   if (!session) return <>
-    <Feedback error={error} t={t} />
+    <Feedback error={error} t={t} denied="voice-mailbox-access" />
     {!opening || error ? <button type="button" disabled={!url} onClick={() => {
       setError(undefined);
       setOpening(true);

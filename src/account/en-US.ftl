@@ -65,6 +65,7 @@ voice-messages-with-unread = { $count ->
    *[other] { console-voice-messaging }, { $count } unread messages
   }
 voice-open = Open mailbox
+voice-mailbox-access = Messages requires a mailbox and Voice messaging permission. In Users and API Keys, edit your user and set the mailbox number, callsign and mailbox PIN. If you need access, ask your administrator.
 voice-sign-out = Close mailbox
 voice-inbox = Inbox
 voice-empty = No voice messages

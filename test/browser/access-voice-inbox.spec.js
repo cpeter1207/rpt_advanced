@@ -765,6 +765,27 @@ test('Messages moves saved audio without marking it read and confirms deletion',
   ]);
 });
 
+test('Messages explains mailbox setup on denied session creation and retries without a PIN', async ({ page }) => {
+  const { requests } = await installVoiceFixture(page);
+  let deny = true;
+  await page.route('**' + mount + '/voice-messaging/sessions/', route => {
+    if (!deny || route.request().method() !== 'POST') return route.fallback();
+    deny = false;
+    return route.fulfill({ status: 403, json: { error: 'forbidden' } });
+  });
+  await page.goto('/');
+  const panel = await openNavigationPage(page, 'Messages');
+  const alert = panel.getByRole('alert');
+  await expect(alert).toContainText('Voice messaging permission');
+  await expect(alert).toContainText('Users and API Keys');
+  await expect(alert).toContainText('mailbox number, callsign and mailbox PIN');
+  await expect(panel.getByLabel('Mailbox PIN', { exact: true })).toHaveCount(0);
+  expect(requests.opened).toEqual([]);
+  await panel.getByRole('button', { name: 'Try again', exact: true }).press('Enter');
+  await expect(panel.getByRole('table', { name: 'Inbox', exact: true })).toBeVisible();
+  expect(requests.opened).toEqual([{}]);
+});
+
 test('Messages can retry when a successful server reply lacks a session link', async ({ page }) => {
   const { requests } = await installVoiceFixture(page);
   let invalid = true;

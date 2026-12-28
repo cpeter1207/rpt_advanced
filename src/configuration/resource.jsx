@@ -56,7 +56,7 @@ function publicAuthored(body, secrets) {
     ? next : setField(next, secret.tokens, undefined), body);
 }
 
-const errorId = error => {
+const errorId = (error, denied) => {
   if (error?.code === 'configuration_activation_failed') return 'config-write-recovery';
   if (error?.code === 'readback_failed') return 'config-readback-error';
   if (error?.code === 'stale_readback_failed') return 'config-stale-read-error';
@@ -65,7 +65,7 @@ const errorId = error => {
   if (error?.code === 'last_account') return 'access-last-account-error';
   if (error?.code === 'invalid_fields') return 'config-client-invalid';
   if (error?.code === 'port_station_settings_unavailable') return 'config-single-port-settings-unavailable';
-  if (error?.status === 403) return 'config-denied';
+  if (error?.status === 403) return denied;
   if (error?.status === 404 || error?.status === 410) return 'config-missing';
   if (error?.status === 409) return 'config-conflict';
   if (error?.status === 412) return 'config-stale';
@@ -90,14 +90,14 @@ function revealField(control) {
   }
 }
 
-export function Feedback({ error, t, fields = [] }) {
+export function Feedback({ error, t, fields = [], denied = 'config-denied' }) {
   const heading = useRef(null);
   useEffect(() => {
     if (error) heading.current?.focus();
   }, [error]);
   if (!error) return null;
   return <div role="alert">
-    <p tabIndex={-1} ref={heading}>{t(errorId(error))}</p>
+    <p tabIndex={-1} ref={heading}>{t(errorId(error, denied))}</p>
     {fields.length > 0 && <ul>{fields.map(({ id, name, message }) =>
       <li key={id}><button type="button" onClick={event => {
         const control = event.currentTarget.ownerDocument.getElementById(id);
