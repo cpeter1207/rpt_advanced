@@ -1,3 +1,10 @@
+rate-adjusting-pcm-ring (3.0.0~alpha9-1) unstable; urgency=medium
+
+  * Append a bounded real-PCM prefix read to the ABI 3 descriptor.
+  * Stop at the first unavailable sample without consuming later audio.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 29 Dec 2026 17:45:12 +0000
+
 rate-adjusting-pcm-ring (3.0.0~alpha8-1) unstable; urgency=medium
 
   * Keep PCM conversion batched across missing source intervals.
