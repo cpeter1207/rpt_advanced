@@ -26,6 +26,9 @@ _Static_assert(offsetof(struct rpcr3_descriptor, ring_producer_finish) == 112,
 _Static_assert(offsetof(struct rpcr3_descriptor,
                         ring_consumer_render_sample_timed) == 128,
                "compatible ABI-3 timed-sample tail");
+_Static_assert(offsetof(struct rpcr3_descriptor, ring_consumer_render_prefix) ==
+                   136,
+               "compatible ABI-3 real-prefix tail");
 _Static_assert(sizeof(struct rpcr3_timed_sample_v1) == 32, "timed sample size");
 _Static_assert(offsetof(struct rpcr3_timed_sample_v1, source_frame) == 16,
                "timed whole-frame offset");
@@ -67,6 +70,8 @@ int main(void) {
   assert(descriptor->ring_output_delay != NULL);
   assert(descriptor->struct_size >= RPCR3_DESCRIPTOR_TIMED_MIN_SIZE);
   assert(descriptor->ring_consumer_render_sample_timed != NULL);
+  assert(descriptor->struct_size >= RPCR3_DESCRIPTOR_PREFIX_MIN_SIZE);
+  assert(descriptor->ring_consumer_render_prefix != NULL);
   assert(descriptor->struct_size >= RPCR3_DESCRIPTOR_GAP_MIN_SIZE);
   assert(descriptor->ring_producer_gap != NULL);
   assert(descriptor->struct_size >= RPCR3_DESCRIPTOR_MUTE_MIN_SIZE);
@@ -215,6 +220,13 @@ int main(void) {
   assert(timing.generation == 33 && timing.source_frame > INT64_MAX);
   assert(timing.source_fraction_billionths < 1000000000U);
   assert(timing.reserved == 0);
+  uint64_t written = 73;
+  assert(descriptor->ring_consumer_render_prefix(ring, output, 161, &written) ==
+         RPCR3_INVALID_ARGUMENT);
+  assert(written == 73);
+  assert(descriptor->ring_consumer_render_prefix(ring, output, 1, &written) ==
+         RPCR3_OK);
+  assert(written == 1 && output[0] == 0.0F);
   descriptor->ring_destroy(ring);
   return 0;
 }

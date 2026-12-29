@@ -958,6 +958,19 @@ impl Ring {
         (real_samples, adapter_error)
     }
 
+    /// Emit exactly the samples a scalar reader would accept before its first shortfall.
+    /// The failed probe advances the ordinary clock, but no later slot is read.
+    pub(crate) fn consumer_render_prefix(&self, output: &mut [f32]) -> (u64, bool) {
+        for (index, sample) in output.iter_mut().enumerate() {
+            let (rendered, real, failed) = self.consumer_render_sample();
+            if failed || !real {
+                return (index as u64, failed);
+            }
+            *sample = rendered;
+        }
+        (output.len() as u64, false)
+    }
+
     /// End the current burst and discard unread/converted pre-edge PCM.
     /// A failed adapter reset leaves rendering silent until a reset succeeds.
     pub(crate) fn consumer_reset(&self) -> Result<(), ()> {

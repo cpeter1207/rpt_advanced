@@ -2896,6 +2896,18 @@ fn descriptor_reports_adapter_faults_after_safe_concealment() {
     );
     assert_eq!(real_samples, 0);
     assert!(output.into_iter().all(f32::is_finite));
+    let mut untouched = [0.75; 2];
+    assert_eq!(
+        (descriptor.ring_consumer_render_prefix)(
+            handle.as_ptr(),
+            untouched.as_mut_ptr(),
+            2,
+            &mut real_samples
+        ),
+        RESULT_ADAPTER_ERROR
+    );
+    assert_eq!(real_samples, 0);
+    assert_eq!(untouched, [0.75; 2]);
 }
 
 #[test]
@@ -2918,4 +2930,67 @@ fn counted_gaps_keep_batch_conversion_and_mark_individual_outputs() {
     assert_eq!(ALLOCATION_COUNT.get(), before);
     assert_eq!(FAKE_CONVERSIONS.get() - conversions, 2);
     assert_eq!(ring.observe().missing_samples, 384);
+}
+
+#[test]
+fn prefix_stops_at_first_gap_and_preserves_following_pcm() {
+    let read = descriptor().ring_consumer_render_prefix;
+    let handle = fake_handle();
+    let ring = unsafe { &(*handle.as_ptr()).ring };
+    let mut output = [-1.0; 4];
+    let prefix = |out: &mut [f32]| {
+        let mut written = 99;
+        let status = read(
+            handle.as_ptr(),
+            out.as_mut_ptr(),
+            out.len() as u64,
+            &mut written,
+        );
+        (status, written)
+    };
+    assert_eq!(prefix(&mut []), (RESULT_OK, 0));
+    assert_eq!(prefix(&mut output), (RESULT_OK, 0));
+    assert_eq!(output, [-1.0; 4]);
+
+    assert_eq!(ring.producer_push(&[0.25, 0.0]), 2);
+    assert_eq!(ring.producer_gap(1), 1);
+    assert_eq!(ring.producer_push(&[0.5, 0.75]), 2);
+    let before = ALLOCATION_COUNT.get();
+    assert_eq!(prefix(&mut output), (RESULT_OK, 2));
+    assert_eq!(ALLOCATION_COUNT.get(), before);
+    assert_eq!(output, [0.25, 0.0, -1.0, -1.0]);
+    assert_eq!(prefix(&mut output[..2]), (RESULT_OK, 2));
+    assert_eq!(output, [0.5, 0.75, -1.0, -1.0]);
+    assert_eq!(ring.observe().missing_samples, 2);
+
+    // A short read must not borrow from a later producer publication.
+    assert_eq!(ring.producer_push(&[0.125]), 1);
+    assert_eq!(prefix(&mut output), (RESULT_OK, 1));
+    assert_eq!(output, [0.125, 0.75, -1.0, -1.0]);
+    assert_eq!(ring.producer_push(&[-0.5]), 1);
+    assert_eq!(prefix(&mut output[..1]), (RESULT_OK, 1));
+    assert_eq!(output[0], -0.5);
+    assert_eq!(ring.observe().missing_samples, 3);
+}
+
+#[test]
+fn prefix_matches_scalar_conversion_across_split_callbacks() {
+    let config = settings(8192, 8_000, 48_000);
+    let block = Ring::create(config, load_functions().unwrap()).unwrap();
+    let scalar = Ring::create(config, load_functions().unwrap()).unwrap();
+    let input = core::array::from_fn::<_, 640, _>(|i| (i % 32) as f32 / 32.0);
+    assert_eq!(block.producer_push(&input), input.len() as u64);
+    assert_eq!(scalar.producer_push(&input), input.len() as u64);
+    let mut output = [0.0; 960];
+    for size in [960, 1, 255, 704, 960] {
+        let before = ALLOCATION_COUNT.get();
+        assert_eq!(
+            block.consumer_render_prefix(&mut output[..size]),
+            (size as u64, false)
+        );
+        assert_eq!(ALLOCATION_COUNT.get(), before);
+        for sample in &output[..size] {
+            assert_eq!(scalar.consumer_render_sample(), (*sample, true, false));
+        }
+    }
 }

@@ -275,7 +275,7 @@ struct rpcr3_descriptor {
    * @param real_samples Destination for the count derived from source PCM.
    * @return One @ref rpcr3_result value.
    *
-   * Both render operations use the immutable reserve and target. PLC mode adds
+   * All render operations use the immutable reserve and target. PLC mode adds
    * 3.75 ms lookahead and attenuates sustained shortfalls to silence by 60 ms;
    * disabled mode emits silence immediately without PLC delay. Returning PCM
    * resumes without re-priming. Invalid arguments leave output, counters and
@@ -464,7 +464,31 @@ struct rpcr3_descriptor {
   enum rpcr3_result (*ring_consumer_render_sample_timed)(
       struct rpcr3_ring *ring, float *sample,
       struct rpcr3_timed_sample_v1 *timing);
+  /**
+   * @brief Read the consecutive real PCM before the first shortfall.
+   * @param ring Ring with exactly one active consumer.
+   * @param output Writable F32 block, or null only for zero samples.
+   * @param samples Upper bound, at most the configured render maximum.
+   * @param real_samples Number written, also valid on adapter error.
+   * @return One @ref rpcr3_result value. A short read alone is successful.
+   *
+   * Equivalent to repeated @c ring_consumer_render_sample calls stopping at
+   * the first error or non-real sample. That probe advances the same state
+   * and counters but is not copied. Later output slots are untouched. No
+   * extra probe follows a full read. Invalid arguments leave all outputs and
+   * the ring unchanged. A short read alone does not indicate end of stream.
+   * @note Compatible ABI3 tail; check RPCR3_DESCRIPTOR_PREFIX_MIN_SIZE.
+   */
+  enum rpcr3_result (*ring_consumer_render_prefix)(struct rpcr3_ring *ring,
+                                                   float *output,
+                                                   uint64_t samples,
+                                                   uint64_t *real_samples);
 };
+
+/** Readable prefix required before requesting contiguous real PCM. */
+#define RPCR3_DESCRIPTOR_PREFIX_MIN_SIZE                                       \
+  (offsetof(struct rpcr3_descriptor, ring_consumer_render_prefix) +            \
+   sizeof(((struct rpcr3_descriptor *)0)->ring_consumer_render_prefix))
 
 /** Readable prefix required before using original source-position rendering. */
 #define RPCR3_DESCRIPTOR_TIMED_MIN_SIZE                                        \

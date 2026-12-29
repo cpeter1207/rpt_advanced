@@ -138,6 +138,7 @@ pub struct Descriptor {
     ring_producer_finish: ProducerFinish,
     ring_finish_status: FinishQuery,
     ring_consumer_render_sample_timed: ConsumerRenderTimed,
+    ring_consumer_render_prefix: ConsumerRender,
 }
 
 // The descriptor contains immutable data and function pointers valid for the
@@ -493,6 +494,33 @@ extern "C" fn ring_consumer_render(
     samples: u64,
     real_samples: *mut u64,
 ) -> c_int {
+    render_block(ring, output, samples, real_samples, Ring::consumer_render)
+}
+
+/// Write only the contiguous real prefix, stopping at the first miss or adapter fault.
+extern "C" fn ring_consumer_render_prefix(
+    ring: *mut Rpcr3Ring,
+    output: *mut f32,
+    samples: u64,
+    real_samples: *mut u64,
+) -> c_int {
+    render_block(
+        ring,
+        output,
+        samples,
+        real_samples,
+        Ring::consumer_render_prefix,
+    )
+}
+
+/// Validate both bounded render operations before the first consumer step.
+fn render_block(
+    ring: *mut Rpcr3Ring,
+    output: *mut f32,
+    samples: u64,
+    real_samples: *mut u64,
+    render: fn(&Ring, &mut [f32]) -> (u64, bool),
+) -> c_int {
     let Some(real_samples) = NonNull::new(real_samples) else {
         return RESULT_INVALID_ARGUMENT;
     };
@@ -508,7 +536,7 @@ extern "C" fn ring_consumer_render(
         Err(error) => return error,
     };
     unsafe {
-        let (rendered, adapter_error) = ring.ring.consumer_render(output);
+        let (rendered, adapter_error) = render(&ring.ring, output);
         *real_samples.as_ptr() = rendered;
         if adapter_error {
             return RESULT_ADAPTER_ERROR;
@@ -627,6 +655,7 @@ static DESCRIPTOR: Descriptor = Descriptor {
     ring_producer_finish,
     ring_finish_status,
     ring_consumer_render_sample_timed,
+    ring_consumer_render_prefix,
 };
 
 /// Return the immutable ABI-major-3 descriptor for the Rust ring.

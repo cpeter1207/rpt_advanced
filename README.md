@@ -102,6 +102,23 @@ keeps bounded admission anchors keyed by generation and the actually accepted
 source prefixes. Invalid pointers or short result sizes consume nothing and
 leave output unchanged. Streaming and reset retain their prepared storage.
 
+## Finite PCM reads
+
+For finite playback, version 3.0.0-alpha.9 adds `ring_consumer_render_prefix`.
+Check `RPCR3_DESCRIPTOR_PREFIX_MIN_SIZE` and the callback pointer before use.
+Older ABI3 libraries can still serve the scalar reader. The SONAME is unchanged.
+
+Pass the smaller of the output buffer size, the configured render maximum and
+the remaining programme duration. The caller owns the duration. On a full read
+there is no extra probe. A short read stops at the first non-real sample or
+adapter error, just as a scalar reader would. That probe still advances the
+ring, including its PLC and gap state. The prefix remains valid on adapter
+error. The rest of the buffer stays untouched. A temporary shortfall does
+not establish EOF. Real zero-valued PCM counts normally.
+
+For continuous playout with concealment use `ring_consumer_render` instead.
+It fills every slot, and real samples can resume within that same block.
+
 ## Finite bursts
 
 Check `RPCR3_DESCRIPTOR_FINISH_MIN_SIZE` and both finish callbacks before use.
