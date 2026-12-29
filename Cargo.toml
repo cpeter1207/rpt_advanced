@@ -1,6 +1,6 @@
 [package]
 name = "rate-adjusting-pcm-ring3"
-version = "3.0.0-alpha.7"
+version = "3.0.0-alpha.8"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-2.0-or-later"
