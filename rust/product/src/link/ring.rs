@@ -14,7 +14,7 @@ use std::{
     ptr::{self, NonNull},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -105,6 +105,7 @@ struct Shared {
     local_playout_epoch: AtomicU64,
     // Only the serial producer advances the native accepted source timeline.
     writer_frame: AtomicU64,
+    leading_gap_full: AtomicBool,
     writer_generation: AtomicU64,
     first_frame: AtomicU64,
     first_generation: AtomicU64,
@@ -397,6 +398,7 @@ impl InboundRing {
                 local_capture_epoch: AtomicU64::new(0),
                 local_playout_epoch: AtomicU64::new(0),
                 writer_frame: AtomicU64::new(0),
+                leading_gap_full: AtomicBool::new(false),
                 writer_generation: AtomicU64::new(0),
                 first_frame: AtomicU64::new(0),
                 first_generation: AtomicU64::new(0),
@@ -683,7 +685,13 @@ impl InboundProducer {
         };
         if code == 0 && accepted <= offered {
             if accepted != 0 {
-                self.0.writer_frame.fetch_add(accepted, Ordering::Relaxed);
+                let start = self.0.writer_frame.fetch_add(accepted, Ordering::Relaxed);
+                if start.saturating_add(accepted) >= self.0.capacity_samples
+                    && matches!(self.0.policy, InboundPolicy::Peer | InboundPolicy::Echo)
+                    && self.signals().pcm_epoch() == 0
+                {
+                    self.0.leading_gap_full.store(true, Ordering::Release);
+                }
                 self.0.finite.store(0, Ordering::Release);
             }
             Ok(accepted)
@@ -742,6 +750,19 @@ impl Drop for InboundProducer {
     }
 }
 impl PeerInput for InboundConsumer {
+    fn silence(&mut self, scratch: &mut [f32]) {
+        // The producer confirmed a full FIFO of counted loss before first PCM.
+        // Clock one silent callback to free space without priming or keying.
+        // A further full gap can rearm this, but ordinary startup cannot.
+        if self.0.leading_gap_full.load(Ordering::Acquire) {
+            self.0.leading_gap_full.store(false, Ordering::Relaxed);
+            if self.signals().pcm_epoch() != 0 {
+                return;
+            }
+            let _ = self.render(scratch);
+            scratch.fill(0.0);
+        }
+    }
     fn receive_audio_current(&self) -> bool {
         self.fresh()
     }

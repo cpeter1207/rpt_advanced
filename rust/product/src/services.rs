@@ -289,6 +289,7 @@ impl<P: rpt_advanced_core::link::PeerInput> rpt_advanced_core::link::PeerInput
         }
     }
     fn silence(&mut self, scratch: &mut [f32]) {
+        self.input.silence(scratch);
         if let Some(meters) = &mut self.native_ingress {
             meters.unavailable();
         }

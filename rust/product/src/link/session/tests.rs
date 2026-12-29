@@ -5734,3 +5734,50 @@ fn native_gap83_closed_empty_echo_turn_preserves_its_started_finish() {
     assert_eq!(state.lock().unwrap().source_acknowledgements, 0);
     eprintln!("ACTUAL_EMPTY_FINITE_ECHO_TURN_RETIRED_WITHOUT_ACK");
 }
+
+#[test]
+fn leading_gaps_cannot_prevent_the_first_real_pcm_after_redirect() {
+    let (mut session, mut control, state, _) = make_session("1000");
+    let (inbound, mut consumer) = InboundRing::open(48000, InboundPolicy::Peer).unwrap();
+    control
+        .send(Command::Redirect {
+            inbound,
+            ingress_graph_generation: 0,
+            dtmf_muting: true,
+            outbound: rpt_advanced_core::audio::LinkAudioQueue::new(960, 64)
+                .unwrap()
+                .into_endpoints()
+                .1,
+        })
+        .ok()
+        .unwrap();
+    session.step(0).unwrap();
+    let mut queue = state.lock().unwrap();
+    queue.input.push_back(Input::Gap(160));
+    queue.input.push_back(Input::Gap(16_416));
+    queue.input.push_back(Input::Audio(vec![0.25; 160]));
+    drop(queue);
+    let mut scratch = [1.0; 960];
+    session.step(1).unwrap();
+    consumer.silence(&mut scratch);
+    assert_eq!(consumer.available(), 160);
+    for now in 2..=8 {
+        session.step(now).unwrap();
+    }
+    assert_eq!(consumer.available(), 16_576);
+    assert_eq!(session.inbound.signals().pcm_epoch(), 0);
+    assert!(!session.inbound.signals().radio_keyed());
+    consumer.silence(&mut scratch);
+    assert!(scratch.iter().all(|sample| *sample == 0.0));
+    assert!(consumer.available() < 16_576);
+    for now in 9..=11 {
+        session.step(now).unwrap();
+    }
+    assert!(state.lock().unwrap().input.is_empty());
+    assert!(session.pending_input.is_none());
+    assert_eq!(session.inbound.signals().pcm_epoch(), 1);
+    assert!(!session.inbound.signals().radio_keyed());
+    let remaining = consumer.available();
+    consumer.silence(&mut scratch);
+    assert_eq!(consumer.available(), remaining);
+}
