@@ -1,3 +1,10 @@
+rate-adjusting-pcm-ring (3.0.0~alpha8-1) unstable; urgency=medium
+
+  * Keep PCM conversion batched across missing source intervals.
+  * Classify each cached sample for concealment and timed playback.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 29 Dec 2026 07:59:47 -0600
+
 rate-adjusting-pcm-ring (3.0.0~alpha7-1) unstable; urgency=medium
 
   * License the project under GPL version 2 or later.

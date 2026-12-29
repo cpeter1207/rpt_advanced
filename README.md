@@ -42,11 +42,10 @@ converter input, FIR history, or a pending output cache. Reset discards them.
 
 The consumer feeds internal zero placeholders through the same persistent
 converter to preserve source time and FIR phase, then maps generated output
-to the tagged source intervals. It queries live delay in billionths of a source
-frame immediately before one-output conversions while gaps are pending; the
-quantized source position is floored, so an exact boundary belongs to the next
-span. The adapter rounds to nearest with at most half a billionth of a source
-frame error. Each mapped missing output reaches the existing PLC exactly once
+to the tagged source intervals. It measures live delay before and after each
+batch and interpolates the source position of each cached output to the nearest
+billionth of a source frame. An exact gap end belongs to the following span.
+Each mapped missing output reaches the existing PLC exactly once
 (or silence in disabled mode), never as real PCM. `missing_samples` includes
 these outputs as well as actual converter shortfalls. No-gap rendering retains
 the ordinary batched converter path. Marker storage is bounded and allocated

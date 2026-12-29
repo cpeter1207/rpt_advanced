@@ -619,11 +619,45 @@ fn non_power_of_two_cursor_wrap_preserves_unread_pcm() {
 
 #[test]
 fn real_gap_mapping_survives_partial_adapter_input_wrap_and_ppm_changes() {
+    // Batched gap playback can drain nominal 1:1 input in a single call.
+    // Give the actual converter a small output window so its bounded queue
+    // applies backpressure even at 1:1. Keep all other adapter calls intact.
+    unsafe extern "C" fn limited_output(
+        converter: *mut c_void,
+        input: *const f32,
+        input_frames: u32,
+        output: *mut f32,
+        output_capacity: u32,
+        ratio: f64,
+        input_used: *mut u32,
+        output_generated: *mut u32,
+    ) -> c_int {
+        // The process-lifetime adapter owns this handle. Only reduce the
+        // writable extent of the output buffer provided by the caller.
+        unsafe {
+            let native = &*crate::samplerate_adapter::rptadv_samplerate_adapter_descriptor();
+            native.converter_process.unwrap()(
+                converter,
+                input,
+                input_frames,
+                output,
+                output_capacity.min(64),
+                ratio,
+                input_used,
+                output_generated,
+            )
+        }
+    }
+    let native = unsafe { &*crate::samplerate_adapter::rptadv_samplerate_adapter_descriptor() };
+    let descriptor = AdapterDescriptor {
+        converter_process: Some(limited_output),
+        ..*native
+    };
     for rate in [8000, 48000] {
         for correction in [0.999, 1.0, 1.001] {
             let ring = Ring::create(
                 crate::tests::settings(513, rate, 48000),
-                crate::samplerate_adapter::load_functions().unwrap(),
+                unsafe { AdapterFunctions::from_descriptor(&descriptor) }.unwrap(),
             )
             .unwrap();
             let intervals = [(80, 97), (480, 540), (900, 905), (1024, 1104)];

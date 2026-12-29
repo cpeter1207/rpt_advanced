@@ -956,6 +956,7 @@ fn counted_gaps_keep_position_between_already_buffered_pcm() {
 }
 
 thread_local! {
+    static FAKE_CONVERSIONS: Cell<usize> = const { Cell::new(0) };
     static FAIL_BYTES: Cell<usize> = const { Cell::new(0) };
     static FAIL_AFTER: Cell<usize> = const { Cell::new(1) };
     static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -1251,6 +1252,7 @@ unsafe extern "C" fn fake_process(
     input_used: *mut u32,
     output_generated: *mut u32,
 ) -> c_int {
+    FAKE_CONVERSIONS.set(FAKE_CONVERSIONS.get() + 1);
     if converter.is_null()
         || input.is_null()
         || output.is_null()
@@ -2894,4 +2896,26 @@ fn descriptor_reports_adapter_faults_after_safe_concealment() {
     );
     assert_eq!(real_samples, 0);
     assert!(output.into_iter().all(f32::is_finite));
+}
+
+#[test]
+fn counted_gaps_keep_batch_conversion_and_mark_individual_outputs() {
+    let ring = ring(512);
+    for _ in 0..128 {
+        assert_eq!(ring.producer_gap(1), 1);
+        assert_eq!(ring.producer_push(&[0.25]), 1);
+    }
+    assert_eq!(ring.producer_gap(256), 256);
+    let conversions = FAKE_CONVERSIONS.get();
+    let before = ALLOCATION_COUNT.get();
+    for index in 0..512 {
+        let (sample, timing, failed) = ring.consumer_render_sample_timed();
+        let missing = index >= 256 || index % 2 == 0;
+        assert!(!failed);
+        assert_eq!(timing.flags & crate::ring::TIMED_GAP != 0, missing);
+        assert_eq!(sample, if missing { 0.0 } else { 0.25 });
+    }
+    assert_eq!(ALLOCATION_COUNT.get(), before);
+    assert_eq!(FAKE_CONVERSIONS.get() - conversions, 2);
+    assert_eq!(ring.observe().missing_samples, 384);
 }

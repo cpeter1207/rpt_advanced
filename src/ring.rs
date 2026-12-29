@@ -321,7 +321,6 @@ struct ConsumerState {
     input_pending: usize,
     output_offset: usize,
     output_pending: usize,
-    output_missing: bool,
     source_taken: u128,
     source_accepted: u128,
     /// Non-missing zero extension accepted by SRC, not published source PCM.
@@ -498,7 +497,6 @@ impl Ring {
                 input_pending: 0,
                 output_offset: 0,
                 output_pending: 0,
-                output_missing: false,
                 source_taken: 0,
                 source_accepted: 0,
                 padding_accepted: 0,
@@ -850,7 +848,7 @@ impl Ring {
             if state.output_pending == 0 {
                 state.output_offset = 0;
             }
-            (!state.output_missing).then(|| canonicalize(sample))
+            (timing.flags & TIMED_GAP == 0).then(|| canonicalize(sample))
         } else {
             None
         };
@@ -1040,18 +1038,31 @@ impl ConsumerState {
     /// Fractional input-frame position of the next cached output, independent
     /// of optional producer mute stamps. Padding advances only this SRC clock.
     fn cache_source_position(&self) -> i128 {
-        self.cache_start
-            + (self.cache_end - self.cache_start) * self.output_offset as i128
-                / self.cache_count as i128
+        // Avoid truncating an exact upsampled boundary one billionth early.
+        let count = self.cache_count as i128;
+        let advance = (self.cache_end - self.cache_start) * self.output_offset as i128;
+        self.cache_start + (advance + count / 2) / count
     }
     /// Map cached output using the adapter's actual pre/post source-consumption
     /// positions. Its fixed ratio within a bounded process call makes this affine;
     /// compensation is reset for that call, not inferred from requested occupancy.
     /// Both neighboring source samples are covered at a fractional boundary.
-    fn cache_timing(&self) -> SampleTiming {
+    fn cache_timing(&mut self) -> SampleTiming {
         let source = self.cache_source_position();
-        let flags = if self.output_missing { TIMED_GAP } else { 0 }
-            | if source < 0 { TIMED_ZERO_EXTENSION } else { 0 };
+        // A conversion can cross multiple gaps. Retire each half-open span
+        // as the corresponding outputs leave the cache, even without stamps.
+        let mut flags = 0;
+        if source < 0 {
+            flags |= TIMED_ZERO_EXTENSION;
+        } else if !self.gaps.is_empty() {
+            let frame = source as u128 / 1_000_000_000;
+            while self.gaps.front().is_some_and(|span| frame >= span.end) {
+                self.gaps.pop_front();
+            }
+            if self.gaps.front().is_some_and(|span| frame >= span.start) {
+                flags |= TIMED_GAP;
+            }
+        }
         let Some((generation, offset)) = self.source_base else {
             return SampleTiming::unmapped(flags);
         };
@@ -1079,7 +1090,6 @@ impl ConsumerState {
         self.input_pending = 0;
         self.output_offset = 0;
         self.output_pending = 0;
-        self.output_missing = false;
         self.source_taken = 0;
         self.source_accepted = 0;
         self.padding_accepted = 0;
@@ -1220,27 +1230,6 @@ impl ConsumerState {
             self.ratio = f64::from(ring.output_rate_hz) / f64::from(ring.input_rate_hz);
         }
 
-        self.output_missing = false;
-        if !self.gaps.is_empty() {
-            let Ok(delay) = self.converter.input_delay() else {
-                return RefillResult::AdapterError;
-            };
-            // Query before conversion, paired with only actually accepted
-            // source frames. The rounded position belongs to the next output;
-            // a call producing no output consumes no position. Negative startup
-            // positions are zero-extended real history, never a source gap.
-            let position = (self.source_accepted + self.padding_accepted)
-                .checked_sub((delay as u128).div_ceil(1_000_000_000));
-            if let Some(position) = position {
-                while self.gaps.front().is_some_and(|span| position >= span.end) {
-                    self.gaps.pop_front();
-                }
-                self.output_missing = self.gaps.front().is_some_and(|span| position >= span.start);
-            }
-        }
-        // The input scan above discovers new spans before SWR can generate
-        // their output. Existing cache is drained before entering this method.
-        let output_count = if self.gaps.is_empty() { quantum } else { 1 };
         let source_start = match self.converter.input_delay() {
             Ok(delay) => {
                 (self.source_accepted + self.padding_accepted) as i128 * 1_000_000_000
@@ -1249,7 +1238,7 @@ impl ConsumerState {
             Err(()) => return RefillResult::AdapterError,
         };
         let input = &self.input[self.input_offset..self.input_offset + self.input_pending];
-        let output = &mut self.output[..output_count];
+        let output = &mut self.output[..quantum];
         let Ok((input_used, output_generated)) = self.converter.process(input, output, self.ratio)
         else {
             return RefillResult::AdapterError;
