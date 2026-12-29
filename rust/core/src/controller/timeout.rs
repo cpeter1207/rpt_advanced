@@ -79,7 +79,7 @@ impl NodeController {
         &mut self,
         activity: bool,
         inhibited: bool,
-        input: Option<f32>,
+        input: Option<&[f32]>,
         output: Option<ProgramSample<'_>>,
     ) -> f32 {
         self.courtesy
@@ -100,8 +100,8 @@ impl NodeController {
                 let media = &mut media[index];
                 media.observe_queue(&mut self.telemetry.trace, self.now, "timeout");
                 let first_output = !media.0.has_output();
-                if !inhibited && input.is_some() {
-                    made = media.0.render(false, &mut sample);
+                if !inhibited && let Some(block) = input {
+                    made = media.0.render_window(false, &mut sample, block.len());
                 }
                 if first_output && made != 0 {
                     media.observe_started(&mut self.telemetry.trace, self.now, None);

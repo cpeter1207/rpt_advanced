@@ -10,6 +10,7 @@ fn segment(ring: InboundConsumer, budget: u64) -> SegmentConsumer {
             undrainable: AtomicBool::new(false),
         }),
         consumed: 0,
+        read_failed: false,
     }
 }
 
@@ -2363,7 +2364,7 @@ fn reader_preserves_error_and_completion_states() {
 fn failed_reader_keeps_its_consumer_when_the_retirement_queue_is_full() {
     let (_unused, occupied) = InboundRing::open(48000, InboundPolicy::Media).unwrap();
     let failed = crate::link::ring::tests::failed_sample_consumer();
-    let (mut retired, _retired_rx) = RingBuffer::new(1);
+    let (mut retired, mut retired_rx) = RingBuffer::new(1);
     retired.push((0, segment(occupied, u64::MAX))).unwrap();
     let (_ready, ready) = RingBuffer::new(1);
     let mut reader = StreamReader {
@@ -2379,6 +2380,10 @@ fn failed_reader_keeps_its_consumer_when_the_retirement_queue_is_full() {
 
     assert_eq!(reader.render(&mut [0.0; 1]), PcmRead::Pending);
     assert!(reader.consumer.is_some());
+    assert_eq!(reader.render(&mut [0.0; 960]), PcmRead::Pending);
+    drop(retired_rx.pop().unwrap());
+    assert_eq!(reader.render(&mut [0.0; 960]), PcmRead::Failed);
+    assert!(reader.consumer.is_none());
 }
 
 #[test]
@@ -3875,4 +3880,73 @@ fn ordinary_grant_cancelled_before_publication(uploaded: bool, pending: bool) {
     assert!(output.iter().all(|sample| *sample == 0.0));
     session.lifecycle.drain_station(&session.stopping);
     assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn finite_station_frame_requests_a_single_native_block_and_refills_only_its_suffix() {
+    let (consumer, calls) = crate::link::ring::tests::chunked_reader();
+    let control = Arc::new(JobControl::default());
+    control.requested.store(1, Ordering::Release);
+    let (_ready, ready_rx) = RingBuffer::new(1);
+    let (retired, _retired_rx) = RingBuffer::new(1);
+    let mut reader = StreamReader {
+        control,
+        ready: ready_rx,
+        retired,
+        generation: 1,
+        delay_remaining: 0,
+        consumer: Some((1, segment(consumer, 1939))),
+        morse_available: false,
+        fallback_morse_pending: false,
+    };
+    let mut block = [0.0; 960];
+    assert_eq!(reader.render(&mut block), PcmRead::Samples(960));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(block, [0.1; 960]);
+    assert_eq!(reader.render(&mut block), PcmRead::Samples(81));
+    assert_eq!(reader.render(&mut block[81..]), PcmRead::Samples(479));
+    assert_eq!(reader.render(&mut block[560..]), PcmRead::Samples(400));
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(block[..81], [0.2; 81]);
+    assert_eq!(block[81..560], [0.3; 479]);
+    assert_eq!(block[560..], [0.4; 400]);
+    block.fill(-1.0);
+    assert_eq!(reader.render(&mut block[..19]), PcmRead::Samples(5));
+    assert_eq!(block[..5], [0.5; 5]);
+    assert_eq!(block[5..], [-1.0; 955]);
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    assert_eq!(reader.render(&mut block[5..19]), PcmRead::Pending);
+    assert_eq!(reader.render(&mut block[5..19]), PcmRead::Samples(14));
+    assert_eq!(block[5..19], [0.6; 14]);
+    assert_eq!(calls.load(Ordering::Relaxed), 7);
+}
+
+#[test]
+fn reader_splits_long_output_without_losing_samples_at_period_boundaries() {
+    let (mut producer, consumer) = InboundRing::open(48000, InboundPolicy::Media).unwrap();
+    assert_eq!(producer.write(&[0.25; 4096]).unwrap(), 4096);
+    assert_eq!(producer.write(&[0.25; 2048]).unwrap(), 2048);
+    let delay = producer.output_delay_samples().unwrap();
+    let control = Arc::new(JobControl::default());
+    control.requested.store(1, Ordering::Release);
+    control.completed.store(1, Ordering::Release);
+    let (_ready, ready_rx) = RingBuffer::new(1);
+    let (retired, _retired_rx) = RingBuffer::new(1);
+    let mut reader = StreamReader {
+        control,
+        ready: ready_rx,
+        retired,
+        generation: 1,
+        delay_remaining: delay,
+        consumer: Some((1, segment(consumer, delay + 4800))),
+        morse_available: false,
+        fallback_morse_pending: false,
+    };
+    let mut output = [0.0; 4800];
+
+    assert_eq!(reader.render(&mut output), PcmRead::Samples(4800));
+    assert!(
+        output.iter().all(|sample| (*sample - 0.25).abs() < 0.003),
+        "delay={delay}"
+    );
 }

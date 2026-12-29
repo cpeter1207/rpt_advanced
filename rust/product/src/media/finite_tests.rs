@@ -10,6 +10,7 @@ fn finite_stream_budget_and_stall() {
         ring,
         progress: Arc::clone(&progress),
         consumed: 0,
+        read_failed: false,
     };
     assert!(!consumer.finished(false));
     assert_eq!(consumer.render_sample().unwrap(), None);
@@ -35,6 +36,7 @@ fn finite_writer_publishes_only_real_duration_and_drains_source_rate_padding() {
         ring,
         progress,
         consumed: 0,
+        read_failed: false,
     };
     let mut count = 0;
     while !consumer.finished(false) {
@@ -74,6 +76,7 @@ fn finite_speech_tail_resumes_when_station_playout_frees_the_full_ring() {
         ring,
         progress,
         consumed: 0,
+        read_failed: false,
     };
 
     // The second cancellation check witnesses the first tail offer returning no credit.

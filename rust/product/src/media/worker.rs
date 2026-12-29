@@ -1,6 +1,6 @@
 //! One station thread advances each active media source by a bounded turn.
 
-use super::finite::{FiniteWriter, SegmentConsumer, SegmentProgress};
+use super::finite::{FiniteWriter, PrefixState, SegmentConsumer, SegmentProgress};
 #[cfg(test)]
 use super::{Context, ProviderStream, StreamStep};
 #[cfg(test)]
@@ -54,6 +54,7 @@ impl Lifecycle {
 }
 
 const STREAM_CHUNK: usize = 4096;
+const PERIOD: usize = rpt_advanced_core::NATIVE_SAMPLE_RATE_HZ as usize / 50;
 
 #[derive(Default)]
 struct JobControl {
@@ -236,26 +237,31 @@ impl PcmStreamReader for StreamReader {
                 }
                 continue;
             }
-            let sample = consumer.render_sample();
-            match sample {
-                Ok(Some(_)) if self.delay_remaining != 0 => self.delay_remaining -= 1,
-                Ok(Some(sample)) => {
-                    output[produced] = sample;
-                    produced += 1;
-                }
-                Ok(None) => {
-                    return if produced == 0 {
-                        PcmRead::Pending
-                    } else {
-                        PcmRead::Samples(produced)
-                    };
-                }
-                Err(_) => {
-                    self.control
-                        .failed
-                        .store(self.generation, Ordering::Release);
-                    return self.finish_read(produced);
-                }
+            // A short real prefix can finish the segment, supply just the
+            // converter delay, or leave a temporarily empty producer. Only
+            // another positive read may advance the station output cursor.
+            let width = (output.len() - produced).min(PERIOD);
+            let tail = &mut output[produced..produced + width];
+            let (count, state) = consumer.render_prefix(tail);
+            let skip = self.delay_remaining.min(count as u64) as usize;
+            self.delay_remaining -= skip as u64;
+            if skip != 0 {
+                tail.copy_within(skip..count, 0);
+                tail[count - skip..count].fill(0.0);
+            }
+            produced += count - skip;
+            if state == PrefixState::Failed {
+                self.control
+                    .failed
+                    .store(self.generation, Ordering::Release);
+                return self.finish_read(produced);
+            }
+            if state == PrefixState::Pending {
+                return if produced == 0 {
+                    PcmRead::Pending
+                } else {
+                    PcmRead::Samples(produced)
+                };
             }
         }
         PcmRead::Samples(produced)
@@ -1238,6 +1244,7 @@ async fn produce(
             ring,
             progress: Arc::clone(&progress),
             consumed: 0,
+            read_failed: false,
         };
         if let Err(rtrb::PushError::Full((_, _, consumer))) =
             job.ready.push((generation, delay, consumer))

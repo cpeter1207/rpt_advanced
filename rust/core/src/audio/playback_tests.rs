@@ -199,6 +199,7 @@ fn audio_source_trait_delegates_to_stream_playback() {
 #[test]
 fn absent_stream_is_started_as_finished_without_a_cancel_callback() {
     let mut playback = Playback {
+        frame: super::ReadAhead::new(),
         stream: None,
         stream_started: false,
         morse: None,
@@ -211,4 +212,84 @@ fn absent_stream_is_started_as_finished_without_a_cancel_callback() {
     assert_eq!(playback.render(false, &mut output), 0);
     assert!(playback.is_finished());
     assert_eq!(output, [1.0; 2]);
+}
+
+#[test]
+fn station_requests_one_period_then_only_the_unfilled_callback_suffix() {
+    use std::sync::{Arc, Mutex};
+
+    struct Chunks(Arc<Mutex<Vec<usize>>>);
+    impl PcmStreamReader for Chunks {
+        fn render(&mut self, output: &mut [f32]) -> PcmRead {
+            let mut requests = self.0.lock().unwrap();
+            requests.push(output.len());
+            let n = match requests.len() {
+                1 => output.len(),
+                2 => 31,
+                3 => 250,
+                4 => 7,
+                5 => return PcmRead::Pending,
+                6 => 3,
+                _ => panic!("read beyond the final sample"),
+            };
+            output[..n].fill(requests.len() as f32);
+            if requests.len() == 6 {
+                PcmRead::FinalSamples(n)
+            } else {
+                PcmRead::Samples(n)
+            }
+        }
+    }
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let mut item = Playback::new_stream(Box::new(Chunks(Arc::clone(&reads))));
+    let mut out = [0.0];
+    for left in (1..=960).rev() {
+        assert_eq!(item.render_window(false, &mut out, left), 1);
+        assert_eq!(out, [1.0]);
+    }
+    assert_eq!(*reads.lock().unwrap(), [960]);
+    for (offset, expected) in [2.0; 31]
+        .into_iter()
+        .chain([3.0; 250])
+        .chain([4.0; 7])
+        .enumerate()
+    {
+        assert_eq!(item.render_window(false, &mut out, 960 - offset), 1);
+        assert_eq!(out, [expected]);
+    }
+    assert_eq!(item.render_window(false, &mut out, 672), 0);
+    assert!(item.waiting_for_stream());
+    for left in (669..=671).rev() {
+        assert_eq!(item.render_window(false, &mut out, left), 1);
+        assert_eq!(out, [6.0]);
+        assert_eq!(item.is_finished(), left == 669);
+    }
+    assert_eq!(*reads.lock().unwrap(), [960, 960, 929, 679, 672, 671]);
+}
+
+#[test]
+fn fallback_and_restart_discard_unplayed_samples_at_the_switch() {
+    let mut item = Playback::new_stream(Box::new(ProducerFallbackStream(false)));
+    let mut out = [0.0];
+    assert_eq!(item.render_window(false, &mut out, 960), 1);
+    assert_eq!(out, [0.25]);
+    assert_eq!(item.render_window(true, &mut out, 959), 1);
+    assert_eq!(out, [0.75]);
+    item.cancel();
+    assert_eq!(item.render_window(false, &mut out, 958), 0);
+
+    let mut item = Playback::new_stream(Box::new(Stream(VecDeque::from([
+        Some(vec![0.2, 0.3]),
+        Some(vec![0.4, 0.5]),
+        Some(vec![0.6]),
+    ]))));
+    assert_eq!(item.render_window(false, &mut out, 3), 1);
+    assert_eq!(out, [0.2]);
+    item.rewind();
+    assert_eq!(item.render_window(false, &mut out, 3), 1);
+    assert_eq!(out, [0.4]);
+    item.restart(false);
+    assert_eq!(item.render_window(false, &mut out, 1), 1);
+    assert_eq!(out, [0.6]);
 }

@@ -14,6 +14,30 @@ path; transmit consumes PCM without rendering telemetry. This status covers
 telemetry streaming, not completion of every control interface in ADR 0023 or
 the shared-clock adapter work in ADR 0027.
 
+Proposed amendment — 2026-12-29: **Finite telemetry reads on the transmit callback.**
+The sample clock still decides admission, interruption, mixing and unkeying.
+An admitted ID or courtesy tone can request the remainder of this callback,
+up to 960 samples (20 ms at 48 kHz). A positive short read supplies only its
+actual prefix. Request the unfilled suffix when that prefix runs out. A pending
+producer cannot cause an unbounded retry. Keep the last sample and the completion
+event together, and discard unplayed PCM when switching to Morse or restarting.
+
+The existing native block renderer always advances the whole slice. Its count
+cannot distinguish a contiguous prefix from PCM separated by silence when the
+writer supplies more data during a shortfall. A scalar read distinguishes those
+cases but costs one ABI crossing per sample. Use the optional ABI 3 descriptor
+tail `ring_consumer_render_prefix` for finite files, IDs and tones. Read only
+within the declared descriptor size. This preserves rate conversion and the
+station's existing scalar gain law. The mixer continues to pass link audio to
+the installed audio crosspoint. Network loss concealment uses its existing
+continuous read.
+
+The shared object retains SONAME 3. Older consumers can use the new library.
+Publish signed PCM runtime and development packages at 3.0.0~alpha9-1 before
+building the consuming station package. Upgrade the runtime first. Rolling
+the station back to alpha38 can retain the newer library. Rolling the library
+back to alpha8 requires reverting its new consumer first.
+
 ## Context
 
 Native-rate radio-port output receives program audio from asynchronous linked

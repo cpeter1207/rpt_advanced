@@ -70,8 +70,11 @@ pub(crate) unsafe fn checked_descriptor(
         return Err(RingError);
     }
     let finite = offset_of!(ffi::rpcr3_descriptor, ring_consumer_render_sample_timed);
+    let timed = offset_of!(ffi::rpcr3_descriptor, ring_consumer_render_prefix);
     let count = if length >= size_of::<ffi::rpcr3_descriptor>() {
         size_of::<ffi::rpcr3_descriptor>()
+    } else if length >= timed {
+        timed
     } else if length >= finite {
         finite
     } else {
@@ -337,6 +340,7 @@ impl InboundRing {
                 || api.ring_producer_gap.is_none()
                 || api.ring_consumer_render.is_none()
                 || api.ring_consumer_render_sample.is_none()
+                || (media_rate && api.ring_consumer_render_prefix.is_none())
                 || api.ring_consumer_reset.is_none()
                 || (matches!(policy, InboundPolicy::Local { .. })
                     && (api.ring_producer_push_tagged.is_none()
@@ -833,6 +837,31 @@ impl PeerInput for InboundConsumer {
     }
 }
 impl InboundConsumer {
+    /// Finite media has a single untagged writer, no muting, gaps or PLC. Stop
+    /// at the first missing slot: the ordinary block call can interleave
+    /// silence with later PCM if a producer publishes during the read.
+    pub(crate) fn render_media_prefix(&mut self, out: &mut [f32]) -> (usize, bool) {
+        let mut count = 0;
+        // SAFETY: the media constructor checked the descriptor tail. This is
+        // the sole consumer and both output regions live through the call.
+        let rc = unsafe {
+            (self.0.api.ring_consumer_render_prefix.unwrap())(
+                self.0.handle.as_ptr(),
+                out.as_mut_ptr(),
+                out.len() as u64,
+                &mut count,
+            )
+        };
+        // Preserve the scalar knee and gain history across varying read sizes.
+        let Some(prefix) = out.get_mut(..count as usize) else {
+            return (0, true);
+        };
+        for sample in prefix {
+            *sample = self.finish_scalar(*sample);
+        }
+        (count as usize, rc != 0)
+    }
+
     // A saturated run of counted loss can delay the next decoded packet
     // past its deadline, generating another gap at exactly the drain rate.
     // Recover reserve only between audible bursts, past the 60 ms PLC tail.

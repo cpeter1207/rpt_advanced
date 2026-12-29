@@ -1,3 +1,12 @@
+rpt-advanced (0.1.0~alpha39-1) unstable; urgency=medium
+
+  * Keep linked audio moving after a full receive queue of counted losses.
+  * Read ID and courtesy tone audio in blocks of up to 20 ms, filling
+    short reads without advancing the station clock past the available audio.
+  * Require the ABI 3 PCM ring with finite prefix reads (alpha9).
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 29 Dec 2026 18:46:52 +0000
+
 rpt-advanced (0.1.0~alpha38-1) unstable; urgency=medium
 
   * Load the directory resolver for managed AllStarLink calls when the

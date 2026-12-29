@@ -2242,6 +2242,7 @@ pub(crate) fn sample_then_fail_consumer() -> InboundConsumer {
         SAMPLE_THEN_FAIL.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut api = *ffi::rpcr3_descriptor();
         api.ring_consumer_render_sample = Some(sample_then_fail_render);
+        api.ring_consumer_render_prefix = Some(prefix_then_fail);
         InboundRing::from_descriptor(48000, InboundPolicy::Media, Box::leak(Box::new(api)))
             .unwrap()
             .1
@@ -2253,6 +2254,7 @@ pub(crate) fn failed_sample_consumer() -> InboundConsumer {
     unsafe {
         let mut api = *ffi::rpcr3_descriptor();
         api.ring_consumer_render_sample = Some(failed_render_sample);
+        api.ring_consumer_render_prefix = Some(reject_prefix);
         InboundRing::from_descriptor(48000, InboundPolicy::Media, Box::leak(Box::new(api)))
             .unwrap()
             .1
@@ -2286,6 +2288,7 @@ fn sample_render_reports_shared_ring_failure() {
     unsafe {
         let mut api = *ffi::rpcr3_descriptor();
         api.ring_consumer_render_sample = Some(failed_render_sample);
+        api.ring_consumer_render_prefix = Some(reject_prefix);
         let (_, mut consumer) =
             InboundRing::from_descriptor(48000, InboundPolicy::Peer, Box::leak(Box::new(api)))
                 .unwrap();
@@ -2730,4 +2733,102 @@ fn saturated_counted_loss_releases_live_link_without_a_new_key() {
         assert_eq!(consecutive_live, 10, "loss debt did not clear at {rate} Hz");
         assert!(!producer.signals().radio_keyed());
     }
+}
+
+unsafe extern "C" fn prefix_then_fail(
+    _: *mut ffi::rpcr3_ring,
+    output: *mut f32,
+    _: u64,
+    count: *mut u64,
+) -> i32 {
+    // SAFETY: failure fixture owns one positive read and its count destination.
+    unsafe {
+        *output = 0.25 / RING_HEADROOM;
+        *count = 1;
+    }
+    -1
+}
+
+unsafe extern "C" fn reject_prefix(
+    _: *mut ffi::rpcr3_ring,
+    _: *mut f32,
+    _: u64,
+    _: *mut u64,
+) -> i32 {
+    -1
+}
+
+#[test]
+fn older_timed_provider_preserves_receiver_capabilities_but_cannot_play_finite_blocks() {
+    unsafe extern "C" fn overreport(
+        _: *mut ffi::rpcr3_ring,
+        _: *mut f32,
+        requested: u64,
+        written: *mut u64,
+    ) -> i32 {
+        // SAFETY: the caller has supplied a writable result slot.
+        unsafe { *written = requested + 1 };
+        0
+    }
+
+    // SAFETY: all untouched operations are the original process-lifetime callbacks.
+    unsafe {
+        let mut api = *ffi::rpcr3_descriptor();
+        api.struct_size =
+            std::mem::offset_of!(ffi::rpcr3_descriptor, ring_consumer_render_prefix) as u32;
+        let table = Box::leak(Box::new(api));
+        let copy = checked_descriptor(table).unwrap();
+        assert!(copy.ring_consumer_render_sample_timed.is_some());
+        assert!(copy.ring_consumer_render_prefix.is_none());
+        assert!(InboundRing::from_descriptor(48000, InboundPolicy::Media, table).is_err());
+        api.struct_size = std::mem::size_of_val(&api) as u32;
+        api.ring_consumer_render_prefix = Some(overreport);
+        let table = Box::leak(Box::new(api));
+        let (_, mut reader) =
+            InboundRing::from_descriptor(48000, InboundPolicy::Media, table).unwrap();
+        assert_eq!(reader.render_media_prefix(&mut [0.0; 1]), (0, true));
+    }
+}
+
+pub(crate) fn chunked_reader() -> (InboundConsumer, &'static std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::AtomicUsize;
+
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn chunks(
+        _: *mut ffi::rpcr3_ring,
+        output: *mut f32,
+        requested: u64,
+        written: *mut u64,
+    ) -> i32 {
+        let index = READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (expected, count, value) = match index {
+            0 => (960, 960, 0.1),
+            1 => (960, 81, 0.2),
+            2 => (879, 479, 0.3),
+            3 => (400, 400, 0.4),
+            4 => (19, 5, 0.5),
+            5 => (14, 0, 0.0),
+            _ => (14, 14, 0.6),
+        };
+        if requested != expected {
+            return -1;
+        }
+        // SAFETY: the callback is supplied the requested writable slice and count slot.
+        unsafe {
+            let block = std::slice::from_raw_parts_mut(output, count);
+            block.fill(value / crate::link::ring::RING_HEADROOM);
+            *written = count as u64;
+        }
+        0
+    }
+
+    // SAFETY: the immutable table is copied for this reader alone and retained for its lifetime.
+    let mut api = unsafe { *ffi::rpcr3_descriptor() };
+    api.ring_consumer_render_prefix = Some(chunks);
+    // SAFETY: the supplied descriptor and native callbacks remain live for the whole test.
+    let (_producer, consumer) = unsafe {
+        InboundRing::from_descriptor(48000, InboundPolicy::Media, Box::leak(Box::new(api)))
+    }
+    .unwrap();
+    (consumer, &READ)
 }

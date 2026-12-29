@@ -13,6 +13,7 @@ pub(super) struct SegmentConsumer {
     pub(super) ring: InboundConsumer,
     pub(super) progress: Arc<SegmentProgress>,
     pub(super) consumed: u64,
+    pub(super) read_failed: bool,
 }
 /// Producer-published real source duration and an undrainable flush indication.
 #[derive(Default)]
@@ -20,22 +21,54 @@ pub(super) struct SegmentProgress {
     pub(super) budget: AtomicU64,
     pub(super) undrainable: AtomicBool,
 }
+/// One read can deliver valid programme audio together with a stop reason.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefixState {
+    Complete,
+    Pending,
+    Failed,
+}
+
 impl SegmentConsumer {
     pub(super) fn finished(&self, completed: bool) -> bool {
         // Observe end before duration: final writes cannot appear after this fence.
         let ended = self.ring.signals().ended() || completed;
         ended && self.consumed >= self.progress.budget.load(Ordering::Acquire)
     }
-    pub(super) fn render_sample(&mut self) -> Result<Option<f32>, RingError> {
-        if self.consumed >= self.progress.budget.load(Ordering::Acquire) {
-            return Ok(None);
+    pub(super) fn render_prefix(&mut self, output: &mut [f32]) -> (usize, PrefixState) {
+        // A failed converter can return an audible prefix. Preserve it once,
+        // then surface the terminal error even if retirement was backpressured.
+        if self.read_failed {
+            return (0, PrefixState::Failed);
         }
-        let sample = self.ring.render_sample()?;
-        self.consumed += u64::from(sample.is_some());
-        if sample.is_none() && self.progress.undrainable.load(Ordering::Acquire) {
-            Err(RingError)
+        // Own only the published duration; resampler padding must never be audible.
+        let budget = self.progress.budget.load(Ordering::Acquire);
+        let count = budget
+            .saturating_sub(self.consumed)
+            .min(output.len() as u64) as usize;
+        if count == 0 {
+            return (0, PrefixState::Pending);
+        }
+        let (made, failed) = self.ring.render_media_prefix(&mut output[..count]);
+        self.consumed += made as u64;
+        let stalled = made < count && self.progress.undrainable.load(Ordering::Acquire);
+        self.read_failed = failed || stalled;
+        let state = if self.read_failed {
+            PrefixState::Failed
+        } else if made < count {
+            PrefixState::Pending
         } else {
-            Ok(sample)
+            PrefixState::Complete
+        };
+        (made, state)
+    }
+
+    pub(super) fn render_sample(&mut self) -> Result<Option<f32>, RingError> {
+        let mut sample = [0.0];
+        match self.render_prefix(&mut sample) {
+            (_, PrefixState::Failed) => Err(RingError),
+            (0, _) => Ok(None),
+            _ => Ok(Some(sample[0])),
         }
     }
 }
