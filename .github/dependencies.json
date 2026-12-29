@@ -50,7 +50,7 @@
   },
   {
     "repository": "rate_adjusting_pcm_ring",
-    "sha": "3ac6203ed5c04748be4fb5896035ca80da5011a5",
+    "sha": "a38aedcee8b557f90d3759087600398a1cb072c4",
     "packages": ["librate-adjusting-pcm-ring3", "librate-adjusting-pcm-ring3-dev"]
   },
   {
