@@ -672,13 +672,6 @@ impl InboundProducer {
         };
         (code == 0).then_some(accepted as usize).ok_or(RingError)
     }
-    /// A fresh receive ring cannot start consuming until real PCM is published.
-    /// A leading discontinuity must leave room for that first sample, including
-    /// after a graph redirect or several consecutive short loss reports.
-    pub(super) fn can_stage_peer_gap(&self, frames: u64) -> bool {
-        let written = self.0.writer_frame.load(Ordering::Relaxed);
-        self.signals().pcm_epoch() != 0 || frames < self.0.capacity_samples.saturating_sub(written)
-    }
     /// Publish at most one bounded block of counted missing source samples.
     pub fn gap(&mut self, samples: u64) -> Result<u64, RingError> {
         let offered = self.0.producer_prefix(samples);
