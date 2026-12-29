@@ -2832,3 +2832,51 @@ pub(crate) fn chunked_reader() -> (InboundConsumer, &'static std::sync::atomic::
     .unwrap();
     (consumer, &READ)
 }
+
+#[test]
+fn late_pcm_cancels_startup_drain_and_protects_the_recovery_reserve() {
+    let (mut writer, mut reader) = InboundRing::open(48000, InboundPolicy::Peer).unwrap();
+    let mut audio = [0.0; 960];
+    let mut remaining = reader.observe().unwrap().capacity_samples;
+    while remaining != 0 {
+        let offered = remaining.min(4096);
+        assert_eq!(writer.gap(offered), Ok(offered));
+        remaining -= offered;
+    }
+    assert_eq!(writer.gap(1), Ok(0));
+    assert_eq!(PeerInput::render(&mut reader, &mut audio), Some(0));
+    assert_eq!(reader.clock_idle_loss(&mut audio[..7]), Ok(0));
+
+    // The controller chose silence before publication. The producer publishes
+    // live PCM before that silent turn enters the reader. Leave it queued.
+    assert_eq!(writer.write(&[0.25; 160]), Ok(160));
+    let queued = reader.observe().unwrap().available_samples;
+    PeerInput::silence(&mut reader, &mut audio);
+    assert_eq!(reader.observe().unwrap().available_samples, queued);
+
+    // The normal availability clock owns the entire reserve after a fence.
+    writer.signals().prepare_asl_receive_fence();
+    writer.signals().set_asl_receive_fenced(true);
+    assert_eq!(reader.clock_idle_loss(&mut audio), Ok(0));
+    assert_eq!(reader.observe().unwrap().available_samples, queued);
+}
+
+#[test]
+fn idle_loss_recovery_cannot_borrow_from_the_target_reserve() {
+    let (mut writer, mut reader) = InboundRing::open(48000, InboundPolicy::Peer).unwrap();
+    let mut audio = [0.0; 960];
+    assert_eq!(writer.write(&[0.25; 960]), Ok(960));
+    for _ in 0..6 {
+        reader.render(&mut audio).unwrap();
+    }
+    let state = reader.observe().unwrap();
+    assert!(state.consecutive_shortfall_samples >= 2880);
+    assert!(state.available_samples <= state.target_samples);
+    assert_eq!(reader.clock_idle_loss(&mut audio), Ok(0));
+    let after = reader.observe().unwrap();
+    assert_eq!(after.available_samples, state.available_samples);
+    assert_eq!(
+        after.consecutive_shortfall_samples,
+        state.consecutive_shortfall_samples
+    );
+}
