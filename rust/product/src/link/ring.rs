@@ -106,6 +106,8 @@ struct Shared {
     // Only the serial producer advances the native accepted source timeline.
     writer_frame: AtomicU64,
     leading_gap_full: AtomicBool,
+    // One producer pressure report permits at most one bounded silent recovery step.
+    stalled_gap: AtomicBool,
     writer_generation: AtomicU64,
     first_frame: AtomicU64,
     first_generation: AtomicU64,
@@ -132,7 +134,8 @@ impl Drop for Shared {
 /// Ring constructor assigning exactly one owner to each endpoint.
 pub struct InboundRing;
 /// Unique network producer; its owner serializes every publish operation.
-pub struct InboundProducer(Arc<Shared>, Box<[f32]>);
+// The private final field counts the accepted loss suffix since last PCM.
+pub struct InboundProducer(Arc<Shared>, Box<[f32]>, u64);
 /// Unique native 48 kHz consumer, independent of producer progress.
 pub struct InboundConsumer(Arc<Shared>, Option<Box<MarkerReader>>, PeakGuard);
 
@@ -399,6 +402,7 @@ impl InboundRing {
                 local_playout_epoch: AtomicU64::new(0),
                 writer_frame: AtomicU64::new(0),
                 leading_gap_full: AtomicBool::new(false),
+                stalled_gap: AtomicBool::new(false),
                 writer_generation: AtomicU64::new(0),
                 first_frame: AtomicU64::new(0),
                 first_generation: AtomicU64::new(0),
@@ -412,7 +416,7 @@ impl InboundRing {
             });
             let scratch = vec![0.0; config.max_producer_samples as usize].into_boxed_slice();
             Ok((
-                InboundProducer(shared.clone(), scratch),
+                InboundProducer(shared.clone(), scratch, 0),
                 InboundConsumer(shared, None, PeakGuard::new(config.output_rate_hz)),
             ))
         }
@@ -528,6 +532,8 @@ impl InboundProducer {
         if code == 0 && accepted <= offered {
             if accepted != 0 {
                 self.0.finite.store(0, Ordering::Release);
+                self.2 = 0;
+                self.0.stalled_gap.store(false, Ordering::Release);
                 self.0.signals.publish_pcm();
             }
             Ok(accepted as usize)
@@ -654,6 +660,8 @@ impl InboundProducer {
         }
         if accepted != 0 {
             self.0.finite.store(0, Ordering::Release);
+            self.2 = 0;
+            self.0.stalled_gap.store(false, Ordering::Release);
             self.0.signals.publish_pcm();
         }
         Ok(accepted as usize)
@@ -686,6 +694,7 @@ impl InboundProducer {
         if code == 0 && accepted <= offered {
             if accepted != 0 {
                 let start = self.0.writer_frame.fetch_add(accepted, Ordering::Relaxed);
+                self.2 = self.2.saturating_add(accepted);
                 if start.saturating_add(accepted) >= self.0.capacity_samples
                     && matches!(self.0.policy, InboundPolicy::Peer | InboundPolicy::Echo)
                     && self.signals().pcm_epoch() == 0
@@ -693,6 +702,14 @@ impl InboundProducer {
                     self.0.leading_gap_full.store(true, Ordering::Release);
                 }
                 self.0.finite.store(0, Ordering::Release);
+            }
+            // Only a refused loss suffix behind a complete FIFO of loss is
+            // evidence of pressure. An ordinary packet gap keeps its exact duration.
+            if accepted < offered
+                && self.2 >= self.0.capacity_samples
+                && matches!(self.0.policy, InboundPolicy::Peer)
+            {
+                self.0.stalled_gap.store(true, Ordering::Release);
             }
             Ok(accepted)
         } else {
@@ -800,7 +817,12 @@ impl PeerInput for InboundConsumer {
         (token != 0).then(|| self.0.finish_status(token) == Ok(FinishState::Pending))
     }
     fn render(&mut self, output: &mut [f32]) -> Option<usize> {
-        InboundConsumer::render(self, output).ok()
+        let real = InboundConsumer::render(self, output).ok()?;
+        if real == 0 && self.0.stalled_gap.load(Ordering::Acquire) {
+            self.0.stalled_gap.store(false, Ordering::Relaxed);
+            return self.clock_idle_loss(output).ok();
+        }
+        Some(real)
     }
 
     fn render_admitted_tail(&mut self, output: &mut [f32]) -> Option<usize> {
@@ -811,6 +833,28 @@ impl PeerInput for InboundConsumer {
     }
 }
 impl InboundConsumer {
+    // A saturated run of counted loss can delay the next decoded packet
+    // past its deadline, generating another gap at exactly the drain rate.
+    // Recover reserve only between audible bursts, past the 60 ms PLC tail.
+    // Advance the native source clock (including ordered gap counters and
+    // lookahead) by at most 1/8 callback, capped at 2.5 ms per full report.
+    fn clock_idle_loss(&mut self, output: &mut [f32]) -> Result<usize, RingError> {
+        let count = (output.len() / 8).min(120);
+        if count == 0 || self.epoch() != 0 || self.signals().pcm_epoch() == 0 {
+            return Ok(0);
+        }
+        let state = self.observe()?;
+        if state.consecutive_shortfall_samples < 2880
+            || state.available_samples <= state.target_samples
+        {
+            return Ok(0);
+        }
+        // The output block so far contains only expired concealment. Retain
+        // the complete prefix (including its real count) even if publication
+        // raced this advisory pressure signal. Never drop successor PCM.
+        self.render(&mut output[..count])
+    }
+
     /// Install a matched pair before either ring direction is published.
     pub(crate) fn install_native_ingress(&self, has_dsp: bool) -> NativeIngressWriter {
         let (writer, readers) = NativeIngressWriter::new(has_dsp);

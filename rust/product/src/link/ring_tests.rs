@@ -2663,3 +2663,71 @@ pub(crate) fn failed_peer_finish_endpoints(
         InboundRing::from_descriptor(48000, InboundPolicy::Peer, Box::leak(Box::new(api))).unwrap()
     }
 }
+
+#[test]
+fn saturated_counted_loss_releases_live_link_without_a_new_key() {
+    for rate in [8000, 48000] {
+        let (mut producer, mut reader) = InboundRing::open(rate, InboundPolicy::Peer).unwrap();
+        let packet = u64::from(rate / 50);
+        let pcm = vec![0.25; packet as usize];
+        // A negative pre-stall marker cannot satisfy the positive recovery check.
+        let before = vec![-0.25; pcm.len()];
+        let mut block = [0.; 960];
+        for _ in 0..14 {
+            assert_eq!(producer.write(&before).unwrap(), before.len());
+        }
+        assert!(PeerInput::render(&mut reader, &mut block).unwrap() > 0);
+        // A playback interruption leaves a full queue followed by a loss span.
+        // The gateway holds the successor for 200 ms. Every time it expires,
+        // the new source position includes ALL the intervening 20 ms frames.
+        let mut debt = reader.observe().unwrap().capacity_samples + 2 * packet;
+        let mut queued_age = 0;
+        let mut expired = 0;
+        let mut next = 0;
+        let mut played = 0;
+        let mut delivered = 0;
+        let mut consecutive_live = 0;
+        for _ in 0..200 {
+            while debt != 0 {
+                let chunk = debt.min(4096);
+                let accepted = producer.gap(chunk).unwrap();
+                debt -= accepted;
+                if accepted < chunk {
+                    break;
+                }
+            }
+            if debt == 0 {
+                let prefix = producer.write(&pcm[next..]).unwrap();
+                next += prefix;
+                delivered += prefix;
+                if next == pcm.len() {
+                    next = 0;
+                    queued_age = 0;
+                }
+            }
+            let real = PeerInput::render(&mut reader, &mut block).unwrap();
+            played += real;
+            if real == 960 && block[192..].iter().all(|sample| *sample > 0.1) {
+                consecutive_live += 1;
+                if consecutive_live == 10 {
+                    break;
+                }
+            } else {
+                consecutive_live = 0;
+            }
+            if debt != 0 {
+                queued_age += 1;
+                if queued_age == 10 {
+                    expired += 1;
+                    queued_age = 0;
+                    debt += 10 * packet;
+                }
+            }
+        }
+        assert!(expired > 0, "deadline pressure missing at {rate} Hz");
+        assert!(delivered >= pcm.len() * 10);
+        assert!(played >= 9600, "no live output at {rate} Hz");
+        assert_eq!(consecutive_live, 10, "loss debt did not clear at {rate} Hz");
+        assert!(!producer.signals().radio_keyed());
+    }
+}
