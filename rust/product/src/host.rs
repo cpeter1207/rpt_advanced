@@ -2633,8 +2633,7 @@ impl Host {
                     }
                     if control.awaiting_local {
                         if let Some(update) = control.local_update.take() {
-                            control.local_update =
-                                worker.update_local_ring(generation, update).err();
+                            control.local_update = worker.update_local_ring(generation, update);
                         }
                         control.awaiting_local = !worker.local_ring_applied(generation);
                     }

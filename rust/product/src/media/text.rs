@@ -643,6 +643,7 @@ fn relay(
         ring,
         progress,
         consumed: 0,
+        read_failed: false,
     };
     let ready = ReadyText {
         origin: Arc::clone(&job.origin.identity),

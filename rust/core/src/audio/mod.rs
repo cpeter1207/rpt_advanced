@@ -5,6 +5,7 @@ mod headroom;
 mod link_queue;
 mod morse;
 mod playback;
+mod read_ahead;
 mod tone;
 
 pub use dtmf::{DtmfDetector, DtmfError, DtmfGenerator};

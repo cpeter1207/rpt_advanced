@@ -4589,3 +4589,52 @@ fn operator_activity_selects_timed_tone_keyed_silence_or_no_transmit() {
         assert!(response_audio.iter().any(|sample| sample.abs() > 0.1));
     }
 }
+
+#[test]
+fn station_id_reads_one_frame_then_refills_only_the_missing_audio_during_link_traffic() {
+    use crate::audio::{PcmRead, PcmStreamReader};
+    use std::sync::atomic::AtomicUsize;
+
+    struct StationId(Arc<AtomicUsize>);
+    impl PcmStreamReader for StationId {
+        fn select_morse_fallback(&mut self) -> crate::audio::MorseSwitch {
+            crate::audio::MorseSwitch::Selected
+        }
+
+        fn render(&mut self, output: &mut [f32]) -> PcmRead {
+            let (expected, count) = match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 => (960, 960),
+                1 => (960, 100),
+                2 => (860, 860),
+                _ => panic!("unexpected ID read"),
+            };
+            assert_eq!(output.len(), expected);
+            output[..count].fill(0.25);
+            PcmRead::Samples(count)
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let id = Identifier {
+        media: PreparedMedia::new_stream(Box::new(StationId(Arc::clone(&calls)))).unwrap(),
+        interval_ms: 100_000,
+        priority: 1,
+        first_key_only: false,
+        regardless_of_activity: true,
+        polite_maximum_wait_ms: Some(20),
+    };
+    let (mut node, _) = NodeController::new(
+        ControllerSettings::default(),
+        vec![id],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    node.now = 4_800_000 + 960;
+    for reads in [1, 3] {
+        let mut output = [0.0; 960];
+        assert!(node.process_audio(false, true, &[0.125; 960], &mut output));
+        assert_eq!(calls.load(Ordering::Relaxed), reads);
+        assert!(output.iter().all(|sample| *sample > 0.125));
+    }
+}

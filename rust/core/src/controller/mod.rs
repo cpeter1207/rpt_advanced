@@ -873,7 +873,7 @@ impl NodeController {
                 receiving,
                 linked,
                 source_activity,
-                Some(audio[offset]),
+                Some(&audio[offset..]),
                 link_audio.get(offset).copied().unwrap_or(0.0),
                 parrot_sample,
             );
@@ -1149,7 +1149,7 @@ impl NodeController {
         receiving: bool,
         linked: bool,
         source_activity: bool,
-        input: Option<f32>,
+        input: Option<&[f32]>,
         link_sample: f32,
         parrot_output: Option<ProgramSample<'_>>,
     ) -> (f32, TransmitClass, bool) {
@@ -1519,9 +1519,14 @@ impl NodeController {
                 peer_ready
             } else {
                 local_playback_allowed
-            }) && input.is_some()
+            }) && let Some(block) = input
             {
-                made = playback.render(interrupt, &mut telemetry_sample);
+                // Operator messages can carry per-sample cancellation and read receipts.
+                let window = match rendered_source {
+                    Some(Source::Status) => 1,
+                    _ => block.len(),
+                };
+                made = playback.render_window(interrupt, &mut telemetry_sample, window);
             } else {
                 playback.defer(interrupt);
             }
@@ -1666,7 +1671,7 @@ impl NodeController {
             self.telemetry.gain
         };
         let local = if self.repeats_local() && receiving && self.traffic_keyed && !suppress_repeat {
-            input.unwrap_or(0.0)
+            input.map_or(0.0, |samples| samples[0])
         } else {
             0.0
         };

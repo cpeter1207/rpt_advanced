@@ -1,5 +1,6 @@
 //! Nonblocking playback from producer-owned native PCM streams.
 
+use super::read_ahead::ReadAhead;
 use super::{AudioSource, MorseSwitch, PcmRead, PcmStreamReader};
 
 /// Result of one playback attempt; only success satisfies recurring-message deadlines.
@@ -17,6 +18,7 @@ pub enum PlaybackOutcome {
 
 /// One scheduled item consumed only from the telemetry producer's PCM ring.
 pub struct Playback {
+    frame: ReadAhead,
     stream: Option<Box<dyn PcmStreamReader>>,
     stream_started: bool,
     morse: Option<MorseSwitch>,
@@ -29,6 +31,7 @@ impl Playback {
     /// Construct playback from a nonblocking producer-backed PCM stream.
     pub fn new_stream(stream: Box<dyn PcmStreamReader>) -> Self {
         Self {
+            frame: ReadAhead::new(),
             stream: Some(stream),
             stream_started: false,
             morse: None,
@@ -40,6 +43,17 @@ impl Playback {
 
     /// Read available PCM, returning only samples actually produced.
     pub fn render(&mut self, receiving: bool, output: &mut [f32]) -> usize {
+        self.render_window(receiving, output, output.len())
+    }
+
+    /// Keep admission, mixing and completion on the station sample clock while
+    /// letting the producer supply up to the remaining callback in one read.
+    pub(crate) fn render_window(
+        &mut self,
+        receiving: bool,
+        output: &mut [f32],
+        remaining: usize,
+    ) -> usize {
         if self.is_finished() {
             return 0;
         }
@@ -51,6 +65,7 @@ impl Playback {
             self.stream_started = true;
         }
         if receiving && self.morse.is_none() {
+            self.frame.clear();
             self.morse = Some(MorseSwitch::Pending);
         }
         if self.morse == Some(MorseSwitch::Pending) {
@@ -76,11 +91,9 @@ impl Playback {
         if output.is_empty() {
             return 0;
         }
-        match self
-            .stream
-            .as_mut()
-            .map_or(PcmRead::Finished, |stream| stream.render(output))
-        {
+        match self.stream.as_mut().map_or(PcmRead::Finished, |stream| {
+            self.frame.read(stream.as_mut(), output, remaining)
+        }) {
             PcmRead::Samples(count) => {
                 self.output_started |= count != 0;
                 self.waiting_for_stream = false;
@@ -110,6 +123,7 @@ impl Playback {
 
     /// Restart a producer-backed item without allocating on the audio path.
     pub fn restart(&mut self, receiving: bool) {
+        self.frame.clear();
         self.outcome = PlaybackOutcome::Active;
         self.waiting_for_stream = false;
         self.output_started = false;
@@ -121,6 +135,7 @@ impl Playback {
     }
 
     fn finish(&mut self, outcome: PlaybackOutcome) {
+        self.frame.clear();
         if let Some(stream) = &mut self.stream {
             stream.cancel();
         }
@@ -135,6 +150,7 @@ impl Playback {
 
     /// Restart a preempted, already-admitted item with the same values and Morse latch.
     pub(crate) fn rewind(&mut self) {
+        self.frame.clear();
         self.stream
             .as_mut()
             .expect("admitted playback retains its stream until retirement")
@@ -166,6 +182,7 @@ impl Playback {
 
     /// Return the reader for retirement by its non-audio owner.
     pub fn take_stream(&mut self) -> Option<Box<dyn PcmStreamReader>> {
+        self.frame.clear();
         self.outcome = PlaybackOutcome::Cancelled;
         self.stream_started = false;
         self.stream.take()

@@ -2326,7 +2326,7 @@ fn local_ring_reload_retains_update_until_worker_can_accept_it() {
                 .as_mut()
                 .unwrap()
                 .update_local_ring(initial, LocalRingUpdate::prepare(0).unwrap())
-                .is_ok()
+                .is_none()
         );
     }
     host.fixture_reload(

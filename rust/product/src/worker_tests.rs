@@ -1314,12 +1314,12 @@ fn reload_local_ring_waits_for_both_owners_and_discards_previous_audio() {
         assert!(
             worker
                 .update_local_ring(generation, LocalRingUpdate::prepare(20).unwrap())
-                .is_ok()
+                .is_none()
         );
         assert!(
             worker
                 .update_local_ring(generation, LocalRingUpdate::prepare(30).unwrap())
-                .is_err()
+                .is_some()
         );
         if receive_first {
             assert_eq!(rx(&worker, true, &mut [0.5; 8]), 0);
@@ -1378,7 +1378,7 @@ fn local_ring_update_retries_when_either_endpoint_queue_is_full() {
         assert!(
             worker
                 .update_local_ring(2, LocalRingUpdate::prepare(20).unwrap())
-                .is_err()
+                .is_some()
         );
         assert!(worker.pending_update.is_none());
         drop(worker.stop());
@@ -1866,7 +1866,7 @@ fn same_generation_ring_replacement_requires_new_endpoint_acknowledgments() {
         assert!(
             worker
                 .update_local_ring(generation, LocalRingUpdate::prepare(0).unwrap())
-                .is_ok()
+                .is_none()
         );
         assert!(
             !worker.local_ring_applied(generation),

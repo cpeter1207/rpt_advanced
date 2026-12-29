@@ -2242,6 +2242,7 @@ pub(crate) fn sample_then_fail_consumer() -> InboundConsumer {
         SAMPLE_THEN_FAIL.store(0, std::sync::atomic::Ordering::Relaxed);
         let mut api = *ffi::rpcr3_descriptor();
         api.ring_consumer_render_sample = Some(sample_then_fail_render);
+        api.ring_consumer_render_prefix = Some(prefix_then_fail);
         InboundRing::from_descriptor(48000, InboundPolicy::Media, Box::leak(Box::new(api)))
             .unwrap()
             .1
@@ -2253,6 +2254,7 @@ pub(crate) fn failed_sample_consumer() -> InboundConsumer {
     unsafe {
         let mut api = *ffi::rpcr3_descriptor();
         api.ring_consumer_render_sample = Some(failed_render_sample);
+        api.ring_consumer_render_prefix = Some(reject_prefix);
         InboundRing::from_descriptor(48000, InboundPolicy::Media, Box::leak(Box::new(api)))
             .unwrap()
             .1
@@ -2286,6 +2288,7 @@ fn sample_render_reports_shared_ring_failure() {
     unsafe {
         let mut api = *ffi::rpcr3_descriptor();
         api.ring_consumer_render_sample = Some(failed_render_sample);
+        api.ring_consumer_render_prefix = Some(reject_prefix);
         let (_, mut consumer) =
             InboundRing::from_descriptor(48000, InboundPolicy::Peer, Box::leak(Box::new(api)))
                 .unwrap();
@@ -2662,4 +2665,227 @@ pub(crate) fn failed_peer_finish_endpoints(
         }
         InboundRing::from_descriptor(48000, InboundPolicy::Peer, Box::leak(Box::new(api))).unwrap()
     }
+}
+
+#[test]
+fn saturated_counted_loss_releases_live_link_without_a_new_key() {
+    for rate in [8000, 48000] {
+        let (mut producer, mut reader) = InboundRing::open(rate, InboundPolicy::Peer).unwrap();
+        let packet = u64::from(rate / 50);
+        let pcm = vec![0.25; packet as usize];
+        // A negative pre-stall marker cannot satisfy the positive recovery check.
+        let before = vec![-0.25; pcm.len()];
+        let mut block = [0.; 960];
+        for _ in 0..14 {
+            assert_eq!(producer.write(&before).unwrap(), before.len());
+        }
+        assert!(PeerInput::render(&mut reader, &mut block).unwrap() > 0);
+        // A playback interruption leaves a full queue followed by a loss span.
+        // The gateway holds the successor for 200 ms. Every time it expires,
+        // the new source position includes ALL the intervening 20 ms frames.
+        let mut debt = reader.observe().unwrap().capacity_samples + 2 * packet;
+        let mut queued_age = 0;
+        let mut expired = 0;
+        let mut next = 0;
+        let mut played = 0;
+        let mut delivered = 0;
+        let mut consecutive_live = 0;
+        for _ in 0..200 {
+            while debt != 0 {
+                let chunk = debt.min(4096);
+                let accepted = producer.gap(chunk).unwrap();
+                debt -= accepted;
+                if accepted < chunk {
+                    break;
+                }
+            }
+            if debt == 0 {
+                let prefix = producer.write(&pcm[next..]).unwrap();
+                next += prefix;
+                delivered += prefix;
+                if next == pcm.len() {
+                    next = 0;
+                    queued_age = 0;
+                }
+            }
+            let real = PeerInput::render(&mut reader, &mut block).unwrap();
+            played += real;
+            if real == 960 && block[192..].iter().all(|sample| *sample > 0.1) {
+                consecutive_live += 1;
+                if consecutive_live == 10 {
+                    break;
+                }
+            } else {
+                consecutive_live = 0;
+            }
+            if debt != 0 {
+                queued_age += 1;
+                if queued_age == 10 {
+                    expired += 1;
+                    queued_age = 0;
+                    debt += 10 * packet;
+                }
+            }
+        }
+        assert!(expired > 0, "deadline pressure missing at {rate} Hz");
+        assert!(delivered >= pcm.len() * 10);
+        assert!(played >= 9600, "no live output at {rate} Hz");
+        assert_eq!(consecutive_live, 10, "loss debt did not clear at {rate} Hz");
+        assert!(!producer.signals().radio_keyed());
+    }
+}
+
+unsafe extern "C" fn prefix_then_fail(
+    _: *mut ffi::rpcr3_ring,
+    output: *mut f32,
+    _: u64,
+    count: *mut u64,
+) -> i32 {
+    // SAFETY: failure fixture owns one positive read and its count destination.
+    unsafe {
+        *output = 0.25 / RING_HEADROOM;
+        *count = 1;
+    }
+    -1
+}
+
+unsafe extern "C" fn reject_prefix(
+    _: *mut ffi::rpcr3_ring,
+    _: *mut f32,
+    _: u64,
+    _: *mut u64,
+) -> i32 {
+    -1
+}
+
+#[test]
+fn older_timed_provider_preserves_receiver_capabilities_but_cannot_play_finite_blocks() {
+    unsafe extern "C" fn overreport(
+        _: *mut ffi::rpcr3_ring,
+        _: *mut f32,
+        requested: u64,
+        written: *mut u64,
+    ) -> i32 {
+        // SAFETY: the caller has supplied a writable result slot.
+        unsafe { *written = requested + 1 };
+        0
+    }
+
+    // SAFETY: all untouched operations are the original process-lifetime callbacks.
+    unsafe {
+        let mut api = *ffi::rpcr3_descriptor();
+        api.struct_size =
+            std::mem::offset_of!(ffi::rpcr3_descriptor, ring_consumer_render_prefix) as u32;
+        let table = Box::leak(Box::new(api));
+        let copy = checked_descriptor(table).unwrap();
+        assert!(copy.ring_consumer_render_sample_timed.is_some());
+        assert!(copy.ring_consumer_render_prefix.is_none());
+        assert!(InboundRing::from_descriptor(48000, InboundPolicy::Media, table).is_err());
+        api.struct_size = std::mem::size_of_val(&api) as u32;
+        api.ring_consumer_render_prefix = Some(overreport);
+        let table = Box::leak(Box::new(api));
+        let (_, mut reader) =
+            InboundRing::from_descriptor(48000, InboundPolicy::Media, table).unwrap();
+        assert_eq!(reader.render_media_prefix(&mut [0.0; 1]), (0, true));
+    }
+}
+
+pub(crate) fn chunked_reader() -> (InboundConsumer, &'static std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::AtomicUsize;
+
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn chunks(
+        _: *mut ffi::rpcr3_ring,
+        output: *mut f32,
+        requested: u64,
+        written: *mut u64,
+    ) -> i32 {
+        let index = READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (expected, count, value) = match index {
+            0 => (960, 960, 0.1),
+            1 => (960, 81, 0.2),
+            2 => (879, 479, 0.3),
+            3 => (400, 400, 0.4),
+            4 => (19, 5, 0.5),
+            5 => (14, 0, 0.0),
+            _ => (14, 14, 0.6),
+        };
+        if requested != expected {
+            return -1;
+        }
+        // SAFETY: the callback is supplied the requested writable slice and count slot.
+        unsafe {
+            let block = std::slice::from_raw_parts_mut(output, count);
+            block.fill(value / crate::link::ring::RING_HEADROOM);
+            *written = count as u64;
+        }
+        0
+    }
+
+    // SAFETY: the immutable table is copied for this reader alone and retained for its lifetime.
+    let mut api = unsafe { *ffi::rpcr3_descriptor() };
+    api.ring_consumer_render_prefix = Some(chunks);
+    // SAFETY: the supplied descriptor and native callbacks remain live for the whole test.
+    let (_producer, consumer) = unsafe {
+        InboundRing::from_descriptor(48000, InboundPolicy::Media, Box::leak(Box::new(api)))
+    }
+    .unwrap();
+    (consumer, &READ)
+}
+
+#[test]
+fn late_pcm_cancels_startup_drain_and_protects_the_recovery_reserve() {
+    let (mut writer, mut reader) = InboundRing::open(48000, InboundPolicy::Peer).unwrap();
+    let mut audio = [0.0; 960];
+    let mut remaining = reader.observe().unwrap().capacity_samples;
+    while remaining != 0 {
+        let offered = remaining.min(4096);
+        assert_eq!(writer.gap(offered), Ok(offered));
+        remaining -= offered;
+    }
+    assert_eq!(writer.gap(1), Ok(0));
+    // The provider may count initial filter history as real. Admission still
+    // requires an actual producer publication before draining any extra PCM.
+    assert_eq!(writer.signals().pcm_epoch(), 0);
+    assert_eq!(reader.clock_idle_loss(&mut audio), Ok(0));
+    reader.render(&mut audio).unwrap();
+    assert_eq!(reader.clock_idle_loss(&mut audio[..7]), Ok(0));
+
+    // The controller chose silence before publication. The producer publishes
+    // live PCM before that silent turn enters the reader. Leave it queued.
+    assert_eq!(writer.write(&[0.25; 160]), Ok(160));
+    let queued = reader.observe().unwrap().available_samples;
+    PeerInput::silence(&mut reader, &mut audio);
+    assert_eq!(reader.observe().unwrap().available_samples, queued);
+
+    // The normal availability clock owns the entire reserve after a fence.
+    writer.signals().prepare_asl_receive_fence();
+    writer.signals().set_asl_receive_fenced(true);
+    assert_eq!(reader.clock_idle_loss(&mut audio), Ok(0));
+    assert_eq!(reader.observe().unwrap().available_samples, queued);
+}
+
+#[test]
+fn idle_loss_recovery_cannot_borrow_from_the_target_reserve() {
+    let (mut writer, mut reader) = InboundRing::open(48000, InboundPolicy::Peer).unwrap();
+    let mut audio = [0.0; 960];
+    // Cross the priming threshold before simulating the missing packets.
+    for _ in 0..6 {
+        assert_eq!(writer.write(&[0.25; 960]), Ok(960));
+    }
+    assert_eq!(writer.gap(4096), Ok(4096));
+    assert_eq!(writer.gap(4096), Ok(4096));
+    for _ in 0..12 {
+        reader.render(&mut audio).unwrap();
+    }
+    let state = reader.observe().unwrap();
+    assert!(state.consecutive_shortfall_samples >= 2880);
+    assert!(state.available_samples <= state.target_samples);
+    assert_eq!(reader.clock_idle_loss(&mut audio), Ok(0));
+    let after = reader.observe().unwrap();
+    assert_eq!(after.available_samples, state.available_samples);
+    assert_eq!(
+        after.consecutive_shortfall_samples,
+        state.consecutive_shortfall_samples
+    );
 }

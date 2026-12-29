@@ -488,7 +488,7 @@ fn old_tx_render_is_cancelled_after_rx_adopts_and_cancels_a_new_handoff() {
         assert!(
             worker
                 .update_local_ring(generation, LocalRingUpdate::prepare(160).unwrap())
-                .is_ok()
+                .is_none()
         );
         let next = metadata(clock, 960, true, true, 1, Some(clock + 959), 1);
         assert_eq!(deliver(worker, &next, &mut [0.125; 960]), 0);

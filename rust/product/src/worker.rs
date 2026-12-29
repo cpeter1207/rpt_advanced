@@ -1640,18 +1640,20 @@ impl RadioWorker {
     }
 
     /// Publish a prepared pair without changing the stream or fixed callback registrations.
+    /// Return an unpublished pair to control for retry without allocating or cloning it.
+    #[must_use = "keep a deferred ring pair until both queues can accept it"]
     pub(crate) fn update_local_ring(
         &mut self,
         generation: u64,
         update: LocalRingUpdate,
-    ) -> Result<(), LocalRingUpdate> {
+    ) -> Option<LocalRingUpdate> {
         self.receive_updates.reclaim();
         self.transmit_updates.reclaim();
         if self.pending_update.is_some()
             || self.receive_updates.ready.slots() == 0
             || self.transmit_updates.ready.slots() == 0
         {
-            return Err(update);
+            return Some(update);
         }
         self.receive_updates.adopted.store(0, Ordering::Release);
         self.transmit_updates.adopted.store(0, Ordering::Release);
@@ -1674,7 +1676,7 @@ impl RadioWorker {
                 .push((generation, update.transmit))
                 .is_ok()
         );
-        Ok(())
+        None
     }
 
     /// Reclaim returned endpoints on control and report when both owners acknowledge the pair.
