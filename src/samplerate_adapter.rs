@@ -230,7 +230,7 @@ impl Drop for Converter {
 #[link(name = "rptadv_samplerate_adapter")]
 unsafe extern "C" {
     /// Return the process-lifetime descriptor from the selected dynamic adapter.
-    fn rptadv_samplerate_adapter_descriptor() -> *const AdapterDescriptor;
+    pub(crate) fn rptadv_samplerate_adapter_descriptor() -> *const AdapterDescriptor;
 }
 
 /// Resolve the mandatory dynamic sample-rate adapter during ring creation.
