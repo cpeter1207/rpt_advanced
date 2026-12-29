@@ -2844,7 +2844,11 @@ fn late_pcm_cancels_startup_drain_and_protects_the_recovery_reserve() {
         remaining -= offered;
     }
     assert_eq!(writer.gap(1), Ok(0));
-    assert_eq!(PeerInput::render(&mut reader, &mut audio), Some(0));
+    // The provider may count initial filter history as real. Admission still
+    // requires an actual producer publication before draining any extra PCM.
+    assert_eq!(writer.signals().pcm_epoch(), 0);
+    assert_eq!(reader.clock_idle_loss(&mut audio), Ok(0));
+    reader.render(&mut audio).unwrap();
     assert_eq!(reader.clock_idle_loss(&mut audio[..7]), Ok(0));
 
     // The controller chose silence before publication. The producer publishes
@@ -2865,8 +2869,13 @@ fn late_pcm_cancels_startup_drain_and_protects_the_recovery_reserve() {
 fn idle_loss_recovery_cannot_borrow_from_the_target_reserve() {
     let (mut writer, mut reader) = InboundRing::open(48000, InboundPolicy::Peer).unwrap();
     let mut audio = [0.0; 960];
-    assert_eq!(writer.write(&[0.25; 960]), Ok(960));
+    // Cross the priming threshold before simulating the missing packets.
     for _ in 0..6 {
+        assert_eq!(writer.write(&[0.25; 960]), Ok(960));
+    }
+    assert_eq!(writer.gap(4096), Ok(4096));
+    assert_eq!(writer.gap(4096), Ok(4096));
+    for _ in 0..12 {
         reader.render(&mut audio).unwrap();
     }
     let state = reader.observe().unwrap();
