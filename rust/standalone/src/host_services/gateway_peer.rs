@@ -44,6 +44,7 @@ impl Handle {
             scheduled: media.scheduled,
             text: media.text,
             queued: None,
+            recover_until: 0,
             last_radio_pcm: None,
             next: 0,
             event: None,
@@ -122,6 +123,7 @@ pub(super) struct Handle {
     scheduled: ScheduledSend,
     text: gateway_text::Peer,
     queued: Option<Queued>,
+    recover_until: u64,
     last_radio_pcm: Option<RadioPcm>,
     next: u64,
     event: Option<(u64, Notice)>,
@@ -202,7 +204,10 @@ impl Handle {
                 }
             }
             EventKind::Digit(digit) => self.event = Some((event.expires, Notice::Digit(digit))),
-            EventKind::RemoteKey(on) => self.event = Some((event.expires, Notice::Key(on))),
+            EventKind::RemoteKey(on) => {
+                self.recover_until = 0;
+                self.event = Some((event.expires, Notice::Key(on)));
+            }
             EventKind::DigitReceipt(_) => {
                 if self.pending_digit == Some((event.token, event.expires)) {
                     self.pending_digit = None;
@@ -311,22 +316,25 @@ impl Handle {
             unsafe { event(context, 1, text.as_ptr().cast(), text.len()) };
             return 0;
         }
-        let block = self
-            .queued
-            .take()
-            .filter(|block| now < block.source.expires);
-        if let Some(block) = block {
-            return unsafe {
-                Self::read_block(
-                    &mut self.next,
-                    &mut self.queued,
-                    &mut self.last_radio_pcm,
-                    event,
-                    context,
-                    block.source,
-                    &block.pcm[..block.count],
-                )
-            };
+        if let Some(block) = self.queued.take() {
+            if now >= block.source.expires {
+                // Retrying the preceding gap already outlived the audio it
+                // protected. Charging the elapsed interval again can keep
+                // every following block waiting behind expired silence.
+                self.recover_until = now.saturating_add(AGE);
+            } else {
+                return unsafe {
+                    Self::read_block(
+                        &mut self.next,
+                        &mut self.queued,
+                        &mut self.last_radio_pcm,
+                        event,
+                        context,
+                        block.source,
+                        &block.pcm[..block.count],
+                    )
+                };
+            }
         }
         let received = if self.text.radio_enabled() {
             self.audio.receive_with_origin(now)
@@ -335,6 +343,11 @@ impl Handle {
         };
         match received {
             Ok(Some(block)) => unsafe {
+                if now < self.recover_until {
+                    // Keep the original source identity and reject overlaps.
+                    self.next = self.next.max(block.position());
+                    self.recover_until = 0;
+                }
                 Self::read_block(
                     &mut self.next,
                     &mut self.queued,

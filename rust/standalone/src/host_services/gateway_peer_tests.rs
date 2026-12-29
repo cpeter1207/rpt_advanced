@@ -882,3 +882,43 @@ async fn native_provider_contract_gateway_rejects_fifo_errors_and_missing_timing
     }
     eprintln!("ACTUAL_NATIVE_GATEWAY_CONTRACT_FAILURES_REFUSED");
 }
+
+#[test]
+fn expired_gap_successor_resumes_at_live_pcm_once_without_replaying_silence() {
+    let mut f = QueueFixture::new();
+    let mut captured = Captured::default();
+    let context = ptr::from_mut(&mut captured).cast();
+    let now = f.sdk.now_ns();
+    assert!(f._ingress.publish(now, 160, now + AGE, &[0.75; 160]));
+    f.provider.turn(now).unwrap();
+    f.owner.turn(now).unwrap();
+    assert_eq!(unsafe { f.peer.read(receive, context) }, 0);
+    assert_eq!(captured.events, [(6, 160)]);
+
+    // Model a full ring that could not finish admitting the gap before
+    // its successor expired. An empty poll must preserve recovery.
+    let expiry = f.sdk.now_ns();
+    f.peer.queued.as_mut().unwrap().source.expires = expiry;
+    assert_eq!(unsafe { f.peer.read(receive, context) }, 0);
+    assert_eq!(captured.events, [(6, 160)]);
+    assert!(f.peer.last_radio_pcm().is_none());
+
+    let now = f.sdk.now_ns();
+    assert!(f._ingress.publish(now, 3200, now + AGE, &[0.25; 160]));
+    f.provider.turn(now).unwrap();
+    f.owner.turn(now).unwrap();
+    assert_eq!(unsafe { f.peer.read(receive, context) }, 0);
+    assert_eq!(captured.events, [(6, 160), (3, 160)]);
+    assert_eq!(captured.pcm, [0.25; 160]);
+    assert_eq!(f.peer.next, 3360);
+
+    // The next ordinary packet loss still has its exact source duration.
+    let now = f.sdk.now_ns();
+    assert!(f._ingress.publish(now, 3520, now + AGE, &[-0.25; 160]));
+    f.provider.turn(now).unwrap();
+    f.owner.turn(now).unwrap();
+    assert_eq!(unsafe { f.peer.read(receive, context) }, 0);
+    assert_eq!(unsafe { f.peer.read(receive, context) }, 0);
+    assert_eq!(captured.events, [(6, 160), (3, 160), (6, 160), (3, 160)]);
+    assert_eq!(captured.pcm[160..], [-0.25; 160]);
+}

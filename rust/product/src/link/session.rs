@@ -1678,7 +1678,7 @@ impl PeerSession {
                 }
                 PeerInput::Gap(samples) => {
                     meter.discontinuity();
-                    if radio_snapshot.is_some() {
+                    if radio_snapshot.is_some() || !inbound.can_stage_peer_gap(samples as u64) {
                         return;
                     }
                     let chunk = samples.min(MAX_PEER_INPUT_SAMPLES) as u64;
