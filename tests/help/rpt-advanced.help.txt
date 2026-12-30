@@ -1,0 +1,4 @@
+Usage: rpt-advanced --check-config <FILE>
+       rpt-advanced --check-providers
+       rpt-advanced --foreground <SERVICE-JSON>
+Run the standalone controller in the foreground; SIGHUP requests a checked reload of the working JSON store.
