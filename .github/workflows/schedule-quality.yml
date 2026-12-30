@@ -1,0 +1,22 @@
+name: schedule quality
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'components/librptadvschedule/**'
+      - '.github/workflows/schedule-quality.yml'
+  pull_request:
+    paths:
+      - 'components/librptadvschedule/**'
+      - '.github/workflows/schedule-quality.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quality:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/quality.yml@6636e766b614819440ceb1e68f99d44d48bb28ca
+    with:
+      source-directory: components/librptadvschedule
+      code_ref: ${{ github.sha }}
+      full: ${{ github.event_name != 'push' }}
+      retain_packages: true

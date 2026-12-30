@@ -1,0 +1,22 @@
+name: controllerapi quality
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'services/api/components/librptadvcontrollerapi/**'
+      - '.github/workflows/controllerapi-quality.yml'
+  pull_request:
+    paths:
+      - 'services/api/components/librptadvcontrollerapi/**'
+      - '.github/workflows/controllerapi-quality.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quality:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/quality.yml@6636e766b614819440ceb1e68f99d44d48bb28ca
+    with:
+      source-directory: services/api/components/librptadvcontrollerapi
+      code_ref: ${{ github.sha }}
+      full: ${{ github.event_name != 'push' }}
+      retain_packages: true
