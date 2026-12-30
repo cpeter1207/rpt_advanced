@@ -251,6 +251,12 @@ stdout. If a capture expires, run the command again to take a fresh snapshot.
 
 ## Apply settings and upgrades
 
+You can begin an APT controller upgrade while the station is running.
+The installer stops the controller and its running media and speech workers
+while it replaces them. This interrupts active links. Once configured, the
+installer starts the services it stopped, along with their configured systemd
+dependencies. Check the station status before reconnecting temporary links.
+
 To tune a standalone radio, install the tuner and select your node:
 
 ```sh

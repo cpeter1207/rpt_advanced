@@ -1,7 +1,10 @@
-# A stop can cancel accepted work. Only the owner of the maintenance
-# window can withdraw admission, finish playback and then stop all units.
+# The incoming preinst owns the downtime. APT can replace the controller
+# and its workers in separate dpkg invocations, so keep the restart set in /run.
 if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
-    paired_stopped() {
+    units='rpt-advanced.service rpt-advanced-speech.service rpt-advanced-media.service'
+    resume=/run/rpt-advanced.upgrade
+
+    inspect_unit() {
         query_status=0
         details=$(systemctl --system show --all \
             --property=LoadState,ActiveState,Result,MainPID,ControlPID,Job "$1") || query_status=$?
@@ -26,6 +29,10 @@ UNIT
         esac
         case "$job" in ''|0) ;; *) return 1 ;; esac
         case "$load:$active" in
+            loaded:active)
+                [ "$outcome:$control" = success:0 ] || return 1
+                case "$pid" in ""|0|*[!0-9]*) return 1 ;; esac
+                ;;
             loaded:inactive) [ "$outcome:$pid:$control" = success:0:0 ] ;;
             masked:inactive|not-found:inactive)
                 case "$outcome" in ''|success) ;; *) return 1 ;; esac
@@ -34,24 +41,101 @@ UNIT
             *) return 1 ;;
         esac
     }
-    case "$DPKG_MAINTSCRIPT_NAME:$1" in
-        preinst:upgrade|prerm:upgrade|prerm:remove|prerm:deconfigure)
-            for unit in rpt-advanced.service rpt-advanced-speech.service rpt-advanced-media.service; do
-                if ! paired_stopped "$unit"; then
-                    echo "rpt-advanced: maintenance requires a cleanly stopped $unit" >&2
-                    exit 1
+    require_idle() {
+        for unit in $units; do
+            if ! inspect_unit "$unit" || [ "$active" != inactive ]; then
+                echo "rpt-advanced: maintenance requires a cleanly stopped $unit" >&2
+                return 1
+            fi
+        done
+    }
+
+    # deb-systemd-invoke start skips static units, including paired workers.
+    # Honor local policy before stopping anything and again before restoring.
+    allow_action() {
+        if [ -x /usr/sbin/policy-rc.d ]; then
+            decision=0
+            /usr/sbin/policy-rc.d "$1" "$2" || decision=$?
+            case "$decision" in
+                0|104) ;;
+                *) echo "rpt-advanced: policy denied $2 of $1" >&2; return 1 ;;
+            esac
+        fi
+    }
+
+    prepare_upgrade() {
+        set --
+        for unit in $units; do
+            if ! inspect_unit "$unit"; then
+                echo "rpt-advanced: cannot establish a stable state for $unit" >&2
+                return 1
+            fi
+            if [ "$active" = active ]; then
+                allow_action "$unit" stop
+                allow_action "$unit" start
+                set -- "$@" "$unit"
+            fi
+        done
+        if [ "$#" -gt 0 ]; then
+            mkdir -p -m 0700 "$resume"
+            for unit do : >"$resume/$unit"; done
+            # The old postinst cannot restore a partial stop on the first upgrade.
+            if ! systemctl --system stop "$@" || ! require_idle; then
+                restore_upgrade
+                return 1
+            fi
+        else
+            require_idle
+        fi
+    }
+
+    restore_upgrade() {
+        [ -d "$resume" ] || return 0
+        set --
+        for unit in $units; do
+            if [ -f "$resume/$unit" ]; then
+                allow_action "$unit" start || return 1
+                set -- "$@" "$unit"
+            fi
+        done
+        if [ "$#" -gt 0 ]; then
+            systemctl --system start "$@" || return 1
+            for unit do
+                if ! inspect_unit "$unit" || [ "$active" != active ]; then
+                    echo "rpt-advanced: could not restore $unit" >&2
+                    return 1
                 fi
             done
-            ;;
+            for unit do rm -f "$resume/$unit" || return 1; done
+        fi
+        rmdir "$resume"
+    }
+
+    case "$DPKG_MAINTSCRIPT_NAME:$1" in
         prerm:failed-upgrade)
-            # An incoming prerm must not override the outgoing package's refusal.
-            exit 1
+            # These outgoing prerms refuse a running station before doing
+            # any work. dpkg next calls our preinst for the checked stop.
+            case "${2:-}" in
+                0.1.0~alpha37-1|0.1.0~alpha38-1|0.1.0~alpha39-1) [ -n "${3:-}" ] || exit 1 ;;
+                *) exit 1 ;;
+            esac
             ;;
+        preinst:upgrade) prepare_upgrade ;;
+        prerm:remove|prerm:deconfigure) require_idle ;;
         postinst:configure)
-            # Only first installation keeps Debian's normal start policy.
-            # On upgrade the maintenance owner restores the prior active set.
             if [ -z "${2:-}" ]; then
                 deb-systemd-invoke start rpt-advanced.service >/dev/null || true
+            else
+                restore_upgrade
+            fi
+            ;;
+        postinst:abort-upgrade) restore_upgrade ;;
+        postrm:abort-upgrade)
+            # dpkg has restored the old files, but the outgoing postinst
+            # may predate the restart marker. Keep unwinding even if a
+            # dependency is unavailable, leaving state for the next repair.
+            if command -v systemctl >/dev/null; then
+                restore_upgrade || echo "rpt-advanced: restore pending after failed unpack" >&2
             fi
             ;;
     esac
