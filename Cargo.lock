@@ -1364,7 +1364,6 @@ version = "0.1.0-alpha25"
 [[package]]
 name = "rptadv-echo-ipc"
 version = "0.1.0-alpha2"
-source = "git+https://github.com/cpeter1207/rpt-advanced-echolink-gateway?rev=2a3c0743eb83f0ba7b5061501a42ff049108f971#2a3c0743eb83f0ba7b5061501a42ff049108f971"
 dependencies = [
  "base64",
  "rtrb",
@@ -1384,8 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-gateway-pcm-sdk"
-version = "0.1.0-alpha4"
-source = "git+https://github.com/cpeter1207/rpt-advanced-asl-gateway?rev=dc3eb5f1a89211e07906b814879285bbb731de14#dc3eb5f1a89211e07906b814879285bbb731de14"
+version = "0.1.0-alpha7"
 dependencies = [
  "bindgen",
  "libloading",

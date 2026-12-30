@@ -11,7 +11,7 @@ native-fixtures = ["dep:rptadv-codec-client", "dep:rptadv-jitter-client", "dep:r
 [dependencies]
 base64 = "0.22"
 rptadv-station-ipc = { path = "../station-ipc" }
-rptadv-gateway-pcm-sdk = { git = "https://github.com/cpeter1207/rpt-advanced-asl-gateway", rev = "dc3eb5f1a89211e07906b814879285bbb731de14" }
+rptadv-gateway-pcm-sdk = { path = "/usr/share/rpt-advanced/sdk/gateway-pcm-sdk" }
 serde_json = "1"
 rptadv-codec-client = { git = "https://github.com/cpeter1207/rptadv-codec-adapters", rev = "8596809c3ff8493d705bc2f65371e9f0b6e4fef2", optional = true }
 rptadv-jitter-client = { path = "../jitter-client", optional = true }
