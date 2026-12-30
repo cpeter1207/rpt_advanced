@@ -1,3 +1,9 @@
+librptadvstatus (0.1.0~alpha1-3) trixie; urgency=medium
+
+  * Publish the independently versioned package from the grouped controller source.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Wed, 30 Dec 2026 23:02:05 +0000
+
 librptadvstatus (0.1.0~alpha1-2) trixie; urgency=medium
 
   * Release from the grouped component repository.

@@ -1,3 +1,9 @@
+librptadvtemplate (0.1.0~alpha2-2) unstable; urgency=medium
+
+  * Publish the independently versioned package from the grouped controller source.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Wed, 30 Dec 2026 23:02:05 +0000
+
 librptadvtemplate (0.1.0~alpha2-1) unstable; urgency=medium
 
   * License project-owned source under GPL-2.0-or-later.

@@ -1,3 +1,9 @@
+rate-adjusting-pcm-ring (3.0.0~alpha9-2) unstable; urgency=medium
+
+  * Publish the independently versioned package from the grouped controller source.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Wed, 30 Dec 2026 23:02:05 +0000
+
 rate-adjusting-pcm-ring (3.0.0~alpha9-1) unstable; urgency=medium
 
   * Append a bounded real-PCM prefix read to the ABI 3 descriptor.
