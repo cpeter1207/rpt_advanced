@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: rpt-advanced-console
+Source: https://github.com/cpeter1207/rpt-advanced-console
+Comment: The app and its contract inputs were extracted from rpt_advanced.
+ Bundled npm dependencies retain their individual licenses. See the package's
+ PROVENANCE.md and the installed console's licenses.md for details.
+
+Files: *
+Copyright: 2026 Chris Peterson and rpt_advanced contributors
+License: GPL-2.0-only
+ This program is free software; you can redistribute it and/or modify it under
+ the terms of the GNU General Public License version 2.
+ .
+ On Debian systems, the complete text is in /usr/share/common-licenses/GPL-2.
