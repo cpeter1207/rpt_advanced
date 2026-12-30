@@ -8,51 +8,5 @@ permissions:
   contents: write
   pull-requests: read
 jobs:
-  publish:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Verify the tag matches the exact tree tested by a merged main pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v1\.[0-9]+\.[0-9]+$ ]]
-          commit=$(git rev-parse HEAD)
-          git merge-base --is-ancestor "$commit" origin/main
-          prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls")
-          head=$(jq -er --arg commit "$commit" '
-            [.[] | select(.merged_at != null and .base.ref == "main" and .merge_commit_sha == $commit)] |
-            if length == 1 then .[0].head.sha else error("source is not a merged main revision") end
-          ' <<< "$prs")
-          tested_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .tree.sha)
-          test "$(git rev-parse 'HEAD^{tree}')" = "$tested_tree"
-          gh run list --workflow quality.yml --event pull_request --commit "$head" --limit 1 \
-            --json conclusion | jq -e 'length == 1 and .[0].conclusion == "success"'
-      - name: Build the tested data and its corresponding source
-        shell: bash
-        run: |
-          set -euo pipefail
-          version=${GITHUB_REF_NAME#v}
-          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
-          export SOURCE_DATE_EPOCH
-          mkdir -p release
-          docker run --rm -v "$PWD:/src" -w /src -e SOURCE_DATE_EPOCH -e DEBIAN_FRONTEND=noninteractive debian:trixie-slim bash -ec 'apt-get update; apt-get install -y --no-install-recommends python3 pandoc; bash build-package.sh "$1-1" release' _ "$version"
-          git archive --output="release/rpt-advanced-doc-$version.tar.gz" \
-            --prefix="rpt-advanced-doc-$version/" HEAD
-      - name: Describe the package and source for signed APT and appliance intake
-        uses: cpeter1207/rpt_advanced-workflows/.github/actions/image-release-manifest@main
-        with:
-          asset-directory: release
-          repository: ${{ github.repository }}
-          tag: ${{ github.ref_name }}
-      - name: Publish the package, source, manifest and checksums
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          (cd release && sha256sum ./*.deb ./*.tar.gz release-manifest.json > SHA256SUMS && sha256sum -c SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes release/*
+  release:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/documentation-data-release.yml@d44a728c076944b091cea07c6a713fc3b85dff16

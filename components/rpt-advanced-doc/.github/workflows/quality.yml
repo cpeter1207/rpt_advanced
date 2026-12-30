@@ -7,39 +7,7 @@ on:
 permissions:
   contents: read
 jobs:
-  preflight:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: shellcheck build-package.sh tests/transition.sh
-  package:
-    if: github.event_name == 'pull_request'
-    needs: preflight
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    container: debian:trixie-slim
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Render, verify and exercise the data package
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-          DEBIAN_FRONTEND: noninteractive
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(dpkg --print-architecture)" = "$EXPECTED_ARCH"
-          apt-get update
-          apt-get install -y --no-install-recommends python3 pandoc mandoc groff-base bsdextrautils
-          python3 -B -m unittest discover -s tests -p 'test_package.py' -v
-          bash tests/transition.sh
+  quality:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/documentation-data-quality.yml@d44a728c076944b091cea07c6a713fc3b85dff16
+    with:
+      source-directory: '.'
