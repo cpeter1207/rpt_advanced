@@ -1,0 +1,95 @@
+rate-adjusting-pcm-ring (3.0.0~alpha9-1) unstable; urgency=medium
+
+  * Append a bounded real-PCM prefix read to the ABI 3 descriptor.
+  * Stop at the first unavailable sample without consuming later audio.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 29 Dec 2026 17:45:12 +0000
+
+rate-adjusting-pcm-ring (3.0.0~alpha8-1) unstable; urgency=medium
+
+  * Keep PCM conversion batched across missing source intervals.
+  * Classify each cached sample for concealment and timed playback.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 29 Dec 2026 07:59:47 -0600
+
+rate-adjusting-pcm-ring (3.0.0~alpha7-1) unstable; urgency=medium
+
+  * License the project under GPL version 2 or later.
+  * Publish checksummed package and source manifests for the SD image.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 04 Dec 2026 13:48:25 +0000
+
+rate-adjusting-pcm-ring (3.0.0~alpha6-1) unstable; urgency=medium
+
+  * Bound converter workspaces independently of jitter FIFO capacity.
+  * Compact source-tagged sample storage without changing ABI3 or FIFO limits.
+  * Preserve allocation-free audio and test large-FIFO gap/drift drainage.
+
+ -- codex <codex@localhost>  Wed, 11 Nov 2026 18:53:05 -0000
+
+rate-adjusting-pcm-ring (3.0.0~alpha5-1) unstable; urgency=medium
+
+  * Expose sized source timing and provenance on consumer output.
+  * Preserve ABI3 compatibility and allocation-free audio operations.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Mon, 09 Nov 2026 13:35:00 -0600
+
+rate-adjusting-pcm-ring (3.0.0~alpha4-1) unstable; urgency=medium
+
+  * Preserve source mute spans through resampling and concealment.
+  * Add compatible finite-burst completion and drain acknowledgements.
+  * Retire failed bursts safely and count rejected tagged PCM accurately.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Thu, 29 Oct 2026 08:14:00 -0500
+
+rate-adjusting-pcm-ring (3.0.0~alpha3-1) unstable; urgency=medium
+
+  * Append counted, ordered missing-source spans to the ABI3 descriptor.
+  * Map gaps through the persistent converter and conceal only in ring PLC.
+  * Require the compatible samplerate adapter live-position extension.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Tue, 13 Oct 2026 12:00:00 -0500
+
+rate-adjusting-pcm-ring (3.0.0~alpha2-1) unstable; urgency=medium
+
+  * Keep ring ABI 3 and use samplerate adapter ABI 2 with libswresample.
+  * Drain adapter PCM and include queued input in clock-recovery occupancy.
+  * Append an ABI-compatible intrinsic-delay query for finite-media trimming.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Mon, 28 Sep 2026 00:00:00 -0500
+
+rate-adjusting-pcm-ring (3.0.0~alpha1-1) unstable; urgency=medium
+
+  * Introduce ABI 3 with immutable timing and callback bounds, selectable
+    G.711 Appendix I concealment, and no resampling-quality selector.
+  * Publish the ABI-3 shared library, header and pkg-config development files.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Fri, 25 Sep 2026 00:00:00 -0500
+
+rate-adjusting-pcm-ring (2.0.0~alpha4-1) unstable; urgency=medium
+
+  * Require the SRC_LINEAR samplerate adapter without changing ring ABI v2.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Fri, 25 Sep 2026 07:35:01 -0500
+
+rate-adjusting-pcm-ring (2.0.0~alpha3-1) unstable; urgency=medium
+
+  * Preserve FIFO ordering across cursor wraps and silence failed resets.
+  * Release the complete ABI-major-2 descriptor and remove obsolete ABI 1.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Sat, 19 Sep 2026 09:00:00 -0500
+
+rate-adjusting-pcm-ring (2.0.0~alpha2-1) unstable; urgency=medium
+
+  * Publish the complete ABI-major-2 descriptor required by current consumers.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Wed, 17 Sep 2026 12:00:00 -0500
+
+rate-adjusting-pcm-ring (2.0.0~alpha1-1) unstable; urgency=medium
+
+  * Publish the Rust-owned canonical-F32 ABI-major-2 shared object.
+  * Depend on the separately versioned dynamic sample-rate adapter.
+  * Remove the obsolete ABI-major-one S16 compatibility facade and packages;
+    consumers must use the canonical-F32 ABI-major-2 interface.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Sat, 12 Sep 2026 11:15:00 -0500
