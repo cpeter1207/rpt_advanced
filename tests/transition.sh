@@ -13,7 +13,9 @@ done
 manual=usr/share/doc/rpt-advanced-doc/index.html
 for version in 1.0.0-1 1.0.1-1 1.0.0-1; do
     archive=$scratch/rpt-advanced-doc_${version}_all.deb
-    dpkg --root="$root" -i "$archive"
+    # Debian slim excludes documentation in its global dpkg configuration.
+    dpkg --root="$root" --path-include="/usr/share/doc/rpt-advanced-doc/*" \
+        --path-include="/usr/share/man/*/rpt*" -i "$archive"
     test "$(dpkg-query --admindir="$root/var/lib/dpkg" -W -f='${Version}' rpt-advanced-doc)" = "$version"
     dpkg-deb --fsys-tarfile "$archive" | tar -xO "./$manual" | cmp - "$root/$manual"
 done
