@@ -10,11 +10,6 @@
     "packages": ["librptadv-gpio-adapter1", "librptadv-gpio-adapter-dev"]
   },
   {
-    "repository": "librptadvdtmf",
-    "sha": "4a16f3738bfdb08523fd90af0f800325d2dc7e3c",
-    "packages": ["librptadvdtmf1", "librptadvdtmf-dev"]
-  },
-  {
     "repository": "rptadv-codec-adapters",
     "sha": "f8cb12dfb25595ab1e4c0a26dd548f5d833c7e01",
     "packages": [
@@ -37,16 +32,6 @@
       "librptadv-portaudio-alsa-adapter2",
       "librptadv-portaudio-alsa-adapter-dev"
     ]
-  },
-  {
-    "repository": "rptadv-ffmpeg-adapter",
-    "sha": "60b06f6f7341fb4032e63156fee998aa9702eb0c",
-    "packages": ["librptadv-ffmpeg-adapter1", "librptadv-ffmpeg-adapter-dev"]
-  },
-  {
-    "repository": "rptadv-samplerate-adapter",
-    "sha": "129963cda95806f7fabb3b28a4cfa7a8d32dcd62",
-    "packages": ["librptadv-samplerate-adapter2", "librptadv-samplerate-adapter-dev"]
   },
   {
     "repository": "rate_adjusting_pcm_ring",
