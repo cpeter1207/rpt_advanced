@@ -3,6 +3,7 @@ on:
   push:
     tags: ['v*']
 permissions:
+  actions: read
   checks: read
   pull-requests: read
   contents: write
@@ -10,7 +11,7 @@ permissions:
   id-token: write
 jobs:
   release:
-    uses: cpeter1207/rate_adjusting_pcm_ring_workflows/.github/workflows/release.yml@main
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-release.yml@4fcfc25559f2c16c90f6f77cb651c14736882e8e
     with:
       code_ref: ${{ github.sha }}
       tag: ${{ github.ref_name }}
