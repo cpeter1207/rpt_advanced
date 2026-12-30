@@ -1,0 +1,26 @@
+name: Required quality
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scope:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/component-scope.yml@3ea25784a8e6a2da7ab58d0c51436982d385c4dc
+  libraries:
+    if: github.event_name == 'pull_request' && needs.scope.outputs.libraries == 'true'
+    needs: scope
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/component-quality.yml@3ea25784a8e6a2da7ab58d0c51436982d385c4dc
+    with:
+      root: components
+      standard-debian: true
+  quality:
+    needs: scope
+    if: needs.scope.outputs.service == 'true'
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/quality.yml@main
+    with:
+      code_ref: ${{ github.sha }}
+      retain_packages: true
+      full: ${{ github.event_name != 'push' }}

@@ -1,0 +1,39 @@
+[Unit]
+Description=RPT Advanced controller API
+After=rpt-advanced.service
+ConditionPathExists=/etc/rpt_advanced/rpt_advanced.service.json
+StartLimitIntervalSec=60
+StartLimitBurst=8
+
+[Service]
+Type=notify
+User=rpt-advanced-api
+Group=rpt-advanced-api
+ExecStart=/usr/bin/rpt-advanced-api
+LoadCredential=rpt-advanced.tls.api-profile:/etc/rpt_advanced/rpt_advanced.service.json
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=15s
+TimeoutStopSec=5s
+WatchdogSec=20s
+NotifyAccess=main
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+InaccessiblePaths=-/var/lib/rpt-advanced -/etc/rpt_advanced/cli -/etc/rpt_advanced/image-credentials -/run/rpt-advanced
+
+[Install]
+WantedBy=multi-user.target

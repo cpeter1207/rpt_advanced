@@ -1,0 +1,22 @@
+rpt-advanced-api (0.1.0~alpha3-1) trixie; urgency=medium
+
+  * Allow the root-provisioned API unit to select the Asterisk station
+    account without relaxing the authenticated local socket boundary.
+  * Allow a protected root-provisioned runtime directory with a fixed API
+    socket name; preserve the default path.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Wed, 16 Dec 2026 23:30:00 +0000
+
+rpt-advanced-api (0.1.0~alpha2-1) trixie; urgency=medium
+
+  * Keep installation passive while allowing the split station to depend on
+    the API without a reverse dependency or an obsolete selection marker.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Wed, 16 Dec 2026 19:00:00 +0000
+
+rpt-advanced-api (0.1.0~alpha1-1) trixie; urgency=medium
+
+  * Stage the independently supervised loopback API and its service account.
+  * Require explicit provisioning before selecting the private station channel.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Tue, 15 Dec 2026 22:40:00 +0000
