@@ -1,6 +1,7 @@
 name: Required quality
 on:
   push:
+    branches: ['**']
     paths:
       - '**'
       - '!components/**'
