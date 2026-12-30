@@ -1,0 +1,80 @@
+rpt-advanced-console (0.1.0~alpha8) unstable; urgency=medium
+
+  * Explain mailbox setup when the controller denies access to Messages.
+
+ -- Codex <codex@users.noreply.github.com>  Sun, 27 Dec 2026 19:46:00 +0000
+
+rpt-advanced-console (0.1.0~alpha7) unstable; urgency=medium
+
+  * Add System Management with independent discovery and operation receipts.
+  * Show appliance packages, backup schedules, destinations and system actions.
+  * Include the courtesy tone presets, preview and default controls.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 14:15:00 +0000
+
+rpt-advanced-console (0.1.0~alpha6) unstable; urgency=medium
+
+  * Guide initial port setup and recalibrate configured ports.
+  * Support live gain adjustment, transmit references and signaling calibration.
+  * Announce setup prompts through the browser's accessibility interface.
+
+ -- Codex <codex@users.noreply.github.com>  Sun, 13 Dec 2026 14:20:39 +0000
+
+rpt-advanced-console (0.1.0~alpha5) unstable; urgency=medium
+
+  * Label the USB simplex and repeater setup profiles for RIM, URI, and
+    UCI120 interfaces when advertised by the controller.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 11 Dec 2026 17:03:09 +0000
+
+rpt-advanced-console (0.1.0~alpha4) unstable; urgency=medium
+
+  * Clarify the first-port flow and focus the callsign field when ready.
+  * Explain failed activation and support the standard USB CTCSS input.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 10 Dec 2026 22:30:59 +0000
+
+rpt-advanced-console (0.1.0~alpha3) unstable; urgency=medium
+
+  * Show PTT and CTCSS as on or off from the available transmit status.
+  * Ignore an idle CTCSS request when the controller only reports tone policy.
+
+ -- Codex <codex@users.noreply.github.com>  Sat, 05 Dec 2026 23:15:00 +0000
+
+rpt-advanced-console (0.1.0~alpha2) unstable; urgency=medium
+
+  * Publish the station console and matching source as independent releases.
+  * Add AllStarLink codec preferences and negotiated codec diagnostics.
+  * Improve browser radio playback and separate receive and transmit volume.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 04 Dec 2026 18:27:00 +0000
+
+rpt-advanced-console (0.1.0~alpha1+trial.20261204.1744) unstable; urgency=medium
+
+  * Apply the radio speaker volume through Web Audio on supported browsers.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 04 Dec 2026 17:44:00 +0000
+
+rpt-advanced-console (0.1.0~alpha1+trial.20261204.1722) unstable; urgency=medium
+
+  * Request echo cancellation for the radio microphone during the iPhone trial.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 04 Dec 2026 17:22:00 +0000
+
+rpt-advanced-console (0.1.0~alpha1+trial.20261204.1705) unstable; urgency=medium
+
+  * Request a duplex browser audio session before radio microphone capture.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 04 Dec 2026 17:05:00 +0000
+
+rpt-advanced-console (0.1.0~alpha1+trial.20261204.1633) unstable; urgency=medium
+
+  * Add AllStarLink codec preferences and negotiated codec diagnostics.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 04 Dec 2026 16:33:00 +0000
+
+rpt-advanced-console (0.1.0~alpha1) unstable; urgency=medium
+
+  * Package the console independently with nginx integration templates.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Fri, 27 Nov 2026 13:00:00 +0000

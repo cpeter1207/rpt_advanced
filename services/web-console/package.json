@@ -1,0 +1,39 @@
+{
+  "name": "rpt-advanced-console",
+  "version": "0.0.0",
+  "private": true,
+  "license": "GPL-2.0-or-later",
+  "type": "module",
+  "engines": {
+    "node": "^22.13.0 || >=24.0.0"
+  },
+  "scripts": {
+    "catalog": "node scripts/build-catalog.js",
+    "check": "npm run lint && node scripts/build-catalog.js --check",
+    "dev": "npm run catalog && vite --host 127.0.0.1",
+    "build": "npm run catalog && vite build && node scripts/complete-license-notices.js",
+    "test": "node --test test/*.test.js",
+    "coverage": "node scripts/coverage.js",
+    "test:e2e": "playwright test",
+    "test:assistive": "playwright test --config playwright.assistive.config.js",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "@fluent/bundle": "0.19.1",
+    "lucide-react": "1.87.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@guidepup/guidepup": "0.40.0",
+    "@guidepup/playwright": "0.21.0",
+    "@guidepup/virtual-screen-reader": "0.33.0",
+    "@playwright/test": "1.65.1",
+    "istanbul-lib-coverage": "3.2.2",
+    "istanbul-lib-instrument": "6.0.3",
+    "vite": "7.3.8",
+    "eslint": "10.15.0",
+    "globals": "17.14.0"
+  }
+}

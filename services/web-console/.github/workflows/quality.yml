@@ -1,0 +1,18 @@
+name: Required console quality
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  push-preflight:
+    if: github.event_name == 'push'
+    uses: cpeter1207/rpt-advanced-web-console-workflows/.github/workflows/preflight.yml@main
+  quality:
+    if: github.event_name != 'push'
+    uses: cpeter1207/rpt-advanced-web-console-workflows/.github/workflows/quality.yml@cbd330a11709874ee50932491e145bc53a5acdb7
+    with:
+      sharded-coverage: true

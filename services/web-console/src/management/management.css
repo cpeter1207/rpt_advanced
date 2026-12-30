@@ -1,0 +1,39 @@
+.management {
+  display: grid;
+  gap: var(--space-4);
+  max-inline-size: 70rem;
+  min-inline-size: 0;
+  margin-block-end: var(--space-4);
+}
+.management :is(h2, p) { margin: 0; }
+.management h2 { margin-block-end: var(--space-3); }
+.management :is(.management-row, .management-list > li) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.management .management-row { margin-block: var(--space-2); }
+.management .management-row button { margin: 0; }
+.management button[aria-pressed="true"] {
+  color: var(--on-primary-container);
+  background: var(--primary-container);
+  border-color: var(--primary);
+  box-shadow: inset 0 -3px var(--primary);
+}
+.management-list { list-style: none; margin: var(--space-3) 0; padding: 0; }
+.management-list > li {
+  border-block-start: 1px solid var(--divider);
+  justify-content: space-between;
+  max-inline-size: none;
+  padding-block: var(--space-3);
+}
+.management :is(form, fieldset, label, .management-list > li > div) { min-inline-size: 0; }
+.management form { margin-block: var(--space-3); max-inline-size: 36rem; }
+.management label { display: block; margin-block: var(--space-2); }
+.management label :is(input:not([type="checkbox"]), select) { display: block; inline-size: 100%; }
+.management input[type="checkbox"] { vertical-align: middle; }
+.management form p { color: var(--muted); }
+.management form button { margin-block-start: var(--space-3); }
+.management fieldset { margin: 0; border: 1px solid var(--divider); }
+.management form > fieldset { padding: 0; border: 0; }

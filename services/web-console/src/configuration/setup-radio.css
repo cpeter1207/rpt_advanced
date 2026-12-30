@@ -1,0 +1,73 @@
+.radio-setup fieldset {
+  display: grid;
+  gap: .5rem;
+  min-inline-size: 0;
+  margin-block: .75rem;
+}
+
+.setup-progress {
+  margin-block: .75rem .25rem;
+  color: var(--muted);
+}
+
+.setup-progress + h3 {
+  margin-block-start: 0;
+}
+
+.radio-setup label:has(> :is(select, input:not([type="checkbox"], [type="radio"], [type="range"]))) {
+  display: grid;
+  gap: .25rem;
+}
+
+.radio-setup label > :is(select, input:not([type="checkbox"], [type="radio"], [type="range"])) {
+  min-inline-size: 0;
+  inline-size: 100%;
+  margin-inline-start: 0;
+}
+
+.setup-field-hint {
+  margin-block: 0 .25rem;
+  color: var(--muted);
+}
+
+.setup-action-prompt:empty {
+  margin: 0;
+}
+
+.setup-primary-action:not(:disabled) {
+  color: var(--on-primary);
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.setup-primary-action:not(:disabled):hover,
+.radio-setup button[aria-pressed="true"] {
+  color: var(--on-primary-container);
+  background: var(--primary-container);
+  border-color: var(--primary);
+}
+
+.setup-observations {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: .5rem 1rem;
+}
+
+.setup-observations dd {
+  margin-inline-start: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.setup-gain {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: .75rem;
+}
+
+.setup-gain input {
+  grid-column: 1;
+  min-inline-size: 0;
+  inline-size: 100%;
+  margin-inline-start: 0;
+}
