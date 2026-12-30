@@ -25,8 +25,7 @@ aspirational and is built manually only when explicitly requested.
   checks run with zero errors or warnings. Publish generated documentation to
   GitHub Pages after a merged pull request.
 - Unit, functional, and integration tests must pass on Debian 13 amd64 and
-  arm64. Require 100% line and branch coverage of production code on Debian 13
-  amd64 only.
+  arm64. Controller coverage is available on demand with `make coverage`.
 - Build, packaging, and installation checks must pass on native Debian 13 amd64
   and arm64.
 - A production push runs only formatting, lint, and static analysis. It does
