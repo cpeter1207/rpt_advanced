@@ -16,12 +16,12 @@ permissions:
 jobs:
   preflight:
     if: github.event_name == 'push'
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-preflight.yml@13a46e286d3a014c9473d9292d33155f156fdbe7
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-preflight.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
     with:
       source-directory: services/web-console
   quality:
     if: github.event_name != 'push'
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-quality.yml@13a46e286d3a014c9473d9292d33155f156fdbe7
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-quality.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
     with:
       source-directory: services/web-console
       sharded-coverage: true

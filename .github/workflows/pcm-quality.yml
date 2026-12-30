@@ -16,7 +16,7 @@ permissions:
   id-token: write
 jobs:
   quality:
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-quality.yml@6636e766b614819440ceb1e68f99d44d48bb28ca
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-quality.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
     with:
       source-directory: components/rate_adjusting_pcm_ring
       code_ref: ${{ github.sha }}
