@@ -5,11 +5,6 @@
     "packages": ["librptadvradio5", "librptadvradio-dev"]
   },
   {
-    "repository": "rptadv-gpio-adapter",
-    "sha": "0cbdbe54ac56426cf1358d9f8fcbe37f8faf8759",
-    "packages": ["librptadv-gpio-adapter1", "librptadv-gpio-adapter-dev"]
-  },
-  {
     "repository": "rptadv-codec-adapters",
     "sha": "f8cb12dfb25595ab1e4c0a26dd548f5d833c7e01",
     "packages": [
@@ -18,14 +13,6 @@
       "librptadv-codec-ffmpeg1", "librptadv-codec-bcg7291", "librptadv-codec-ilbc1",
       "librptadv-codec-spandsp1", "librptadv-codec-dialogic1",
       "librptadv-bcg729-gpl2-0", "librptadv-ilbc2-2", "librptadv-dialogic1"
-    ]
-  },
-  {
-    "repository": "rptadv-portaudio-alsa-adapter",
-    "sha": "176c499dfe012535cc3508c236834a6a2b1d85f3",
-    "packages": [
-      "librptadv-portaudio-alsa-adapter2",
-      "librptadv-portaudio-alsa-adapter-dev"
     ]
   },
   {
