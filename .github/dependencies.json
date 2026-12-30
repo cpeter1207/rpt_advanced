@@ -21,11 +21,6 @@
     ]
   },
   {
-    "repository": "librptadviax2",
-    "sha": "693351c29c7a8f4215e0d43cc186de09a88030f8",
-    "packages": ["librptadv-iax2-client2", "librptadv-iax2-client-dev"]
-  },
-  {
     "repository": "rptadv-portaudio-alsa-adapter",
     "sha": "176c499dfe012535cc3508c236834a6a2b1d85f3",
     "packages": [
@@ -47,10 +42,5 @@
     "repository": "USBRadioPlus",
     "sha": "e20c47eae5ceef902fa2440c75214c4e7c1d589c",
     "packages": ["libusbradioplus-product1", "libusbradioplus-product-dev"]
-  },
-  {
-    "repository": "librptadvecholink",
-    "sha": "6ee2f028b2d6e4ebd1235787dd35cf712de2a27c",
-    "packages": ["librptadvecholink1", "librptadvecholink-dev"]
   }
 ]
