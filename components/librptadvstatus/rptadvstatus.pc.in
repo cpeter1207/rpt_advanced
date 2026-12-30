@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=${prefix}/include
+abi_version=@ABI_VERSION@
+
+Name: librptadvstatus
+Description: Status query and discovery ABI for rpt_advanced
+Version: @VERSION@
+Libs: -L${libdir} -lrptadvstatus
+Cflags: -I${includedir}
