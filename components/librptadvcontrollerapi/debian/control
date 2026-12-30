@@ -1,0 +1,24 @@
+Source: librptadvcontrollerapi
+Section: libs
+Priority: optional
+Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
+Build-Depends: cargo (>= 1.88) | cargo-web (>= 1.88), debhelper-compat (= 13), pkg-config, rustc (>= 1.88) | rustc-web (>= 1.88)
+Standards-Version: 4.7.2
+Homepage: https://github.com/cpeter1207/librptadvcontrollerapi
+Rules-Requires-Root: no
+
+Package: librptadvcontrollerapi1
+Architecture: any
+Multi-Arch: same
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Description: JSON authoring and OpenAPI for rpt_advanced
+ Controller JSON Patch and replacement staging with separate private edits.
+ Generates the public OpenAPI document from selected station capabilities.
+
+Package: librptadvcontrollerapi-dev
+Architecture: any
+Multi-Arch: same
+Depends: ${misc:Depends}, librptadvcontrollerapi1 (= ${binary:Version})
+Description: development files for rpt_advanced controller authoring
+ Public C header and pkg-config metadata for dynamic consumers of the
+ controller authoring and OpenAPI ABI.

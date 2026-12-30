@@ -1,0 +1,21 @@
+name: Developer documentation
+
+on:
+  # Open a new run when a prior Pages attempt has ambiguous artifacts.
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  pages: write
+  id-token: write
+
+jobs:
+  documentation:
+    if: github.ref == 'refs/heads/main'
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/documentation.yml@main
+    with:
+      code_ref: ${{ github.sha }}
