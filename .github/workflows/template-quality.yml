@@ -14,7 +14,7 @@ permissions:
   contents: read
 jobs:
   quality:
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/quality.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/quality.yml@9ff512b07d3dd1644a4a421b193682597b93eb4d
     with:
       source-directory: components/librptadvtemplate
       code_ref: ${{ github.sha }}

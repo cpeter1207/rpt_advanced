@@ -16,7 +16,7 @@ permissions:
 jobs:
   schedule:
     if: startsWith(github.ref_name, 'librptadvschedule/')
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@9ff512b07d3dd1644a4a421b193682597b93eb4d
     with:
       source-directory: components/librptadvschedule
       quality-workflow: schedule-quality.yml
@@ -28,7 +28,7 @@ jobs:
       IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
   template:
     if: startsWith(github.ref_name, 'librptadvtemplate/')
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@9ff512b07d3dd1644a4a421b193682597b93eb4d
     with:
       source-directory: components/librptadvtemplate
       quality-workflow: template-quality.yml
@@ -40,7 +40,7 @@ jobs:
       IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
   api:
     if: startsWith(github.ref_name, 'api/')
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@9ff512b07d3dd1644a4a421b193682597b93eb4d
     with:
       source-directory: services/api
       quality-workflow: api-quality.yml
@@ -52,7 +52,7 @@ jobs:
       IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
   management:
     if: startsWith(github.ref_name, 'management/')
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@9ff512b07d3dd1644a4a421b193682597b93eb4d
     with:
       source-directory: services/management
       quality-workflow: management-quality.yml
@@ -64,7 +64,7 @@ jobs:
       IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
   controllerapi:
     if: startsWith(github.ref_name, 'librptadvcontrollerapi/')
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@9ff512b07d3dd1644a4a421b193682597b93eb4d
     with:
       source-directory: services/api/components/librptadvcontrollerapi
       quality-workflow: controllerapi-quality.yml
@@ -76,7 +76,7 @@ jobs:
       IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
   status:
     if: startsWith(github.ref_name, 'librptadvstatus/')
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@4acb87843123deec3c101bbd8f27b89bcad64a4f
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@9ff512b07d3dd1644a4a421b193682597b93eb4d
     with:
       source-directory: services/api/components/librptadvstatus
       quality-workflow: status-quality.yml
