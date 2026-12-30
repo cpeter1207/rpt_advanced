@@ -3,12 +3,13 @@ on:
   push:
     tags: ['v*']
 permissions:
+  actions: read
   checks: read
   contents: write
   packages: read
   pull-requests: read
 jobs:
   release:
-    uses: cpeter1207/rpt-advanced-web-console-workflows/.github/workflows/release.yml@main
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-release.yml@4a282b8d59eb3dd0603233f8a8e2aca9f4ba6c54
     secrets:
       IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
