@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import coverage from 'istanbul-lib-coverage';
@@ -151,7 +151,9 @@ function run(unitOnly, shard, aggregate) {
         'test/browser/reader.js', '--bundle', '--platform=browser', '--format=esm', '--outfile=dist/test/browser/reader.js',
       ]);
       const result = join(stage, 'playwright.json');
-      const workers = process.env.CI ? '--workers=4' : '--workers=1';
+      // Leave CPU for Chromium media threads and the instrumented application.
+      const parallel = process.env.CI ? Math.min(4, Math.max(1, Math.floor(availableParallelism() / 2))) : 1;
+      const workers = `--workers=${parallel}`;
       const browserArgs = shard
         ? [workers, '--reporter=line,json', '--fully-parallel', `--shard=${shard}/2`]
         : [workers, '--reporter=line'];
