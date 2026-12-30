@@ -147,7 +147,8 @@ def test_network_build_profiles_keep_the_required_sdks() -> None:
     require_direct_dependencies(
         paragraph,
         "Build-Depends",
-        "librptadv-gateway-pcm-dev (>= 0.1.0~alpha4-1)",
+        "librptadv-gateway-pcm-dev (>= 0.1.0~alpha7-2)",
+        "librptadv-echo-ipc-dev (>= 0.1.0~alpha3-2)",
         "librptadv-gpio-adapter-dev (>= 0.1.0~alpha6-1)",
         "librptadv-iax2-client-dev (>= 0.1.0~alpha17)",
         "libgpiod-dev (>= 2.2)",
@@ -158,9 +159,10 @@ def test_network_build_profiles_keep_the_required_sdks() -> None:
 
 def test_pcm_sdk_tracks_the_reviewed_release_for_every_host() -> None:
     package = "rptadv-gateway-pcm-sdk"
-    repo = "https://github.com/cpeter1207/rpt-advanced-asl-gateway"
-    rev = "dc3eb5f1a89211e07906b814879285bbb731de14"
-    require_locked_release(package, "0.1.0-alpha4", repo, rev)
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
+    for name in (package, "rptadv-echo-ipc"):
+        entry, = (row for row in lock if row["name"] == name)
+        assert "source" not in entry
     for host, alias in (
         ("standalone", "gateway_pcm"),
         ("product", "rptadv-gateway-media-sdk"),
@@ -171,7 +173,7 @@ def test_pcm_sdk_tracks_the_reviewed_release_for_every_host() -> None:
             manifest = manifest["target"]['cfg(target_os = "linux")']
         sdk = manifest["dependencies"][alias]
         assert sdk.get("package", alias) == package, host
-        assert sdk["git"] == repo and sdk["rev"] == rev, host
+        assert sdk["path"] == "/usr/share/rpt-advanced/sdk/gateway-pcm-sdk", host
         assert not sdk.get("optional", False), host
 
 
@@ -215,7 +217,7 @@ def test_debian_uses_installed_pcm_with_or_without_tests() -> None:
 def test_standalone_requires_asl_alpha5_with_webrtc_and_pcm_alpha4() -> None:
     source = (ROOT / "debian/control").read_text().split("\n\n", 1)[0]
     runtime = depends(package_stanzas()["rpt-advanced"])
-    assert "librptadv-gateway-pcm-dev (>= 0.1.0~alpha4-1)" in source
+    assert "librptadv-gateway-pcm-dev (>= 0.1.0~alpha7-2)" in source
     assert "librptadv-gateway-pcm1 (>= 0.1.0~alpha4-1)" in runtime
     # Require a direct dependency. The alpha4 worker lacks the watchdog.
     assert "rpt-advanced-asl-gateway (>= 0.1.0~alpha4-1)" not in runtime

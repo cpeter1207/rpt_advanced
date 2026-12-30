@@ -13,8 +13,8 @@ path = "src/main.rs"
 [dependencies]
 base64 = "=0.22.1"
 serde = { version = "1", features = ["derive"] }
-gateway_pcm = { package = "rptadv-gateway-pcm-sdk", git = "https://github.com/cpeter1207/rpt-advanced-asl-gateway", rev = "dc3eb5f1a89211e07906b814879285bbb731de14" }
-rptadv-echo-ipc = { git = "https://github.com/cpeter1207/rpt-advanced-echolink-gateway", rev = "2a3c0743eb83f0ba7b5061501a42ff049108f971" }
+gateway_pcm = { package = "rptadv-gateway-pcm-sdk", path = "/usr/share/rpt-advanced/sdk/gateway-pcm-sdk" }
+rptadv-echo-ipc = { path = "/usr/share/rpt-advanced/sdk/echo-ipc" }
 rptadv-station-ipc = { path = "../station-ipc" }
 tokio = { version = "=1.54.1", features = ["macros","net","rt","sync","time"] }
 uuid = { version = "1", features = ["v4","serde"] }
