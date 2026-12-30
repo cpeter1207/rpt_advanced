@@ -1,0 +1,13 @@
+name: Release library
+on:
+  push:
+    tags: ['*/v*']
+permissions:
+  actions: read
+  contents: write
+  pull-requests: read
+jobs:
+  promote:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/component-release.yml@3ea25784a8e6a2da7ab58d0c51436982d385c4dc
+    with:
+      standard-debian: true
