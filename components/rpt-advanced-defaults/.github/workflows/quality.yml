@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Required quality
+on:
+  push:
+    branches: ['**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          bash -n build-package.sh tests/package-smoke.sh
+          python3 -B validate.py defaults/factory-defaults-v1.json
+  package:
+    if: github.event_name == 'pull_request'
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: debian:trixie-slim
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates git python3
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash tests/package-smoke.sh

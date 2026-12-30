@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Publish shipped defaults
+on:
+  push:
+    tags: ['v*']
+permissions:
+  actions: read
+  contents: write
+  pull-requests: read
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the exact source passed its required pull-request gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$commit" origin/main
+          prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls")
+          head=$(jq -er --arg commit "$commit" '
+            [.[] | select(.merged_at != null and .base.ref == "main" and .merge_commit_sha == $commit)] |
+            if length == 1 then .[0].head.sha else error("source is not a merged main revision") end
+          ' <<< "$prs")
+          tested_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq .tree.sha)
+          test "$(git rev-parse 'HEAD^{tree}')" = "$tested_tree"
+          gh run list --workflow quality.yml --event pull_request --commit "$head" --limit 1 \
+            --json conclusion | jq -e 'length == 1 and .[0].conclusion == "success"'
+      - name: Build the passive defaults package and corresponding source
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${GITHUB_REF_NAME#v}
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          bash build-package.sh "$version-1" release
+          git archive --output="release/rpt-advanced-defaults-$version.tar.gz" \
+            --prefix="rpt-advanced-defaults-$version/" HEAD
+      - name: Prepare the SD image release manifest
+        id: image-manifest
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/image-release-manifest@main
+        with:
+          asset-directory: release
+          repository: ${{ github.repository }}
+          tag: ${{ github.ref_name }}
+      - name: Publish the package and corresponding source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd release && sha256sum ./*.deb ./*.tar.gz release-manifest.json > SHA256SUMS && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes release/*
+      - name: Refresh the signed APT index
+        env:
+          INDEX_TOKEN: ${{ secrets.APT_INDEX_DISPATCH_TOKEN }}
+        if: env.INDEX_TOKEN != ''
+        uses: cpeter1207/USBRadioPlus-Workflows/actions/dispatch-package-index@main
+        with:
+          package-repository: ${{ github.repository }}
+          package-tag: ${{ github.ref_name }}
+          token: ${{ secrets.APT_INDEX_DISPATCH_TOKEN }}
+      - name: Notify the SD image builder
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/dispatch-image-release@main
+        with:
+          repository: ${{ github.repository }}
+          tag: ${{ github.ref_name }}
+          manifest-sha256: ${{ steps.image-manifest.outputs.manifest-sha256 }}
+          token: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
