@@ -161,7 +161,7 @@ def test_pcm_sdk_tracks_the_reviewed_release_for_every_host() -> None:
     package = "rptadv-gateway-pcm-sdk"
     lock = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     for name in (package, "rptadv-echo-ipc"):
-        entry, = (row for row in lock if row["name"] == name)
+        (entry,) = (row for row in lock if row["name"] == name)
         assert "source" not in entry
     for host, alias in (
         ("standalone", "gateway_pcm"),
