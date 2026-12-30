@@ -1,0 +1,108 @@
+name: Required quality
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  independent:
+    name: Platform-independent checks
+    runs-on: ubuntu-24.04
+    container: ghcr.io/cpeter1207/rpt-advanced-quality-debian13:latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: cpeter1207/rpt_advanced
+          ref: ${{ github.sha }}
+      - name: Install ABI-matched shared dependencies
+        id: shared-dependencies
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/install-shared-dependencies@main
+        with:
+          install: 'true'
+      - name: Provision pinned private Sofia for CI only
+        if: steps.shared-dependencies.outputs.external-sip != 'true'
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/provision-private-sofia@main
+      - name: Check formatting, analysis, and documentation concurrently
+        run: make -j3 quality
+  platforms:
+    name: ${{ matrix.task == 'verify' && format('platforms ({0})', matrix.arch) || format('Native package ({0})', matrix.arch) }}
+    needs: independent
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        task: [verify, package]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ghcr.io/cpeter1207/rpt-advanced-quality-debian13:latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: cpeter1207/rpt_advanced
+          ref: ${{ github.sha }}
+      - name: Install ABI-matched shared dependencies
+        id: shared-dependencies
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/install-shared-dependencies@main
+        with:
+          install: 'true'
+          api-fixture: ${{ matrix.task == 'verify' }}
+      - name: Install the native Sofia packages
+        if: steps.shared-dependencies.outputs.external-sip != 'true'
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/package-release-sofia@main
+      - name: Verify target architecture
+        id: native-architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: test "$(dpkg --print-architecture)" = "$EXPECTED_ARCH"
+      - name: Stage offline phone systemd prerequisites
+        if: ${{ matrix.task == 'verify' }}
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/resource-report@main
+        with:
+          label: phone-systemd-inputs-${{ matrix.arch }}
+          command: >-
+            apt-get install -y --no-install-recommends docker-cli &&
+            "$GITHUB_ACTION_PATH/../../../tools/stage-phone-systemd-apt.sh"
+            "$GITHUB_WORKSPACE/dependencies/packages/phone-systemd" libgsm1 libspandsp2t64
+      - name: Build, test, and stage installation with resource observations
+        if: ${{ matrix.task == 'verify' }}
+        env:
+          RPTADV_COVERAGE_JOB_CONTAINER: ${{ job.container.id }}
+          RPTADV_USE_MANAGED_PHONE_FIXTURES: "true"
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/resource-report@main
+        with:
+          label: platform-verify-debian13-${{ matrix.arch }}
+          command: >-
+            if [ "$RPTADV_USE_MANAGED_PHONE_FIXTURES" = true ]; then
+            export RPTADV_PHONE_FIXTURE_RUNNER="$GITHUB_ACTION_PATH/../../../tools/run-phone-quality-container.sh";
+            if [ -f tests/run_signed_managed_fixture_inside.sh ]; then
+            export RPTADV_MANAGED_FIXTURE_RUNNER="$GITHUB_ACTION_PATH/../../../tools/run-managed-quality-container.sh";
+            fi;
+            fi;
+            make --assume-old=distcheck platform-verify
+      # Check the source archive before dpkg generates files below debian/.
+      - name: Check the extracted source archive
+        if: ${{ matrix.task == 'package' }}
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/resource-report@main
+        with:
+          label: source-archive-debian13-${{ matrix.arch }}
+          command: make distcheck
+      - name: Package with resource observations
+        if: ${{ !cancelled() && matrix.task == 'package' && steps.native-architecture.outcome == 'success' }}
+        uses: cpeter1207/rpt_advanced-workflows/.github/actions/resource-report@main
+        with:
+          label: packaging-debian13-${{ matrix.arch }}
+          command: env DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -us -uc -b
+  required:
+    name: Required quality gate
+    if: always()
+    needs: [independent, platforms]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all checks
+        env:
+          INDEPENDENT: ${{ needs.independent.result }}
+          PLATFORMS: ${{ needs.platforms.result }}
+        run: test "$INDEPENDENT" = success && test "$PLATFORMS" = success
