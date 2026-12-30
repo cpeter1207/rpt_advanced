@@ -16,7 +16,7 @@ permissions:
   packages: read
 jobs:
   qualification:
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-browser-qualification.yml@abc314bd09ffcdaddbdfe90c6b3f8e4f628eb4bf
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-browser-qualification.yml@d44a728c076944b091cea07c6a713fc3b85dff16
     with:
       target: ${{ inputs.target }}
       android_native_ax: ${{ inputs.android_native_ax }}

@@ -10,6 +10,6 @@ permissions:
   pull-requests: read
 jobs:
   release:
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-release.yml@593c89cc850e50ed802b10275ee297186f0e14e6
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-release.yml@d44a728c076944b091cea07c6a713fc3b85dff16
     secrets:
       IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
