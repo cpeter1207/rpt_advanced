@@ -5,6 +5,7 @@ on:
     tags: ['v*']
 
 permissions:
+  actions: read
   contents: write
   pull-requests: read
   checks: read
@@ -14,6 +15,7 @@ jobs:
     uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@main
     with:
       code_ref: ${{ github.sha }}
+      reuse_packages: true
       tag: ${{ github.ref_name }}
     secrets:
       APT_INDEX_DISPATCH_TOKEN: ${{ secrets.APT_INDEX_DISPATCH_TOKEN }}
