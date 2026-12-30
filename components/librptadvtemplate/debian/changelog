@@ -1,0 +1,12 @@
+librptadvtemplate (0.1.0~alpha2-1) unstable; urgency=medium
+
+  * License project-owned source under GPL-2.0-or-later.
+  * Publish an exact Debian package manifest for Raspberry Pi image builds.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Fri, 04 Dec 2026 13:27:14 +0000
+
+librptadvtemplate (0.1.0~alpha1-1) unstable; urgency=medium
+
+  * Initial portable template descriptor and Debian packages.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Mon, 12 Oct 2026 00:00:00 -0500
