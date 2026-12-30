@@ -9,4 +9,4 @@ permissions:
   pull-requests: read
 jobs:
   release:
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/documentation-data-release.yml@c49f7cfab8c6c439b0ed6f26a6bae9f7d57f371d
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/documentation-data-release.yml@d44a728c076944b091cea07c6a713fc3b85dff16
