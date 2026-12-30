@@ -1,0 +1,14 @@
+[Unit]
+Description=RPT Advanced appliance job handoff
+ConditionPathExists=/etc/rpt-advanced-management/enabled
+
+[Socket]
+ListenStream=/run/rpt-advanced-management-job.sock
+SocketUser=rpt-advanced-management
+SocketMode=0600
+Accept=yes
+MaxConnections=12
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

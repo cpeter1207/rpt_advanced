@@ -1,0 +1,34 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+export DEB_HOST_MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
+export RPT_ADVANCED_LIBDIR := /usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced
+export CARGO_TARGET_DIR := $(CURDIR)/target
+export RUSTFLAGS := -Dwarnings
+# Supply line tables for the separate native debug-symbol package.
+export CARGO_PROFILE_RELEASE_DEBUG := 1
+dest := debian/rpt-advanced-management
+
+%:
+	dh $@ --with installsysusers
+
+override_dh_auto_clean:
+	cargo clean --locked
+
+override_dh_auto_build:
+	cargo build --release --workspace --bins --locked
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cargo test --workspace --all-targets --locked
+endif
+
+override_dh_auto_install:
+	install -Dm755 -t $(dest)/usr/bin target/release/rpt-advanced-management target/release/rpt-advanced-store
+	cp -a packaging/root/. $(dest)/
+
+# Let the provisioning owner enable units. Refresh only an already-running
+# listener on upgrade. Never stop a job responsible for this very transaction.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --no-stop-on-upgrade -Xrpt-advanced-management.service
+	dh_installsystemd --no-enable --no-start --restart-after-upgrade rpt-advanced-management.service

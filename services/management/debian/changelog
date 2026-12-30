@@ -1,0 +1,35 @@
+rpt-advanced-management (0.1.0~alpha5-1) trixie; urgency=medium
+
+  * Allow 30 seconds for the package inventory lookup and avoid repeated
+    APT scans on Raspberry Pi installations.
+
+ -- Codex <codex@users.noreply.github.com>  Sun, 27 Dec 2026 19:46:00 +0000
+
+rpt-advanced-management (0.1.0~alpha4-1) trixie; urgency=medium
+
+  * Optionally activate a pending restore on the dedicated station channel.
+    Reconcile a lost reply using its durable request and original receipt.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 21:12:00 +0000
+
+rpt-advanced-management (0.1.0~alpha3-1) trixie; urgency=medium
+
+  * Support the standalone station's authenticated local readiness probe.
+    Preserve the existing HTTPS probe until appliance provisioning opts in.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 20:29:00 +0000
+
+rpt-advanced-management (0.1.0~alpha2-1) trixie; urgency=medium
+
+  * Wait for the dispatch timer to release the ledger during HTTPS startup.
+    Keep edits nonblocking and preserve existing operation receipts.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 15:37:00 +0000
+
+rpt-advanced-management (0.1.0~alpha1-1) trixie; urgency=medium
+
+  * Add appliance management with independent systemd jobs.
+  * Take over /usr/bin/rpt-advanced-store from the standalone controller
+    in the coordinated alpha30 package upgrade.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 13:00:00 +0000
