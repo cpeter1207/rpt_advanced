@@ -1,3 +1,9 @@
+librptadvstatus (0.1.0~alpha1-2) trixie; urgency=medium
+
+  * Release from the grouped component repository.
+
+ -- RPT Advanced Maintainers <cpeter1207@users.noreply.github.com>  Wed, 30 Dec 2026 14:00:00 -0600
+
 librptadvstatus (0.1.0~alpha1-1) trixie; urgency=medium
 
   * Transfer snapshot and stream query parsing and discovery from Product.
