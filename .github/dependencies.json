@@ -1,10 +1,5 @@
 [
   {
-    "repository": "librptadvradio",
-    "sha": "5e91265876562e7b571ba54e17d640cabca3a611",
-    "packages": ["librptadvradio5", "librptadvradio-dev"]
-  },
-  {
     "repository": "rptadv-codec-adapters",
     "sha": "f8cb12dfb25595ab1e4c0a26dd548f5d833c7e01",
     "packages": [
@@ -14,20 +9,5 @@
       "librptadv-codec-spandsp1", "librptadv-codec-dialogic1",
       "librptadv-bcg729-gpl2-0", "librptadv-ilbc2-2", "librptadv-dialogic1"
     ]
-  },
-  {
-    "repository": "rate_adjusting_pcm_ring",
-    "sha": "a38aedcee8b557f90d3759087600398a1cb072c4",
-    "packages": ["librate-adjusting-pcm-ring3", "librate-adjusting-pcm-ring3-dev"]
-  },
-  {
-    "repository": "librptadvschedule",
-    "sha": "1bbc8f8dba2ce19d94ef74e6e216abed92ea254a",
-    "packages": ["librptadvschedule1", "librptadvschedule-dev"]
-  },
-  {
-    "repository": "USBRadioPlus",
-    "sha": "e20c47eae5ceef902fa2440c75214c4e7c1d589c",
-    "packages": ["libusbradioplus-product1", "libusbradioplus-product-dev"]
   }
 ]
