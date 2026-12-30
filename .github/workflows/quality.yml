@@ -48,4 +48,4 @@ jobs:
     uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-preflight.yml@6a25fe3f15eafae61a7deba6fe32a102e0d826ce
   quality:
     if: github.event_name != 'push'
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-product-quality.yml@6a25fe3f15eafae61a7deba6fe32a102e0d826ce
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-product-quality.yml@812055897cb7019737977d947664dfaa50ca1eff
