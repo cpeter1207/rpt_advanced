@@ -13,6 +13,10 @@ jobs:
         with:
           repository: cpeter1207/rpt_advanced
           ref: ${{ github.sha }}
+      - uses: cpeter1207/rptadv-shared-library-workflows/actions/native-compiler-cache@main
+        with:
+          component: controller
+          lane: ${{ matrix.task || 'independent' }}
       - name: Install ABI-matched shared dependencies
         id: shared-dependencies
         uses: cpeter1207/rpt_advanced-workflows/.github/actions/install-shared-dependencies@main
@@ -43,6 +47,10 @@ jobs:
         with:
           repository: cpeter1207/rpt_advanced
           ref: ${{ github.sha }}
+      - uses: cpeter1207/rptadv-shared-library-workflows/actions/native-compiler-cache@main
+        with:
+          component: controller
+          lane: ${{ matrix.task || 'independent' }}
       - name: Install ABI-matched shared dependencies
         id: shared-dependencies
         uses: cpeter1207/rpt_advanced-workflows/.github/actions/install-shared-dependencies@main
@@ -95,6 +103,25 @@ jobs:
         with:
           label: packaging-debian13-${{ matrix.arch }}
           command: env DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -us -uc -b
+      - name: Collect the native Debian packages
+        if: matrix.task == 'package'
+        env:
+          EXTERNAL_SIP: ${{ steps.shared-dependencies.outputs.external-sip }}
+        run: |
+          mkdir release-packages source-companions
+          cp ../*.deb release-packages/
+          if [ "$EXTERNAL_SIP" != true ]; then
+            cp sofia-packages/*.deb release-packages/
+            if [ "${{ matrix.arch }}" = amd64 ]; then cp sofia-packages/*.tar.gz source-companions/; fi
+          fi
+      - uses: cpeter1207/rptadv-shared-library-workflows/actions/retain-debian-build@main
+        if: matrix.task == 'package'
+        with:
+          checkout: .
+          packages: release-packages
+          architecture: ${{ matrix.arch }}
+          source-directory: source-companions
+          source-policy: optional
   required:
     name: Required quality gate
     if: always()
