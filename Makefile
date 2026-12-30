@@ -37,6 +37,7 @@ FILE_FD_FIXTURE := rust/media-support/tests/fixtures/read_only_fd.c
 MANAGED_PHONE_SUITE := tests/run_phone_managed_suite.py
 MANUALS := README.md QUALITY.md AGENTS.md WISHLIST.md COPYING $(wildcard doc/*.md doc/architecture/*.md doc/architecture/decisions/*.md)
 DIST_FILES := Makefile COPYING AGENTS.md Doxyfile .clang-format .gitignore .github/dependencies.json Cargo.toml Cargo.lock rust-toolchain.toml rust $(wildcard tests/*.py) tests/test_product_abi.c tests/test_jitter_ring.c tests/test_radio_interlock.c examples doc debian README.md QUALITY.md WISHLIST.md
+DIST_FILES += services/api/components/librptadvcontrollerapi/src/contract
 DIST_FILES += tests/test_site_gpio_abi.c tests/test_site_hwmon_abi.c
 DIST_FILES += tests/managed_station_fixture/audio.c tests/managed_station_fixture/gpio.c \
 	$(NATIVE_REVIEW_SERIAL) $(NATIVE_REVIEW_TEST) $(NATIVE_REVIEW_SPEECH)
