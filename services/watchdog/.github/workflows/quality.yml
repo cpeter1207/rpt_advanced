@@ -8,24 +8,8 @@ on:
 
 permissions:
   contents: read
-
 jobs:
-  source:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install the shared quality baseline's Ruff version
-        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
-        with:
-          version: '0.16.8'
-          args: --version
-      - run: make lint
-
-  native:
-    if: github.event_name == 'pull_request'
-    needs: source
-    uses: ./.github/workflows/package.yml
+  quality:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/watchdog-quality.yml@d44a728c076944b091cea07c6a713fc3b85dff16
     with:
-      full-check: true
+      source-directory: '.'
