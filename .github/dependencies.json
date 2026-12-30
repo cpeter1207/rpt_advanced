@@ -1,7 +1,0 @@
-[
-  {
-    "repository": "rptadv-samplerate-adapter",
-    "sha": "7c2081290fbaa6b23d8a46270b4a4797b7c94477",
-    "packages": ["librptadv-samplerate-adapter2", "librptadv-samplerate-adapter-dev"]
-  }
-]

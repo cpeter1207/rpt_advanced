@@ -14,7 +14,8 @@ jobs:
     with:
       code_ref: ${{ github.sha }}
       tag: ${{ github.ref_name }}
-      samplerate_adapter_tag: v0.2.0-alpha3
+      samplerate_adapter_repository: cpeter1207/rpt-advanced-DSP
+      samplerate_adapter_tag: rptadv-samplerate-adapter/v0.2.0-alpha.4
     secrets:
       APT_INDEX_DISPATCH_TOKEN: ${{ secrets.APT_INDEX_DISPATCH_TOKEN }}
       IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}

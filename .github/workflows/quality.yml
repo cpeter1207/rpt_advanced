@@ -12,4 +12,5 @@ jobs:
     uses: cpeter1207/rate_adjusting_pcm_ring_workflows/.github/workflows/quality.yml@main
     with:
       fast_only: ${{ github.event_name == 'push' }}
-      samplerate_adapter_tag: v0.2.0-alpha3
+      samplerate_adapter_repository: cpeter1207/rpt-advanced-DSP
+      samplerate_adapter_tag: rptadv-samplerate-adapter/v0.2.0-alpha.4
