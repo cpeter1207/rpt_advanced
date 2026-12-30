@@ -8,11 +8,17 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 catalog=usr/share/rpt-advanced/factory-defaults-v1.json
-bash build-package.sh 1.0.0-1 "$work"
-package=$work/rpt-advanced-defaults_1.0.0-1_all.deb
+version=1.0.0-1
+if [[ -n ${QUALIFIED_DEB:-} ]]; then
+    package=$QUALIFIED_DEB
+    version=$(cat VERSION)
+else
+    bash build-package.sh "$version" "$work"
+    package="$work/rpt-advanced-defaults_${version}_all.deb"
+fi
 test "$(dpkg-deb -f "$package" Package)" = rpt-advanced-defaults
 test "$(dpkg-deb -f "$package" Architecture)" = all
-test "$(dpkg-deb -f "$package" Version)" = 1.0.0-1
+test "$(dpkg-deb -f "$package" Version)" = "$version"
 test "$(dpkg-deb --fsys-tarfile "$package" | tar -tvf - ./ | sed -n '1{s/ .*//;p}')" = drwxr-xr-x
 mkdir -p "$work/root/var/lib/dpkg" "$work/root/var/lib/rpt-advanced"
 : > "$work/root/var/lib/dpkg/status"
@@ -40,8 +46,9 @@ doc = json.loads(path.read_text(encoding="utf-8"))
 doc["new_identifier_interval_ms"] = 240_000
 path.write_text(json.dumps(doc), encoding="utf-8")
 PY
-(cd "$work" && bash build-package.sh 1.0.1-1 "$work")
-new_package=$work/rpt-advanced-defaults_1.0.1-1_all.deb
+next_version="${version%-*}-$(( ${version##*-} + 1 ))"
+(cd "$work" && bash build-package.sh "$next_version" "$work")
+new_package="$work/rpt-advanced-defaults_${next_version}_all.deb"
 install_and_check "$new_package" "$work/defaults/factory-defaults-v1.json"
 dpkg_safe --purge rpt-advanced-defaults
 test ! -e "$work/root/$catalog"
