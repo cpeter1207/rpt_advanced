@@ -107,6 +107,25 @@ fn package_jobs_queue_without_losing_authentication_or_overlapping_other_tasks()
 }
 
 #[test]
+fn package_queue_honors_non_package_exclusion_and_manual_refresh_ownership() {
+    let mut book = Ledger::new();
+    let actor = Uuid::new_v4();
+    let refresh = put(
+        &job(&book),
+        json!({"submitted":true,"action":{"action":"refresh_packages"}}),
+    );
+    let restart = put(&job(&book), intent(true));
+    book.operation(&restart, &identity(), actor).unwrap();
+    assert_eq!(
+        book.operation(&refresh, &identity(), actor).unwrap_err(),
+        "busy"
+    );
+    book.entries[0].receipt = json!({"state":"succeeded"});
+    book.operation(&refresh, &identity(), actor).unwrap();
+    assert!(!book.entries[1].automatic());
+}
+
+#[test]
 fn update_filter_precedes_paging() {
     let rows = json!(
         (0..130)
