@@ -456,29 +456,41 @@ def test_standalone_check_builds_the_product_before_loading_it() -> None:
     ]
     # Include the staging recipes even when the native gate has already run them.
     changed = [arg for provider in providers for arg in ("-W", str(provider))]
-    plan = subprocess.check_output(
-        ["make", "--no-print-directory", "-n", *changed, "standalone-check"],
-        cwd=ROOT,
-        text=True,
-    )
-    product_build = re.search(
-        r"(?m)^.*\bbuild --locked --release\b[^\n]* -p rptadv-product(?= |$)", plan
-    )
-    assert product_build is not None, "the shipped build must include the Product"
-    build = product_build.start()
-    stage = plan.find('"build/librptadv_product.so.3"')
-    managed_test = re.search(
-        r'(?m)^.*python3 tests/run_phone_managed_suite\.py native "[^"\n]+" '
-        r"--locked -p rpt-advanced-standalone(?= |$)",
-        plan,
-    )
-    assert managed_test is not None, "standalone tests must use the managed suite"
-    test = managed_test.start()
-    assert 0 <= build < stage < test, "standalone tests need the current shared product"
-    for provider in providers:
-        copy = f'install -C -m 0755 "{provider}" "build/{provider.name}"'
-        assert copy in plan[:build]
-    assert "librptadv_sip_adapter.so.2" not in plan[build:test]
+    for reuse in ("0", "1"):
+        plan = subprocess.check_output(
+            [
+                "make",
+                "--no-print-directory",
+                "-n",
+                *changed,
+                f"RPTADV_REUSE_NATIVE_RELEASE={reuse}",
+                "standalone-check",
+            ],
+            cwd=ROOT,
+            text=True,
+        )
+        stage = plan.find('"build/librptadv_product.so.3"')
+        managed_test = re.search(
+            r'(?m)^.*python3 tests/run_phone_managed_suite\.py native "[^"\n]+" '
+            r"--locked -p rpt-advanced-standalone(?= |$)",
+            plan,
+        )
+        assert managed_test is not None, "standalone tests must use the managed suite"
+        assert 0 <= stage < managed_test.start(), "stage the Product before testing"
+        product_build = re.search(
+            r"(?m)^.*\bbuild --locked --release\b[^\n]* -p rptadv-product(?= |$)", plan
+        )
+        if reuse == "1":
+            assert "build --locked --release" not in plan, "unexpected release build"
+            boundary = stage
+        else:
+            assert product_build is not None, "missing Product build"
+            boundary = product_build.start()
+            assert boundary < stage, "build the current Product before staging"
+        for provider in providers:
+            copy = f'install -C -m 0755 "{provider}" "build/{provider.name}"'
+            assert copy in plan[:boundary]
+        assert "librptadv_sip_adapter.so.2" not in plan[boundary : managed_test.start()]
 
 
 def test_shlibdeps_searches_every_private_adapter_library_directory() -> None:
