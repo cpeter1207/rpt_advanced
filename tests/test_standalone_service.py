@@ -452,7 +452,7 @@ def test_standalone_check_builds_the_product_before_loading_it() -> None:
     ).strip()
     providers = [
         Path("/usr/lib") / multiarch / f"librptadv_{name}_adapter.so.1"
-        for name in ("resolver", "jitter")
+        for name in ("resolver", "jitter", "gpiod", "hwmon")
     ]
     # Include the staging recipes even when the native gate has already run them.
     changed = [arg for provider in providers for arg in ("-W", str(provider))]
