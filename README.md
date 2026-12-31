@@ -20,8 +20,14 @@ source installation, setup, checks, upgrades, and switching controllers.
 This is alpha software. Test receive audio, transmit audio, PTT, IDs, and links
 before placing a repeater in service.
 
-Developer references: [quality checks](QUALITY.md), [testing](doc/testing.md),
-[architecture](doc/architecture/README.md), and the [PCM ring API](https://cpeter1207.github.io/rpt_advanced/components/rate_adjusting_pcm_ring/).
+Developer guides cover [quality checks](QUALITY.md), [testing](doc/testing.md),
+and [architecture](doc/architecture/README.md).
+
+Library API references cover the [PCM ring](https://cpeter1207.github.io/rpt_advanced/components/rate_adjusting_pcm_ring/),
+[controller API](https://cpeter1207.github.io/rpt_advanced/components/librptadvcontrollerapi/),
+[status](https://cpeter1207.github.io/rpt_advanced/components/librptadvstatus/),
+[schedule](https://cpeter1207.github.io/rpt_advanced/components/librptadvschedule/), and
+[template](https://cpeter1207.github.io/rpt_advanced/components/librptadvtemplate/) libraries.
 
 ## License
 

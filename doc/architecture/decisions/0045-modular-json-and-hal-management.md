@@ -82,7 +82,7 @@ No station, storage or listener authority crosses this boundary. The public
 Product descriptor and HTTP contracts remain unchanged.
 
 Core and Product use the same
-[route and resource definitions](https://github.com/cpeter1207/librptadvcontrollerapi/tree/a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667/src/contract)
+[route and resource definitions](https://github.com/cpeter1207/rpt_advanced/tree/a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667/src/contract)
 as the installed API provider. Core uses only the typed inventory. Product
 selects the mount, commissioned services and status profile and passes these
 public inputs to the provider's `describe` entry point. The entry is appended
