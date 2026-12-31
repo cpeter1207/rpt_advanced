@@ -1,0 +1,3 @@
+usr/include/rptadvstatus/rptadvstatus.h
+usr/lib/*/librptadvstatus.so
+usr/lib/*/pkgconfig/rptadvstatus.pc

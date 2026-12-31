@@ -1,0 +1,16 @@
+name: Required quality
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  quality:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-quality.yml@4fcfc25559f2c16c90f6f77cb651c14736882e8e
+    with:
+      fast_only: ${{ github.event_name == 'push' }}
+      samplerate_adapter_repository: cpeter1207/rpt-advanced-DSP
+      samplerate_adapter_tag: rptadv-samplerate-adapter/v0.2.0-alpha.4

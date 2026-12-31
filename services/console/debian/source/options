@@ -1,0 +1,7 @@
+tar-ignore = .work
+tar-ignore = node_modules
+tar-ignore = dist
+tar-ignore = src/generated
+tar-ignore = test-results
+tar-ignore = playwright-report
+tar-ignore = coverage

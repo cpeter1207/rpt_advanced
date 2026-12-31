@@ -1,0 +1,2 @@
+Test-Command: sh debian/tests/install-check
+Depends: @, librate-adjusting-pcm-ring3-dev, build-essential, pkg-config

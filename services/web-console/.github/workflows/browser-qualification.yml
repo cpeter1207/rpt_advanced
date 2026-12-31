@@ -1,0 +1,22 @@
+name: Real browser qualification
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Browser platform, including iOS Simulator and Android Emulator
+        type: choice
+        required: true
+        options: [linux, macos, ios, android]
+      android_native_ax:
+        description: Check native accessibility labels in Android Chrome
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  packages: read
+jobs:
+  qualification:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-browser-qualification.yml@d44a728c076944b091cea07c6a713fc3b85dff16
+    with:
+      target: ${{ inputs.target }}
+      android_native_ax: ${{ inputs.android_native_ax }}

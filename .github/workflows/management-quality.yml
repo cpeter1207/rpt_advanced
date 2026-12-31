@@ -1,0 +1,23 @@
+name: management quality
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'services/management/**'
+      - '.github/workflows/management-quality.yml'
+  pull_request:
+    paths:
+      - 'services/management/**'
+      - '.github/workflows/management-quality.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quality:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/quality.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      source-directory: services/management
+      code_ref: ${{ github.sha }}
+      full: ${{ github.event_name != 'push' }}
+      retain_packages: true
+      quality_image: ghcr.io/cpeter1207/rpt-advanced-quality-debian13:latest

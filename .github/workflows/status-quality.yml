@@ -1,0 +1,22 @@
+name: status quality
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'services/api/components/librptadvstatus/**'
+      - '.github/workflows/status-quality.yml'
+  pull_request:
+    paths:
+      - 'services/api/components/librptadvstatus/**'
+      - '.github/workflows/status-quality.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quality:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/quality.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      source-directory: services/api/components/librptadvstatus
+      code_ref: ${{ github.sha }}
+      full: ${{ github.event_name != 'push' }}
+      retain_packages: true

@@ -1,0 +1,23 @@
+Source: librptadvstatus
+Section: libs
+Priority: optional
+Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
+Build-Depends: cargo (>= 1.88) | cargo-web (>= 1.88), debhelper-compat (= 13), pkg-config, rustc (>= 1.88) | rustc-web (>= 1.88)
+Standards-Version: 4.7.2
+Homepage: https://github.com/cpeter1207/librptadvstatus
+Rules-Requires-Root: no
+
+Package: librptadvstatus1
+Architecture: any
+Multi-Arch: same
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Description: status query and discovery rules for rpt_advanced
+ Canonical status filters for snapshots and the live status stream.
+
+Package: librptadvstatus-dev
+Architecture: any
+Multi-Arch: same
+Depends: ${misc:Depends}, librptadvstatus1 (= ${binary:Version})
+Description: development files for rpt_advanced status
+ Public C header and pkg-config metadata for dynamic consumers of the
+ portable status ABI.

@@ -1,0 +1,29 @@
+[Unit]
+Description=Admit scheduled backups and reconcile appliance receipts
+ConditionPathExists=/etc/rpt-advanced-management/enabled
+After=rpt-advanced-management-job.socket rpt-advanced-management-finish.service
+Wants=rpt-advanced-management-job.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rpt-advanced-management tick
+User=rpt-advanced-management
+Group=rpt-advanced-management
+StateDirectory=rpt-advanced-management
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+MemoryMax=192M
+TasksMax=16
+Nice=5
+RestrictAddressFamilies=AF_UNIX
+TimeoutStartSec=25s

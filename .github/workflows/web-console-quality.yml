@@ -1,0 +1,27 @@
+name: web-console quality
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'services/web-console/**'
+      - '.github/workflows/web-console-quality.yml'
+  pull_request:
+    paths:
+      - 'services/web-console/**'
+      - '.github/workflows/web-console-quality.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  preflight:
+    if: github.event_name == 'push'
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-preflight.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      source-directory: services/web-console
+  quality:
+    if: github.event_name != 'push'
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-quality.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      source-directory: services/web-console
+      sharded-coverage: true

@@ -1,0 +1,56 @@
+.config-dialog {
+  box-sizing: border-box;
+  width: min(42rem, calc(100% - 1rem));
+  max-height: calc(100dvh - 1rem);
+  overflow: auto;
+  padding: clamp(.75rem, 3vw, 1.5rem);
+  border: 1px solid var(--line);
+  border-radius: var(--panel-radius);
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: var(--shadow-overlay);
+  overflow-wrap: anywhere;
+}
+
+.config-dialog::backdrop {
+  background: rgb(14 27 45 / 58%);
+}
+
+@media (width <= 32rem) {
+  .config-account-number {
+    display: none;
+  }
+}
+
+.config-account-sections > details {
+  border-block-end: 1px solid var(--divider);
+}
+
+.config-account-sections > details > div {
+  padding-block-end: .75rem;
+}
+
+.config-account-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+  margin-block-start: .75rem;
+}
+
+.account-action-menu {
+  inline-size: max-content;
+}
+
+.config-connection-table {
+  overflow: auto;
+}
+
+.nav-popup [role="menuitem"][aria-disabled="true"] {
+  color: var(--muted);
+  cursor: default;
+}
+
+@media (forced-colors: active) {
+  .nav-popup [role="menuitem"][aria-disabled="true"] { color: GrayText; }
+}

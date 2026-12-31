@@ -1,0 +1,18 @@
+name: defaults quality
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'components/rpt-advanced-defaults/**'
+      - '.github/workflows/defaults-quality.yml'
+  pull_request:
+    paths:
+      - 'components/rpt-advanced-defaults/**'
+      - '.github/workflows/defaults-quality.yml'
+permissions:
+  contents: read
+jobs:
+  quality:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/defaults-quality.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      source-directory: components/rpt-advanced-defaults

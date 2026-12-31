@@ -1,0 +1,19 @@
+Source: rpt-advanced-api
+Section: hamradio
+Priority: optional
+Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13), dh-sequence-installsysusers,
+ libclang-dev, librptadvcontrollerapi-dev (>= 0.1.0~alpha2-1),
+ cargo (>= 1.88), rustc (>= 1.88), openssl <!nocheck>
+Standards-Version: 4.7.2
+Homepage: https://github.com/cpeter1207/rpt-advanced-api
+Rules-Requires-Root: no
+
+Package: rpt-advanced-api
+Architecture: amd64 arm64
+Depends: ${misc:Depends}, ${shlibs:Depends},
+ librptadvcontrollerapi1 (>= 0.1.0~alpha2-1)
+Description: independently supervised RPT Advanced loopback API
+ Terminate authenticated HTTPS and status WebSockets on the existing
+ loopback address. Station operations remain on the controller through
+ an authenticated local channel. Explicit provisioning selects the API.

@@ -1,0 +1,3 @@
+usr/include/rptadvcontrollerapi/rptadvcontrollerapi.h
+usr/lib/*/librptadvcontrollerapi.so
+usr/lib/*/pkgconfig/rptadvcontrollerapi.pc

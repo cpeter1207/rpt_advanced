@@ -1,7 +1,39 @@
 name: Required quality
 on:
   push:
+    paths-ignore:
+      - 'components/**'
+      - 'services/**'
+      - '.github/workflows/api-quality.yml'
+      - '.github/workflows/controllerapi-quality.yml'
+      - '.github/workflows/status-quality.yml'
+      - '.github/workflows/pcm-quality.yml'
+      - '.github/workflows/schedule-quality.yml'
+      - '.github/workflows/template-quality.yml'
+      - '.github/workflows/management-quality.yml'
+      - '.github/workflows/defaults-quality.yml'
+      - '.github/workflows/documentation-data-quality.yml'
+      - '.github/workflows/web-console-quality.yml'
+      - '.github/workflows/watchdog-quality.yml'
+      - '.github/workflows/library-service-release.yml'
+      - '.github/workflows/specialized-package-release.yml'
   pull_request:
+    paths-ignore:
+      - 'components/**'
+      - 'services/**'
+      - '.github/workflows/api-quality.yml'
+      - '.github/workflows/controllerapi-quality.yml'
+      - '.github/workflows/status-quality.yml'
+      - '.github/workflows/pcm-quality.yml'
+      - '.github/workflows/schedule-quality.yml'
+      - '.github/workflows/template-quality.yml'
+      - '.github/workflows/management-quality.yml'
+      - '.github/workflows/defaults-quality.yml'
+      - '.github/workflows/documentation-data-quality.yml'
+      - '.github/workflows/web-console-quality.yml'
+      - '.github/workflows/watchdog-quality.yml'
+      - '.github/workflows/library-service-release.yml'
+      - '.github/workflows/specialized-package-release.yml'
   workflow_dispatch:
 permissions:
   contents: read

@@ -1,0 +1,28 @@
+[package]
+name = "librptadvstatus"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-2.0-or-later"
+description = "Status query and discovery ABI for rpt_advanced"
+repository = "https://github.com/cpeter1207/librptadvstatus"
+publish = false
+
+[lib]
+name = "rptadvstatus"
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["raw_value", "arbitrary_precision"] }
+url = "=2.5.8"
+uuid = { version = "=1.26.1", default-features = false }
+
+[profile.release]
+codegen-units = 1
+debug = 1
+lto = "thin"
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }

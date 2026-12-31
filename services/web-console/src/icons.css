@@ -1,0 +1,8 @@
+.control-icon {
+  display: inline-block;
+  flex: none;
+  inline-size: 1.05em;
+  block-size: 1.05em;
+  margin-inline-end: .4em;
+  vertical-align: -.15em;
+}

@@ -1,0 +1,26 @@
+librptadvcontrollerapi (0.1.0~alpha2-3) trixie; urgency=medium
+
+  * Publish the independently versioned package from the grouped controller source.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Wed, 30 Dec 2026 23:02:05 +0000
+
+librptadvcontrollerapi (0.1.0~alpha2-2) trixie; urgency=medium
+
+  * Release from the grouped component repository.
+
+ -- RPT Advanced Maintainers <cpeter1207@users.noreply.github.com>  Wed, 30 Dec 2026 14:00:00 -0600
+
+librptadvcontrollerapi (0.1.0~alpha2-1) trixie; urgency=medium
+
+  * Transfer the controller resource contract, HAL routes and OpenAPI tests.
+  * Append public document generation to descriptor v1. Keep the existing
+    staging and release prefix and SONAME for alpha1 clients.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 23:42:00 +0000
+
+librptadvcontrollerapi (0.1.0~alpha1-1) trixie; urgency=medium
+
+  * Transfer resource and draft patch staging and tests from Core.
+    Provide descriptor v1 and an installed development header.
+
+ -- Codex <codex@users.noreply.github.com>  Tue, 15 Dec 2026 20:32:00 +0000

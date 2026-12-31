@@ -1,0 +1,16 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  actions: read
+  contents: write
+  checks: read
+  pull-requests: read
+jobs:
+  release:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/release.yml@main
+    with:
+      code_ref: ${{ github.sha }}
+      reuse_packages: true
+      tag: ${{ github.ref_name }}

@@ -1,0 +1,61 @@
+name: Publish controller data, console, watchdog and PCM packages
+on:
+  push:
+    tags:
+      - 'web-console/v*'
+      - 'watchdog/v*'
+      - 'rate_adjusting_pcm_ring/v*'
+      - 'rpt-advanced-defaults/v*'
+      - 'rpt-advanced-doc/v*'
+permissions:
+  contents: write
+  actions: read
+  checks: read
+  packages: read
+  pull-requests: read
+jobs:
+  web-console:
+    if: startsWith(github.ref_name, 'web-console/')
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-release.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      source-directory: services/web-console
+      quality-workflow: web-console-quality.yml
+    secrets:
+      IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
+  watchdog:
+    if: startsWith(github.ref_name, 'watchdog/')
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/watchdog-release.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      source-directory: services/watchdog
+      quality-workflow: watchdog-quality.yml
+    secrets:
+      IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
+  pcm:
+    if: startsWith(github.ref_name, 'rate_adjusting_pcm_ring/')
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-release.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      source-directory: components/rate_adjusting_pcm_ring
+      quality-workflow: pcm-quality.yml
+      code_ref: ${{ github.sha }}
+      tag: ${{ github.ref_name }}
+    secrets:
+      APT_INDEX_DISPATCH_TOKEN: ${{ secrets.APT_INDEX_DISPATCH_TOKEN }}
+      IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
+  defaults:
+    if: startsWith(github.ref_name, 'rpt-advanced-defaults/')
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/data-package-release.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      package: rpt-advanced-defaults
+      quality-workflow: defaults-quality.yml
+    secrets:
+      APT_INDEX_DISPATCH_TOKEN: ${{ secrets.APT_INDEX_DISPATCH_TOKEN }}
+      IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}
+  documentation-data:
+    if: startsWith(github.ref_name, 'rpt-advanced-doc/')
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/data-package-release.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      package: rpt-advanced-doc
+      quality-workflow: documentation-data-quality.yml
+    secrets:
+      APT_INDEX_DISPATCH_TOKEN: ${{ secrets.APT_INDEX_DISPATCH_TOKEN }}
+      IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}

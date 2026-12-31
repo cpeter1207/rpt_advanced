@@ -1,0 +1,17 @@
+Source: rpt-advanced-console
+Section: hamradio
+Priority: optional
+Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13)
+Build-Depends-Indep: nodejs (>= 22.13), npm
+Standards-Version: 4.7.2
+Homepage: https://github.com/cpeter1207/rpt-advanced-console
+Rules-Requires-Root: no
+
+Package: rpt-advanced-console
+Architecture: all
+Depends: ${misc:Depends}, nginx
+Description: browser console for RPT Advanced controllers
+ Static React console for managing controller configuration, monitoring status
+ and operating the radio. Includes nginx templates for accessing a controller
+ on the same host or through an authenticated HTTPS ingress on a separate host.

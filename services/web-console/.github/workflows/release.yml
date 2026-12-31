@@ -1,0 +1,15 @@
+name: Console release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  actions: read
+  checks: read
+  contents: write
+  packages: read
+  pull-requests: read
+jobs:
+  release:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-release.yml@d44a728c076944b091cea07c6a713fc3b85dff16
+    secrets:
+      IMAGE_BUILD_DISPATCH_TOKEN: ${{ secrets.IMAGE_BUILD_DISPATCH_TOKEN }}

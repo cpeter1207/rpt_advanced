@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+:root { color-scheme: light; font: 106%/1.62 system-ui, sans-serif; color: #172e36; background: #fff; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+a { color: #005f72; text-underline-offset: .2em; }
+a:hover { color: #89471f; }
+:focus-visible { outline: .2rem solid #d7812c; outline-offset: .18rem; }
+.skip { position: absolute; top: -8rem; background: white; padding: .6rem; }
+.skip:focus { top: .4rem; z-index: 1; }
+header { background: #102f39; color: #d0e9ea; padding: 1rem max(5vw, (100vw - 72rem)/2); display: flex; flex-wrap: wrap; gap: .5rem 2rem; align-items: baseline; }
+header a { color: white; font-size: 1.25rem; font-weight: 760; text-decoration: none; }
+header a:hover { color: #ffe2b1; }
+header span, footer { font-size: .9rem; }
+.book { display: grid; grid-template-columns: 17rem minmax(0, 48rem); gap: 5%; width: min(90%, 72rem); margin: 1.8rem auto; }
+nav { font-size: .86rem; }
+nav h2 { font-size: .84rem; letter-spacing: .045em; color: #4e6469; margin: 1.6rem 0 .65rem; }
+nav a { display: block; text-decoration: none; padding: .36rem .75rem; border-left: .19rem solid #dbe6e7; }
+nav a[aria-current] { color: #103e46; border-color: #007b76; background: #e2f3ee; font-weight: 700; }
+main { min-width: 0; overflow-wrap: anywhere; }
+h1, h2, h3 { line-height: 1.24; color: #102f39; }
+h1 { font-size: clamp(1.65rem, 4vw, 2.4rem); letter-spacing: -.027em; margin: 1rem 0; }
+h2 { margin-top: 2.1rem; font-size: 1.46rem; }
+code, pre { font: .92em/1.5 ui-monospace, "DejaVu Sans Mono", monospace; background: #eef4f5; }
+code { padding: .07rem .18rem; }
+pre { padding: 1rem; border-inline-start: .2rem solid #11847d; overflow: auto; }
+pre code { font: inherit; padding: 0; }
+dt { font-weight: 700; }
+dd { margin: .2rem 0 1rem 1.3rem; }
+ul, ol { padding-inline-start: 1.5rem; }
+li + li { margin-top: .5rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; vertical-align: top; padding: .55rem; border-bottom: 1px solid #d4e1e2; }
+th { background: #eef4f5; }
+footer { border-top: 1px solid #ccdadd; margin: 3rem 0 1rem; padding-top: 1rem; }
+@media (max-width: 54rem) {
+  .book { display: flex; flex-direction: column; margin-top: 1rem; }
+  nav { order: 2; }
+}
+@media print {
+  nav, footer, .skip { display: none; }
+  header, header a, a { background: white; color: black; }
+  .book { display: block; width: 100%; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  h2, h3 { break-after: avoid; }
+}

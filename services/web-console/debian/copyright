@@ -1,0 +1,20 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: rpt-advanced-console
+Source: https://github.com/cpeter1207/rpt-advanced-web-console
+Comment: The app and its contract inputs were extracted from rpt_advanced.
+ Bundled npm dependencies retain their individual licenses. See the package's
+ PROVENANCE.md and the installed console's licenses.md for details.
+
+Files: *
+Copyright: 2026 Chris Peterson and rpt_advanced contributors
+License: GPL-2.0-or-later
+ This program is free software. You can redistribute or modify it under the
+ GNU General Public License version 2 or, at your option, any later version.
+ .
+ The combined browser bundle is distributed under GNU GPL version 3. The
+ Apache-2.0, ISC, and MIT components retain their original notices.
+ .
+ On Debian systems the applicable GNU GPL texts are in
+ /usr/share/common-licenses/GPL-2 and /usr/share/common-licenses/GPL-3. The
+ browser package includes dependency and GNU GPL version 3 texts in its
+ www/licenses.md file.

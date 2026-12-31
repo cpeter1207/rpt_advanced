@@ -1,0 +1,25 @@
+name: pcm quality
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'components/rate_adjusting_pcm_ring/**'
+      - '.github/workflows/pcm-quality.yml'
+  pull_request:
+    paths:
+      - 'components/rate_adjusting_pcm_ring/**'
+      - '.github/workflows/pcm-quality.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  quality:
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-quality.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    with:
+      source-directory: components/rate_adjusting_pcm_ring
+      code_ref: ${{ github.sha }}
+      fast_only: ${{ github.event_name == 'push' }}
+      samplerate_adapter_repository: cpeter1207/rpt-advanced-DSP
+      samplerate_adapter_tag: rptadv-samplerate-adapter/v0.2.0-alpha.4

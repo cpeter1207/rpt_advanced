@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=${prefix}/include
+abi_version=@ABI_VERSION@
+
+Name: librptadvcontrollerapi
+Description: Controller authoring and OpenAPI ABI for rpt_advanced
+Version: @VERSION@
+Libs: -L${libdir} -lrptadvcontrollerapi
+Cflags: -I${includedir}
