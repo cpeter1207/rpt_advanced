@@ -1,6 +1,6 @@
 //! Level decisions from bounded observations, outside the serial audio callback.
 
-use crate::status_meter::SpeechLevels;
+use crate::status_meter::{SpeechCapture, SpeechLevels};
 use rpt_advanced_core::audio::DtmfDetector;
 
 const SAFE_VOICE_PEAK_DBFS: f64 = -3.0;
@@ -12,29 +12,156 @@ const DTMF_WINDOW: usize = 1_920;
 const DTMF_FREQUENCIES: [f64; 8] = [697.0, 770.0, 852.0, 941.0, 1209.0, 1336.0, 1477.0, 1633.0];
 const DTMF_KEYS: &[u8; 16] = b"123A456B789C*0#D";
 
-fn voice_gain_delta(levels: SpeechLevels) -> Option<f64> {
+fn usable_voice(levels: SpeechLevels) -> Option<(f64, f64, f64)> {
     // Include the positive digital rail when native PCM uses signed 16-bit scaling.
     let peak = levels
         .peak_dbfs
         .filter(|value| value.is_finite() && *value < -0.001)?;
-    levels.rms_dbfs.filter(|value| value.is_finite())?;
-    let lufs = levels.lufs.filter(|value| value.is_finite())?;
-    Some((TARGET_VOICE_LUFS - lufs).min(SAFE_VOICE_PEAK_DBFS - peak))
+    let rms = levels.rms_dbfs.filter(|value| value.is_finite())?;
+    Some((peak, rms, levels.lufs.filter(|value| value.is_finite())?))
 }
 
-pub(crate) fn fit_voice_gain(levels: SpeechLevels, current_gain: f64) -> Option<f64> {
-    let gain = (current_gain + voice_gain_delta(levels)?).clamp(-30.0, 30.0);
-    let corrected = shifted_speech_levels(levels, gain - current_gain);
-    (corrected.peak_dbfs? <= SAFE_VOICE_PEAK_DBFS
-        && (corrected.lufs? - TARGET_VOICE_LUFS).abs() <= VOICE_AVERAGE_TOLERANCE)
-        .then_some(gain)
+fn voice_in_spec(peak: f64, lufs: f64) -> bool {
+    peak <= SAFE_VOICE_PEAK_DBFS && (lufs - TARGET_VOICE_LUFS).abs() <= VOICE_AVERAGE_TOLERANCE
 }
 
-pub(crate) fn shifted_speech_levels(levels: SpeechLevels, delta: f64) -> SpeechLevels {
-    SpeechLevels {
-        peak_dbfs: levels.peak_dbfs.map(|level| level + delta),
-        rms_dbfs: levels.rms_dbfs.map(|level| level + delta),
-        lufs: levels.lufs.map(|level| level + delta),
+fn fit_voice_gain(source_peak: f64, source_lufs: f64) -> Option<f64> {
+    let gain = (TARGET_VOICE_LUFS - source_lufs)
+        .min(SAFE_VOICE_PEAK_DBFS - source_peak)
+        .clamp(-30.0, 30.0);
+    voice_in_spec(source_peak + gain, source_lufs + gain).then_some(gain)
+}
+
+/// Evidence for one continuous transmission. Accumulate window energy at a
+/// common reference gain so refinements do not count the applied gain twice.
+#[derive(Default)]
+pub(crate) struct VoiceCalibration {
+    pub(crate) levels: Option<SpeechLevels>,
+    pub(crate) frames: u64,
+    source_energy: f64,
+    source_square_sum: f64,
+    source_peak_dbfs: Option<f64>,
+    pub(crate) trial_gain: Option<f64>,
+    pub(crate) confirmed: Option<(f64, SpeechLevels)>,
+    pub(crate) next_gain: Option<f64>,
+    pub(crate) confirmable: bool,
+    pub(crate) converged: bool,
+}
+
+impl VoiceCalibration {
+    pub(crate) fn observe(&mut self, levels: SpeechLevels, frames: usize, configured_gain: f64) {
+        let gain = self.trial_gain.unwrap_or(configured_gain);
+        if let Some(peak) = levels.peak_dbfs.filter(|peak| peak.is_finite()) {
+            let source = peak - gain;
+            self.source_peak_dbfs = Some(
+                self.source_peak_dbfs
+                    .map_or(source, |prior| prior.max(source)),
+            );
+        }
+        // Silence and short carrier tails cannot establish loudness. They can
+        // disqualify the headroom of either the current or last confirmed gain.
+        if frames != 0
+            && levels.lufs.is_none()
+            && levels.rms_dbfs.is_none_or(f64::is_finite)
+            && levels.peak_dbfs.is_none_or(|peak| {
+                peak.is_finite()
+                    && peak <= SAFE_VOICE_PEAK_DBFS
+                    && self
+                        .confirmed
+                        .is_none_or(|(prior, _)| peak + (prior - gain) <= SAFE_VOICE_PEAK_DBFS)
+            })
+        {
+            if let (Some((prior, verified)), Some(peak)) =
+                (&mut self.confirmed, self.source_peak_dbfs)
+            {
+                verified.peak_dbfs = Some(peak + *prior);
+                if self.confirmable {
+                    self.levels = Some(*verified);
+                }
+            }
+            return;
+        }
+        let was_confirmable = self.confirmable;
+        self.levels = Some(levels);
+        self.confirmed = None;
+        self.confirmable = false;
+        self.converged = false;
+        self.next_gain = None;
+        let Some((peak, rms, lufs)) = usable_voice(levels).filter(|_| frames != 0) else {
+            return;
+        };
+        let source_peak = self.source_peak_dbfs.expect("measured window peak");
+        self.source_energy += 10_f64.powf((lufs - gain) / 10.0) * frames as f64;
+        self.source_square_sum += 10_f64.powf((rms - gain) / 10.0) * frames as f64;
+        self.frames += frames as u64;
+        let source_lufs = 10.0 * (self.source_energy / self.frames as f64).log10();
+        let integrated = SpeechLevels {
+            peak_dbfs: Some(source_peak + gain),
+            rms_dbfs: Some(10.0 * (self.source_square_sum / self.frames as f64).log10() + gain),
+            lufs: Some(source_lufs + gain),
+        };
+        self.levels = Some(integrated);
+        // The end of an in-range talk may contain a quieter final word. It
+        // contributes to the whole observation and must retain peak headroom.
+        // The first measurement of a new gain must qualify on its own.
+        let verified_gain =
+            voice_in_spec(peak, lufs) || (was_confirmable && frames < SpeechCapture::WINDOW_FRAMES);
+        self.confirmable = verified_gain && voice_in_spec(source_peak + gain, source_lufs + gain);
+        self.confirmed = self.confirmable.then_some((gain, integrated));
+        if let Some(target) = fit_voice_gain(source_peak, source_lufs) {
+            // Tighten from one loudness unit for the first complete window to
+            // the console gain control's 0.1 dB resolution with more speech.
+            let resolution =
+                (SpeechCapture::WINDOW_FRAMES as f64 / self.frames as f64).clamp(0.1, 1.0);
+            self.converged = self.confirmable && (target - gain).abs() <= resolution;
+            if target != gain && !self.converged && (!self.confirmable || was_confirmable) {
+                self.next_gain = Some(target);
+            }
+        }
+    }
+
+    /// A window queued during native staging may belong to either gain. It
+    /// cannot establish a measurement. Keep the last confirmation only if the
+    /// observed levels support it under either interpretation.
+    pub(crate) fn check_retiring_window(
+        &mut self,
+        levels: SpeechLevels,
+        frames: usize,
+        old_gain: f64,
+    ) {
+        let Some((confirmed, _)) = self.confirmed else {
+            return;
+        };
+        let safe = frames != 0
+            && [old_gain, self.trial_gain.unwrap_or(old_gain)]
+                .into_iter()
+                .all(|gain| {
+                    let delta = confirmed - gain;
+                    if levels.lufs.is_some() {
+                        usable_voice(levels).is_some_and(|(peak, _, lufs)| {
+                            voice_in_spec(peak + delta, lufs + delta)
+                        })
+                    } else {
+                        levels.rms_dbfs.is_none_or(f64::is_finite)
+                            && levels.peak_dbfs.is_none_or(|peak| {
+                                peak.is_finite()
+                                    && peak < -0.001
+                                    && peak + delta <= SAFE_VOICE_PEAK_DBFS
+                            })
+                    }
+                });
+        if !safe {
+            self.confirmed = None;
+        }
+    }
+
+    /// Only PCM observed after activating this gain may confirm the trial.
+    pub(crate) fn begin_trial(&mut self, gain: f64) {
+        self.trial_gain = Some(gain);
+        self.levels = None;
+        self.confirmable = false;
+        self.converged = false;
+        self.next_gain = None;
     }
 }
 
@@ -358,44 +485,80 @@ mod tests {
     }
 
     #[test]
-    fn voice_gain_targets_integrated_loudness_with_peak_headroom() {
-        let levels = |peak, rms, lufs| SpeechLevels {
-            peak_dbfs: Some(peak),
-            rms_dbfs: Some(rms),
-            lufs: Some(lufs),
-        };
-        assert_eq!(voice_gain_delta(levels(-18.0, -28.0, -27.0)), Some(4.0));
-        assert_eq!(voice_gain_delta(levels(-11.0, -31.0, -27.0)), Some(4.0));
-        assert_eq!(voice_gain_delta(levels(-4.0, -28.0, -27.0)), Some(1.0));
-        assert_eq!(voice_gain_delta(levels(-6.0, -21.0, -19.0)), Some(-4.0));
-        assert_eq!(voice_gain_delta(levels(f64::NAN, -28.0, -27.0)), None);
+    fn voice_fit_targets_gated_loudness_with_peak_headroom_and_gain_bounds() {
+        assert_eq!(fit_voice_gain(-18.0, -27.0), Some(4.0));
+        assert_eq!(fit_voice_gain(-4.0, -27.0), Some(1.0));
+        assert_eq!(fit_voice_gain(-6.0, -19.0), Some(-4.0));
+        assert_eq!(fit_voice_gain(-11.0, -39.0), None);
+        assert_eq!(fit_voice_gain(-65.0, -74.0), None);
+        assert_eq!(fit_voice_gain(27.5, 4.5), None);
     }
 
     #[test]
-    fn voice_gain_refuses_pcm_that_has_already_clipped() {
-        assert_eq!(
-            voice_gain_delta(SpeechLevels {
-                peak_dbfs: Some(0.0),
-                rms_dbfs: Some(-24.0),
-                lufs: Some(-23.0),
-            }),
-            None
-        );
+    fn voice_refines_from_gain_normalized_energy_and_only_confirms_measured_windows() {
+        let window = |peak, lufs| SpeechLevels {
+            peak_dbfs: Some(peak),
+            rms_dbfs: Some(lufs),
+            lufs: Some(lufs),
+        };
+        let mut voice = VoiceCalibration::default();
+        voice.observe(window(-26.0, -33.0), 144_000, 0.0);
+        assert!(!voice.confirmable);
+        let gain = voice.next_gain.unwrap();
+        assert!((gain - 10.0).abs() < 1e-9);
+        voice.begin_trial(gain);
+        assert!(voice.levels.is_none());
+        assert!(!voice.confirmable);
+        voice.observe(window(-16.0, -23.0), 144_000, 0.0);
+        assert!(voice.converged);
+        assert!(voice.next_gain.is_none());
+        voice.observe(window(-10.0, -17.0), 72_000, 0.0);
+        assert!(voice.confirmable);
+        let expected = 10.0 - 10.0 * ((4.0 + 10_f64.powf(0.6)) / 5.0).log10();
+        assert!((voice.next_gain.unwrap() - expected).abs() < 1e-9);
+        for invalid in [
+            window(0.0, -23.0),
+            window(f64::NAN, -23.0),
+            window(-6.0, f64::NAN),
+        ] {
+            voice.observe(invalid, 144_000, 0.0);
+            assert!(!voice.confirmable);
+            assert!(!voice.converged);
+            assert!(voice.next_gain.is_none());
+        }
+        assert_eq!(voice.frames, 360_000);
     }
 
     #[test]
-    fn voice_gain_fits_a_clean_capture_with_realistic_crest_factor() {
-        let levels = |peak, rms, lufs| SpeechLevels {
-            peak_dbfs: Some(peak),
-            rms_dbfs: Some(rms),
+    fn voice_integrates_a_quiet_last_word_and_refines_sub_decibel_errors() {
+        let level = |lufs| SpeechLevels {
+            peak_dbfs: Some(-12.0),
+            rms_dbfs: Some(lufs - 1.0),
             lufs: Some(lufs),
         };
-        assert_eq!(fit_voice_gain(levels(-18.0, -28.0, -27.0), 0.0), Some(4.0));
-        assert_eq!(fit_voice_gain(levels(-11.0, -31.0, -27.0), 0.0), Some(4.0));
-        assert_eq!(fit_voice_gain(levels(-4.0, -28.0, -27.0), 0.0), Some(1.0));
-        assert_eq!(fit_voice_gain(levels(-11.0, -40.0, -39.0), 0.0), None);
-        assert_eq!(fit_voice_gain(levels(-65.0, -75.0, -74.0), 0.0), None);
-        assert_eq!(fit_voice_gain(levels(-2.0, -26.0, -25.0), -29.5), None);
+        let mut steady = VoiceCalibration::default();
+        for _ in 0..10 {
+            steady.observe(level(-23.0), 144_000, 0.0);
+        }
+        steady.observe(level(-32.0), 24_000, 0.0);
+        let (gain, integrated) = steady.confirmed.unwrap();
+        assert_eq!(gain, 0.0);
+        let expected = -23.0 + 10.0 * ((30.0 + 0.5 * 10_f64.powf(-0.9)) / 30.5).log10();
+        assert!((integrated.lufs.unwrap() - expected).abs() < 1e-9);
+        assert!((integrated.rms_dbfs.unwrap() - (expected - 1.0)).abs() < 1e-9);
+        assert_eq!(integrated.peak_dbfs, Some(-12.0));
+        let mut fine = VoiceCalibration::default();
+        fine.observe(level(-23.3), 144_000, 0.0);
+        assert!(fine.converged);
+        for _ in 0..3 {
+            fine.observe(level(-23.3), 144_000, 0.0);
+        }
+        assert!(!fine.converged);
+        let refined = fine.next_gain.unwrap();
+        assert!((refined - 0.3).abs() < 1e-9);
+        fine.begin_trial(refined);
+        fine.observe(level(-23.0), 144_000, 0.0);
+        assert!(fine.converged);
     }
 
     #[test]

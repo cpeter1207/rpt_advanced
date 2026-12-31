@@ -278,7 +278,7 @@ impl KWeight {
 }
 
 /// Complete programme statistics for one bounded commissioning speech sample.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SpeechLevels {
     pub(crate) peak_dbfs: Option<f64>,
     pub(crate) rms_dbfs: Option<f64>,
@@ -299,7 +299,7 @@ const SPEECH_BLOCKS: usize = 30;
 
 impl SpeechCapture {
     const BLOCK: usize = NATIVE_RATE as usize / 10;
-    pub(crate) const DURATION_MS: u64 = SPEECH_BLOCKS as u64 * 100;
+    pub(crate) const WINDOW_FRAMES: usize = SPEECH_BLOCKS * Self::BLOCK;
 
     pub(crate) fn new() -> Self {
         Self {
@@ -312,16 +312,25 @@ impl SpeechCapture {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.weighted_blocks.fill(0.0);
         self.weight.reset();
+        self.clear_window();
+    }
+
+    /// Keep filter history across contiguous windows of the same transmission.
+    pub(crate) fn clear_window(&mut self) {
+        self.weighted_blocks.fill(0.0);
         self.frames = 0;
         self.peak = 0.0;
         self.square_sum = 0.0;
     }
 
-    pub(crate) fn observe(&mut self, samples: &[f32]) {
-        let remaining = self.weighted_blocks.len() * Self::BLOCK - self.frames;
-        for &sample in samples.iter().take(remaining) {
+    pub(crate) fn frames(&self) -> usize {
+        self.frames
+    }
+
+    pub(crate) fn observe(&mut self, samples: &[f32]) -> usize {
+        let take = samples.len().min(Self::WINDOW_FRAMES - self.frames);
+        for &sample in &samples[..take] {
             let pcm = f64::from(sample);
             let weighted = self.weight.apply(pcm);
             self.peak = self.peak.max(pcm.abs());
@@ -329,12 +338,19 @@ impl SpeechCapture {
             self.weighted_blocks[self.frames / Self::BLOCK] += weighted * weighted;
             self.frames += 1;
         }
+        take
     }
 
     pub(crate) fn levels(&self) -> Option<SpeechLevels> {
-        // Allow for PTT and callback block alignment around the three-second prompt.
-        if self.frames < (SPEECH_BLOCKS - 2) * Self::BLOCK {
+        // A shorter tail still contributes a measured peak. Loudness requires
+        // at least one complete 400 ms BS.1770 gating window.
+        if self.frames == 0 {
             return None;
+        }
+        if self.square_sum == 0.0 {
+            // K-weighting can still ring after speech ends. A window containing
+            // only digital silence contributes no new loudness measurement.
+            return Some(SpeechLevels::default());
         }
         let windows = self.weighted_blocks[..self.frames / Self::BLOCK]
             .windows(4)

@@ -618,20 +618,30 @@ test('commissioning tests a radio-less talk button, speaker, and microphone with
   const next = dialog.getByRole('button', { name: 'Next', exact: true });
   await next.click();
   await expect(dialog.getByRole('heading', { name: 'Microphone calibration' })).toBeFocused();
+  await expect(dialog.getByText(/hold the talk button and aim for at least 30 seconds.*keep speaking longer/i)).toBeVisible();
   await expect(dialog.getByRole('combobox', { name: 'Radio operation' })).toHaveCount(0);
   await expect(dialog.getByRole('combobox', { name: 'Squelch type' })).toHaveCount(0);
   await expect(dialog.getByText(/check the receive and transmit frequencies/i)).toHaveCount(0);
   const microphoneInput = dialog.getByRole('slider', { name: /^Microphone input level/ });
   await microphoneInput.press('ArrowLeft');
   await expect(microphoneInput).toHaveValue('499');
-  await expect(dialog.getByRole('slider', { name: /^Microphone gain/ })).toBeEnabled();
+  const microphoneGain = dialog.getByRole('slider', { name: /^Microphone gain/ });
+  await microphoneGain.press('ArrowRight');
+  await expect(microphoneGain).toHaveValue('0.1');
   await dialog.getByRole('button', { name: 'Start check', exact: true }).click();
   await expect(dialog.getByText('Press and hold the talk button.', { exact: true })).toBeVisible();
-  const inputWrite = writes.findIndex(({ body }) => body?.settings?.capture_gain === 499);
+  await expect(microphoneInput).toBeDisabled();
+  await expect(microphoneGain).toBeDisabled();
+  const inputWrite = writes.findIndex(({ body }) => body?.settings?.capture_gain === 499 && body.settings.rx_gain_db === 0.1);
   expect(inputWrite).toBeGreaterThan(-1);
   expect(writes.findIndex(({ body }) => body?.kind === 'voice')).toBeGreaterThan(inputWrite);
   voice = { state: 'running', prompt: 'record_voice' };
   await expect(dialog.getByText('Speak normally while holding the talk button.', { exact: true })).toBeVisible();
+  await expect(microphoneInput).toBeDisabled();
+  await expect(microphoneGain).toBeDisabled();
+  voice = { state: 'running', prompt: 'confirm_voice' };
+  await expect(dialog.getByRole('status').filter({ hasText: 'The microphone level is in range.' }))
+    .toHaveText('The microphone level is in range. You can release the talk button now or keep speaking for a more accurate setting.');
   voice = { state: 'passed' };
   await expect(dialog.getByText('Verified', { exact: true })).toBeVisible();
   await next.click();
@@ -1960,21 +1970,32 @@ test('commissioning stops a running receiver probe before requesting a transmit 
 
 test('commissioning waits for transmitter release before checking voice if the hardware becomes keyed', async ({ page }) => {
   let keyedOutsideSetup = false;
-  const { dialog, writes } = await installCommissioning(page, { commissioningResponse: ({ method, path, body, state }) => {
-    if (body?.action === 'stop') keyedOutsideSetup = false;
-    if (keyedOutsideSetup && method === 'GET' && path === session) state.observations.physical_ptt = true;
-  } });
+  let voice = { state: 'running', prompt: 'confirm_voice' };
+  const { dialog, writes } = await installCommissioning(page, {
+    progress: kind => kind === 'voice' ? voice : undefined,
+    commissioningResponse: ({ method, path, body, state }) => {
+      if (body?.action === 'stop') keyedOutsideSetup = false;
+      if (keyedOutsideSetup && method === 'GET' && path === session) state.observations.physical_ptt = true;
+    },
+  });
   await dialog.getByRole('button', { name: 'Test interface', exact: true }).click();
   const next = dialog.getByRole('button', { name: 'Next', exact: true });
   for (const heading of ['Configure the port', 'Receive voice calibration']) {
     await next.click();
     await expect(dialog.getByRole('heading', { name: heading, exact: true })).toBeFocused();
   }
+  await expect(dialog.getByText(/hold push-to-talk and aim for at least 30 seconds.*keep speaking longer/i)).toBeVisible();
   keyedOutsideSetup = true;
   await page.waitForResponse(async response => response.request().method() === 'GET' && new URL(response.url()).pathname === session &&
     (await response.json()).observations.physical_ptt === true);
   const start = writes.length;
   await dialog.getByRole('button', { name: 'Start check', exact: true }).click();
+  const prompt = dialog.locator('[role="status"][aria-live="polite"][aria-atomic="true"]');
+  await expect(prompt).toHaveText('The receive level is in range. You can release push-to-talk now or keep speaking for a more accurate setting.');
+  await expect(dialog.getByText('Verified', { exact: true })).toHaveCount(0);
+  voice = { state: 'running', prompt: 'unkey_radio' };
+  await expect(prompt).toHaveText('Release the test radio’s push-to-talk now.');
+  voice = { state: 'passed' };
   await expect(dialog.getByText('Verified', { exact: true })).toBeVisible();
   expect(writes.slice(start).map(({ body }) => body?.action)).toEqual(['stop', 'measure']);
 });

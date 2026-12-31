@@ -672,6 +672,8 @@ pub enum MeasurementPrompt {
     MeasureNoise,
     /// Speak normally while the controller samples the keyed receiver.
     RecordVoice,
+    /// The current receive gain is in range so the operator may release or continue speaking.
+    ConfirmVoice,
     /// Send the DTMF digits specified by the measurement.
     SendDigits,
     /// Hold the carrier steady while the decoder settles.
