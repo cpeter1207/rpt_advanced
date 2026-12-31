@@ -133,12 +133,18 @@ def is_test_source(filename: str) -> bool:
     )
 
 
-def coverage(report: Path) -> None:
+def coverage(report: Path, production_sources: set[Path] | None = None) -> None:
     """Require every executable source line/branch, unioning duplicate LLVM instances."""
     data = json.loads(report.read_text(encoding="utf-8"))
     lines = {}
     branches = {}
     test_ranges_by_source = {}
+
+    def measured(filename: str) -> bool:
+        return not is_test_source(filename) and (
+            production_sources is None or Path(filename).resolve() in production_sources
+        )
+
     assert data["data"], "missing coverage instrumentation"
     for unit in data["data"]:
         code_regions = {
@@ -148,7 +154,7 @@ def coverage(report: Path) -> None:
             if region[7] == 0 and 0 < region[4] < 2**63 - 1
         }
         for source in unit["files"]:
-            if is_test_source(source["filename"]):
+            if not measured(source["filename"]):
                 continue
             segments = source.get("segments", [])
             test_ranges = get_test_only_ranges(source["filename"])
@@ -177,7 +183,7 @@ def coverage(report: Path) -> None:
                         in code_regions
                     )
     for key, counts in branch_records(data):
-        if is_test_source(key[0]) or any(
+        if not measured(key[0]) or any(
             start <= key[1] <= end for start, end in test_ranges_by_source[key[0]]
         ):
             continue
@@ -185,6 +191,10 @@ def coverage(report: Path) -> None:
         for arm, count in enumerate(counts):
             assert count >= 0, f"invalid branch count: {key}"
             arms[arm] |= count > 0
+    if production_sources is not None:
+        observed = {Path(filename).resolve() for filename, _ in lines}
+        missing_sources = production_sources - observed
+        assert not missing_sources, f"missing API sources: {missing_sources}"
     assert lines, "missing lines instrumentation"
     missing = [key for key, covered in lines.items() if not covered]
     assert not missing, f"production lines coverage below 100%: {missing}"
@@ -194,4 +204,7 @@ def coverage(report: Path) -> None:
 
 
 if __name__ == "__main__":
-    coverage(Path(sys.argv[1]))
+    # The controller API contract has its own complete source and coverage gate.
+    root = Path(__file__).resolve().parents[1] / "src"
+    sources = {p.resolve() for p in root.rglob("*.rs") if not is_test_source(str(p))}
+    coverage(Path(sys.argv[1]), sources)

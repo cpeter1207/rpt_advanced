@@ -61,7 +61,7 @@ dist:
 	mkdir -p build
 	tar --exclude=__pycache__ --transform 's,^,$(SOURCE)/,' -czf build/$(SOURCE).tar.gz \
 		AGENTS.md QUALITY.md COPYING Cargo.toml Cargo.lock rust-toolchain.toml README.md \
-		Makefile Doxyfile .github containers src tests systemd debian
+		Makefile Doxyfile .github containers src tests systemd debian components/librptadvcontrollerapi/src/contract
 
 debian-package-check: dist
 	mkdir -p build/debian-source

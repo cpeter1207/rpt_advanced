@@ -10,7 +10,7 @@ default = ["authoring"]
 authoring = ["dep:rpt-advanced-core", "dep:rptadv-json"]
 
 [dependencies]
-rptadv-controller-routes = { git = "https://github.com/cpeter1207/librptadvcontrollerapi", rev = "a9d5ec43a9fe6959cbc800a2c4f4aebc4d00a667", features = ["presentation"] }
+rptadv-controller-routes = { path = "../../services/api/components/librptadvcontrollerapi/src/contract", features = ["presentation"] }
 rptadv-peer-support = { path = "../peer-support", default-features = false }
 rpt-advanced-core = { path = "../core", optional = true }
 rptadv-json = { path = "../json", optional = true }
