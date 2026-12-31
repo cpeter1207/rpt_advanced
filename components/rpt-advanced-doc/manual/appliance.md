@@ -46,8 +46,8 @@ first-port setup before enabling a transmitter.
 
 On a provisioned appliance, **System Management** requires the global
 `web_console` and `system_administration` grants. If the controller stops,
-open `/?view=management` on the same console host. Check **Operation
-receipts** before starting another job. **Restart controller** interrupts
+open `/?view=management` on the same console host. Check **Job Status**
+before starting another job. **Restart controller** interrupts
 radio traffic and calls. **Reboot appliance** also disconnects the console.
 
 With an authorized local CLI account, check the station after a restart
@@ -61,30 +61,35 @@ Check that `status.ready` is true and that `status.active_revision` is
 the expected revision. See [the CLI reference](../man/rpt-advanced-cli.1.md)
 for connection options.
 
+## Find help and manage the appliance
+
+Open **Help** on the console toolbar. Expand a category and select a chapter
+or subsection. Search for words in the manual to narrow the list. Reopen
+Help after upgrading `rpt-advanced-doc` to read the updated manual.
+
+In **System Management**, open **Packages**. Switch from **Available updates**
+to **All installed packages** to check installed versions. The package list
+refreshes every 15 minutes. Select **Refresh packages** to check now. Use the actions
+in a package row to upgrade that package or select **Roll Back**. Check **Job Status**
+for progress and the outcome before starting another upgrade.
+
+Open **Logs** and browse folders under `/var/log`. Select a file to read,
+search or download a snapshot. Close and reopen it to see newer entries.
+
 ## Back up the active configuration
 
-These console steps apply to console alpha7 with provisioned management
-alpha2 or alpha4. Keep a configuration backup for restoring settings,
-a recovery export for recovering keys and a complete offline card copy for rollback.
+Keep a configuration backup for restoring settings, a recovery export for
+recovering keys and a complete offline card copy for rollback.
 
 1. Finish pending edits. Wait for the intended configuration to become
    active. The backup can run while the station operates.
-2. Open **Backup destination**. Choose **Local storage** or a destination
-   already prepared by your administrator. Select **Save destination** if
-   you changed it. Check that **Active storage** matches **Requested
-   storage** and shows **Ready**.
-3. Open **Backups** and select **Create backup**. Wait for **Completed**
-   in the receipt. Locate the verified entry and record its time, backup ID,
-   revision and active destination ID.
-4. Keep a copy off the appliance. Preserve both files with their original
+2. Open **Backups** and select **Create backup** to save to local storage.
+   Check **Job Status** for completion. Locate the verified entry and record
+   its time, backup ID, revision and active destination ID.
+3. Keep a copy off the appliance. Preserve both files with their original
    names, `<backup-id>.rpt` and `<backup-id>.json`. The encrypted archive
    needs its matching completion record. The service checks the destination
    identity too.
-
-For network storage the console offers NFS, SMB, OneDrive, Dropbox and
-Google Drive. SMB and cloud destinations require an approved appliance
-profile. Confirm that your administrator has prepared and verified the
-destination before relying on it for recovery.
 
 For recurring backups, open **Backup schedule**, enable **Scheduled
 backups**, set the time and select **Save schedule**. Check the schedule
@@ -116,7 +121,7 @@ controller to install the configuration and starts it again.
    the two backup files before continuing.
 2. Select **Restore backup** on that entry, check the ID and choose
    **Confirm** once.
-3. If the connection drops, reopen **Operation receipts** and follow the
+3. If the connection drops, reopen **Job Status** and follow the
    original operation. If recovery is pending, allow it to finish at the
    next startup. Do not resubmit the restore. For an unknown outcome,
    verify the appliance state before taking another action.

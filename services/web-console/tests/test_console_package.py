@@ -23,7 +23,7 @@ def check_package(artifact: Path | None, staging: Path) -> Path:
             [
                 "dpkg-query",
                 "-W",
-                "-f=${Package}\n${Architecture}\n${Depends}\n",
+                "-f=${Package}\n${Architecture}\n${Depends}\n${Recommends}\n",
                 PACKAGE,
             ],
             text=True,
@@ -32,11 +32,11 @@ def check_package(artifact: Path | None, staging: Path) -> Path:
     else:
         fields = [
             subprocess.check_output(["dpkg-deb", "-f", artifact, name], text=True).strip()
-            for name in ("Package", "Architecture", "Depends")
+            for name in ("Package", "Architecture", "Depends", "Recommends")
         ]
         subprocess.run(["dpkg-deb", "-x", artifact, staging], check=True)
         share = staging / SHARE.relative_to("/")
-    assert fields == [PACKAGE, "all", "nginx"], fields
+    assert fields == [PACKAGE, "all", "nginx", "rpt-advanced-doc"], fields
     assert {path.name for path in (share / "www").iterdir()} == {
         "assets",
         "index.html",
@@ -81,6 +81,9 @@ def check_nginx(share: Path, work: Path) -> None:
     upstream = work / "api.sock"
     static = (share / "nginx/console-static.conf").read_text()
     static = static.replace(f"root {SHARE}/www;", f"root {share}/www;")
+    manual = work / "manual"
+    manual.mkdir()
+    static = static.replace("/usr/share/doc/rpt-advanced-doc/", f"{manual}/")
     site = (share / "nginx/separate-console-site.conf").read_text()
     site = "\n".join(line for line in site.splitlines() if not line.lstrip().startswith(("ssl_", "proxy_ssl_")))
     site = site.replace("listen 443 ssl;", f"listen unix:{endpoint};")
@@ -130,6 +133,18 @@ http {{
             status, _, revalidated = request(endpoint, "/?view=diagnostics", conditional)
             assert status == 200 and revalidated == html
             assert b'<meta name="rpt-api-root" content="/api/v1/">' in html
+
+            (manual / "index.html").write_bytes(b"guide")
+            chapter = manual / "install.html"
+            chapter.write_bytes(b"first")
+            assert request(endpoint, "/help/")[2] == b"guide"
+            status, headers, contents = request(endpoint, "/help/install.html")
+            assert status == 200 and contents == b"first" and "ETag" not in headers
+            chapter.write_bytes(b"later")
+            status, _, contents = request(endpoint, "/help/install.html",
+                                          {"If-Modified-Since": headers["Last-Modified"]})
+            assert status == 200 and contents == b"later"
+            assert request(endpoint, "/help/absent.html")[0] == 404
 
             assets = re.findall(rb'(?:src|href)="\./(assets/[^"/]+)"', html)
             assert {Path(asset.decode()).suffix for asset in assets} == {".js", ".css"}

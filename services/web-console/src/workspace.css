@@ -1,0 +1,6 @@
+.console-library .port-settings-header input { inline-size: 100%; min-inline-size: 0; }
+.console-library .port-settings-content { box-shadow: 0 .25rem .8rem rgb(0 0 0 / 9%); overflow-wrap: anywhere; }
+.console-library .port-settings-categories :is(h2,h3) { font-size: inherit; margin-block: var(--space-2); }
+@media (width < 48rem) {
+  .console-library .port-settings-grid { grid-template-columns: minmax(0,1fr); }
+}

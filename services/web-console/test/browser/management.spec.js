@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { test, expect } from './runner.js';
 import { installFixture, homeHeading } from './fixture.js';
 import AxeBuilder from '@axe-core/playwright';
@@ -9,7 +10,7 @@ const destination = '596dd6b0-6b6b-41db-af84-ec4dbae417ff';
 const csrf = 'ab9eeb6c36f2497f98ec81fe67e60ca2';
 const link = path => ({ href: root + path });
 const command = name => ({ action: name });
-const entry = { _links: Object.fromEntries(['health', 'operations', 'packages', 'backup-schedule', 'backups', 'backup-destination']
+const entry = { _links: Object.fromEntries(['health', 'logs', 'operations', 'packages', 'backup-schedule', 'backups', 'backup-destination']
   .map(name => ['rpt:' + name, link(name + '/')]).concat([['describedby', link('openapi.json')]])) };
 const api = { paths: Object.fromEntries(['operations/{boot_id}/{request_id}/', 'backup-schedule/', 'backup-destination/']
   .map(path => [root + path, { put: {
@@ -91,9 +92,10 @@ async function management(page, options = {}) {
     if (state.unavailable === path) return send({}, 503);
     if (state.receipts[path]) {
       const { configuration } = state.receipts[path];
-      return send({ configuration, receipt: state.outcome ?? { state: 'succeeded' } });
+      return send({ configuration, receipt: state.receipts[path].receipt?.state === 'succeeded' ? state.receipts[path].receipt : state.outcome ?? { state: 'succeeded' } });
     }
-    return records[path] ? send(records[path]) : send({}, 404);
+    const resource = records[path] ?? records[path.split('?updates')[0]];
+    return resource ? send(resource) : send({}, 404);
   });
   return state;
 }
@@ -121,11 +123,11 @@ test('independent discovery and a single boot-scoped operation across controller
   expect(path).toMatch(new RegExp('^operations/' + boot + '/[0-9a-f-]{36}/$'));
   state.unavailable = path;
   await expect(page.getByText(/Checking the same receipt/)).toBeVisible({ timeout: 8000 });
-  await button(page, 'Home').click();
+  await button(page, 'Back').click();
   await button(page, 'System Management').click();
   state.unavailable = null;
   state.outcome = { state: 'succeeded' };
-  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
+  await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
   expect(state.writes).toHaveLength(1);
   expect(state.requests.filter(url => url === path).length).toBeGreaterThan(1);
 });
@@ -148,12 +150,11 @@ test('inventory pages, observed versions and disruption prompts are visible on a
   } } });
   await open(page);
   await button(page, 'Packages').click();
-  await expect(page.getByText('radio:arm64', { exact: true })).toBeVisible();
+  await expect(page.getByRole('rowheader', { name: 'radio:arm64' })).toBeVisible();
   await expect(page.getByText('On hold', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: /Upgrade held/ })).toHaveCount(0);
-  await button(page, 'Next page').click();
   await expect(page.getByText('last:arm64')).toBeVisible();
-  await button(page, 'First page').click();
+  await page.locator('summary').filter({ hasText: 'radio:arm64' }).click();
   await confirm(page, /Upgrade .*radio:arm64/);
   await expect(page.getByText('Reboot required')).toBeVisible();
   await expect(page.getByText(/Skipped.*held-back:all/)).toBeVisible();
@@ -165,13 +166,13 @@ test('inventory pages, observed versions and disruption prompts are visible on a
   expect(state.writes).toHaveLength(1);
   await confirm(page, 'Upgrade all packages');
   await expect.poll(() => state.writes[1]?.configuration.action).toEqual(command('upgrade_all_packages'));
-  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
+  await page.locator('.port-settings-disclosure > summary').click();
+  await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
   await button(page, 'System').click();
   await confirm(page, 'Reboot appliance');
   await expect.poll(() => state.writes[2]?.configuration.action).toEqual(command('reboot_host'));
-  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
-  await button(page, 'Backup destination').click();
-  await expect(page.getByText('Ready', { exact: true })).toBeVisible();
+  await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
+  await expect(button(page, 'Backup destination')).toHaveCount(0);
   const audit = await new AxeBuilder({ page }).analyze();
   expect(audit.violations).toEqual([]);
   await page.locator('html').evaluate(element => { element.dir = 'rtl'; element.style.fontSize = '125%'; });
@@ -183,29 +184,29 @@ test('restore pins both IDs, waits for boot recovery and reports rollback withou
   await open(page);
   await button(page, 'Backups').click();
   await button(page, 'Create backup').click();
-  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
+  await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
   expect(state.writes[0].configuration.action).toEqual(command('create_backup'));
   state.outcome = { state: 'running', detail: 'recovery_pending' };
   await button(page, 'Restore backup').click();
   const dialog = page.getByRole('dialog');
   await expect(dialog).toContainText(backup);
   await button(dialog, 'Confirm').click();
+  state.receipts[state.writes[0].path].receipt = { state: 'succeeded' };
   const pending = page.getByRole('status').filter({ hasText: /Recovery can finish the next time the appliance starts/ });
   await expect(pending).toContainText('Do not submit the restore again.');
   await expect(button(page, 'Restore backup')).toBeDisabled();
   await expect(button(page, 'Create backup')).toBeDisabled();
   state.outcome = { state: 'failed', error: 'activation_failed', result: { rolled_back: true } };
-  await expect(page.getByText(/previous configuration was restored/)).toBeVisible();
+  await expect(page.getByText(/previous configuration was restored/).first()).toBeVisible();
   await expect(pending).toHaveCount(0);
   expect(state.writes).toHaveLength(2);
   expect(state.writes[1].configuration.action).toEqual({ action: 'restore_backup', backup_id: backup, destination_id: destination });
   await page.reload();
-  await expect(page.getByText('Failed', { exact: true })).toBeVisible();
-  await button(page, /Previous operation.*2/).click();
-  await expect.poll(() => state.requests.at(-1)).toBe(state.writes[0].path);
+  await expect(page.getByText('Failed', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
 });
 
-test('schedule editing and destination switches use conditional writes and provider-specific public fields', async ({ page }) => {
+test('schedule editing retains conditional writes and hides destinations', async ({ page }) => {
   const state = await management(page);
   await open(page);
   await button(page, 'Backups').click();
@@ -214,47 +215,6 @@ test('schedule editing and destination switches use conditional writes and provi
   await button(page, 'Save schedule').click();
   await expect(page.getByText(/Next backup/)).toBeVisible();
   expect(state.writes[0].configuration).toEqual({ enabled: true, at: 'every day at 18:30' });
-  await button(page, 'Backup destination').click();
-  const type = page.getByLabel('Storage type');
-  await type.selectOption('smb');
-  await page.getByLabel('Server').fill('backup.local');
-  await page.getByLabel('Share name').fill('station');
-  await expect(page.getByLabel('Approved profile')).toContainText('media');
-  await expect(page.getByLabel('Approved profile')).not.toContainText('office');
-  await page.getByLabel('Approved profile').selectOption('media');
-  await button(page, 'Save destination').click();
-  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
-  expect(state.writes[1].configuration).toEqual({ kind: 'smb', server: 'backup.local', share: 'station', profile: 'media' });
-  await type.selectOption('onedrive');
-  await page.getByLabel('Approved profile').selectOption('office');
-  await page.getByLabel('Folder').fill('backups/site');
-  const response = Promise.withResolvers();
-  state.switchResponse = response.promise;
-  state.outcome = { state: 'running' };
-  await button(page, 'Save destination').click();
-  await expect.poll(() => state.writes[2]?.configuration).toEqual({ kind: 'onedrive', profile: 'office', path: 'backups/site' });
-  await expect(type).toBeDisabled();
-  await expect(page.getByLabel('Folder')).toBeDisabled();
-  response.resolve();
-  await expect(page.getByText('Running', { exact: true })).toBeVisible();
-  await expect(page.getByText(/Requested storage.*OneDrive/)).toBeVisible();
-  await expect(type).toBeDisabled();
-  state.outcome = { state: 'succeeded' };
-  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
-  await expect(type).toBeEnabled();
-  await type.selectOption('nfs');
-  await page.getByLabel('Server').fill('archive.local');
-  await page.getByLabel('Export path').fill('/exports');
-  state.reject = 412;
-  await button(page, 'Save destination').click();
-  await expect(page.getByText(/changed since/)).toBeVisible();
-  expect(state.writes[3].configuration).toEqual({ kind: 'nfs', server: 'archive.local', path: '/exports' });
-  await expect(page.getByLabel('Server')).toHaveValue('archive.local');
-  state.reject = 409;
-  await type.selectOption('local');
-  await button(page, 'Save destination').click();
-  await expect(page.getByText(/operation is already/)).toBeVisible();
-  expect(state.writes[4].configuration).toEqual({ kind: 'local' });
 });
 
 test('incomplete discovery is recoverable and withdrawn access removes active controls', async ({ page }) => {
@@ -266,7 +226,7 @@ test('incomplete discovery is recoverable and withdrawn access removes active co
   await expect(page.getByText(/Check the entered values/)).toBeVisible();
   await expect(page.getByText(/Could not verify/)).toBeVisible();
   await expect(button(page, 'Reboot appliance')).toBeDisabled();
-  state.faults = { 'packages/': 412 };
+  state.faults = { 'packages/?updates=true': 412 };
   await button(page, 'Refresh').click();
   await button(page, 'Packages').click();
   await expect(page.getByText(/changed since/)).toBeVisible();
@@ -290,11 +250,6 @@ test('a pending switch, detached storage and the latest scheduled receipt are in
     },
   });
   await open(page);
-  await expect(page.getByText(/System jobs are unavailable/)).toBeVisible();
-  await button(page, 'Backup destination').click();
-  await expect(page.getByText('No storage mounted')).toBeVisible();
-  await expect(page.getByText(/Changing backup destination/)).toBeVisible();
-  await expect(page.getByText(/storage change failed/)).toBeVisible();
   await expect(button(page, 'Save destination')).toHaveCount(0);
   await button(page, 'Backups').click();
   await expect(page.getByText(/No verified backups/)).toBeVisible();
@@ -304,7 +259,7 @@ test('a pending switch, detached storage and the latest scheduled receipt are in
   await expect(page.getByText('Queued')).toBeVisible();
   await expect(button(page, 'Create backup')).toBeDisabled();
   state.outcome = { state: 'succeeded' };
-  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
+  await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
   state.reject = 403;
   await button(page, 'Save schedule').click();
   await expect(page.getByText(/requires system administrator/)).toBeVisible();
@@ -345,10 +300,96 @@ test('navigating away cancels a receipt read, never the accepted action', async 
   const pending = page.waitForRequest(req => req.method() === 'GET' && req.url().includes('/operations/' + boot));
   await confirm(page, 'Restart controller');
   await pending;
-  await button(page, 'Home').click();
+  await button(page, 'Back').click();
   unblock();
   await expect(homeHeading(page)).toHaveText('River County Radio');
   await button(page, 'System Management').click();
-  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
+  await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
   expect(state.writes).toHaveLength(1);
+});
+
+test('a log dialog searches the opened snapshot and downloads identical bytes', async ({ page }) => {
+  const record = { name: 'debug.log', id: 'abc', size: 12, directory: false };
+  const state = await management(page, { records: {
+    'logs/': { entries: [record, { name: 'apt', directory: true, id: 'apt' }] },
+    'logs/?path=apt': { entries: [record] },
+    'logs/?path=abc': { data: btoa('First\n'), _links: { next: link('logs/?path=abc&at=1.12-6') } },
+    'logs/?path=abc&at=1.12-6': { data: btoa('Other\n') },
+  } });
+  await open(page);
+  await button(page, 'Logs').click();
+  await page.getByRole('button', { name: /apt Folder/ }).click();
+  await page.getByRole('button', { name: /debug\.log/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'debug.log' });
+  const text = dialog.getByRole('region', { name: 'debug.log' });
+  await expect(text).toContainText('First');
+  await expect(text).toContainText('Other');
+  const find = dialog.getByRole('searchbox');
+  await find.fill('FIRST');
+  await expect(text).not.toContainText('Other');
+  await expect(dialog.getByRole('status')).toContainText('1');
+  const next = page.waitForEvent('download');
+  await dialog.getByRole('link', { name: 'Download log' }).click();
+  const download = await next;
+  expect(download.suggestedFilename()).toBe('debug.log');
+  expect(await readFile(await download.path(), 'utf8')).toBe('First\nOther\n');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: /debug\.log/ })).toBeFocused();
+  await button(page, '/var/log /').click();
+  await expect(page.getByRole('button', { name: /apt Folder/ })).toBeVisible();
+  expect(state.requests.filter(path => path === 'logs/?path=abc')).toHaveLength(1);
+});
+
+test('logs report unavailable paths and retire a denied file request', async ({ page }) => {
+  const state = await management(page, { faults: { 'logs/': 404 }, records: {
+    'logs/': { entries: [{ name: 'auth.log', id: 'auth', size: 1, directory: false }] },
+  } });
+  await open(page);
+  await button(page, 'Logs').click();
+  await expect(page.getByRole('alert')).toContainText(/verify/);
+  state.faults = { 'logs/?path=auth': 404 };
+  await button(page, 'Packages').click();
+  await button(page, 'Logs').click();
+  const file = page.getByRole('button', { name: /auth\.log/ });
+  await file.click();
+  await expect(page.getByRole('dialog').getByRole('alert')).toBeVisible();
+  await page.keyboard.press('Escape');
+  state.faults['logs/?path=auth'] = 403;
+  await file.click();
+  await expect(page.getByText(/requires system administrator/)).toBeVisible();
+});
+
+test('updates are the default, refresh is a job and rollback confirms the advertised version', async ({ page }) => {
+  const state = await management(page, { records: {
+    'packages/?updates=true': { _embedded: { item: [] } },
+    'packages/': { _embedded: { item: [
+      { package_id: 'example:arm64', installed_version: '2', rollback_version: '1' },
+    ] } },
+  } });
+  await open(page);
+  await button(page, 'Packages').click();
+  await expect(page.getByText('No matching packages.')).toBeVisible();
+  await button(page, 'Refresh').click();
+  await expect.poll(() => state.writes[0]?.configuration.action).toEqual(command('refresh_packages'));
+  await page.getByRole('combobox').selectOption('all');
+  await page.locator('summary').filter({ hasText: 'example:arm64' }).click();
+  await confirm(page, 'Roll Back');
+  await expect.poll(() => state.writes[1]?.configuration.action).toEqual({
+    action: 'rollback_package', package_id: 'example:arm64', candidate_version: '1',
+  });
+  await expect(page.getByRole('heading', { name: 'Job Status' })).toBeVisible();
+  await expect(page.getByText('Completed', { exact: true })).toHaveCount(2);
+});
+
+test('package upgrades queue behind a running job and retain both statuses', async ({ page }) => {
+  const state = await management(page, { outcome: { state: 'running' } });
+  await open(page);
+  await button(page, 'Packages').click();
+  await confirm(page, 'Upgrade all packages');
+  await expect(page.getByText('Running', { exact: true })).toBeVisible();
+  state.outcome = { state: 'queued' };
+  await confirm(page, 'Upgrade all packages');
+  await expect.poll(() => state.writes.length).toBe(2);
+  await expect(page.getByText('Queued', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText(/another operation is already/i)).toHaveCount(0);
 });

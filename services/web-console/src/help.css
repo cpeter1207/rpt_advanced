@@ -1,0 +1,7 @@
+.manual-navigation summary { cursor: pointer; padding-block: .45rem; overflow-wrap: anywhere; }
+.manual-navigation summary :is(h2, h3) { display: inline; color: inherit; }
+.operator-manual { line-height: 1.6; max-inline-size: 72ch; }
+.operator-manual pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: var(--space-3); background: var(--surface-tint); }
+.operator-manual table { width: 100%; border-collapse: collapse; }
+.operator-manual :is(th, td) { padding: var(--space-2); text-align: start; vertical-align: top; border-bottom: 1px solid var(--divider); }
+.operator-manual .manual-link { display: inline; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-decoration: underline; text-underline-offset: .15em; min-block-size: 0; }
