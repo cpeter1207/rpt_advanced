@@ -1,8 +1,8 @@
 PROJECT_NAME = rpt_advanced
 OUTPUT_DIRECTORY = build/docs
-INPUT = /usr/include/rptadv-system-gpiod/rptadv_gpiod_adapter.h \
+INPUT = rust/product/include/rptadv_product.h \
+        /usr/include/rptadv-system-gpiod/rptadv_gpiod_adapter.h \
         /usr/include/rptadv-system-hwmon/rptadv_hwmon_adapter.h \
-        rust/product/include/rptadv_product.h \
         rust/control-abi/include/rptadv_control_adapter.h \
         rust/control-standalone-adapter/include/rptadv_control_standalone_adapter.h \
         rust/file-adapter/include/rptadv_file_adapter.h \
