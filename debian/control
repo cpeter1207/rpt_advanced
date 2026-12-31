@@ -13,7 +13,7 @@ Build-Depends: debhelper-compat (= 13), cargo (>= 1.88), rustc (>= 1.88), python
  librptadv-system-resolver-dev (>= 0.1.0),
  librate-adjusting-pcm-ring3-dev (>= 3.0.0~alpha9),
  librptadv-samplerate-adapter-dev (>= 0.2.0~alpha3),
- librptadv-codec-dev (>= 0.1.0~alpha2),
+ librptadv-codec-dev (>= 0.1.0~alpha3-1.deb13),
  librptadv-iax2-client-dev (>= 0.1.0~alpha17),
  librptadvtone-dev (>= 0.1.0~alpha1),
  librptadvmorse-dev (>= 0.1.0~alpha1-1),
