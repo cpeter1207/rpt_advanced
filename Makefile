@@ -16,9 +16,8 @@ CFLAGS ?= -O2 -g
 HEADERS := rust/product/include/rptadv_product.h rust/control-abi/include/rptadv_control_adapter.h rust/control-standalone-adapter/include/rptadv_control_standalone_adapter.h rust/file-adapter/include/rptadv_file_adapter.h rust/speech-adapter/include/rptadv_speech_adapter.h rust/media-support/include/rptadv_media_types.h
 CPPFLAGS += $(addprefix -I,$(dir $(HEADERS)))
 CPPFLAGS += -I/usr/include/rptadv-system-jitter -I/usr/include/rptadv-system-resolver
+CPPFLAGS += -I/usr/include/rptadv-system-gpiod -I/usr/include/rptadv-system-hwmon
 CPPFLAGS += -I$(or $(RPTADV_CODEC_INCLUDE),/usr/include/rptadv-codec)
-HEADERS += rust/gpiod-adapter/include/rptadv_gpiod_adapter.h
-HEADERS += rust/hwmon-adapter/include/rptadv_hwmon_adapter.h
 MEDIA_ADAPTERS := file speech
 STANDALONE_ADAPTERS := control_standalone
 NETWORK_ADAPTERS := jitter resolver
@@ -30,7 +29,7 @@ STANDALONE_LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.1,$
 SITE_LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.1,$(SITE_ADAPTERS)))
 RUST_OUTPUT := $(abspath $(CARGO_TARGET_DIR))/release
 SHIPPED_RUST_PACKAGES := rpt-advanced-standalone rpt-advanced-cli rptadv-product \
-	$(addprefix rptadv-,$(addsuffix -adapter,$(subst _,-,$(MEDIA_ADAPTERS) $(STANDALONE_ADAPTERS) $(SITE_ADAPTERS))))
+	$(addprefix rptadv-,$(addsuffix -adapter,$(subst _,-,$(MEDIA_ADAPTERS) $(STANDALONE_ADAPTERS))))
 RUST_BUILD_SELECTION = $(addprefix -p ,$(SHIPPED_RUST_PACKAGES))
 TEST_ENV = LIBRARY_PATH="$(RUST_OUTPUT):$$LIBRARY_PATH" LD_LIBRARY_PATH="$(CURDIR)/build:$$LD_LIBRARY_PATH" RPT_ADVANCED_LIBDIR="$(CURDIR)/build"
 NATIVE_REVIEW_TEST := tests/managed_station_fixture/run_reviews.py
@@ -58,12 +57,12 @@ build:
 	mkdir -p $@
 
 # Cargo owns incremental dependency tracking; Make never enumerates Rust source files.
-$(NETWORK_LIBRARIES): build/%: /usr/lib/$(multiarch)/% | build
+$(NETWORK_LIBRARIES) $(SITE_LIBRARIES): build/%: /usr/lib/$(multiarch)/% | build
 	ln -sfn "$<" "$@"
 
-rust-build: sherpa-build $(NETWORK_LIBRARIES) | build
+rust-build: sherpa-build $(NETWORK_LIBRARIES) $(SITE_LIBRARIES) | build
 	$(CARGO) build --locked --release $(RUST_BUILD_SELECTION)
-	@set -e; for name in $(STANDALONE_ADAPTERS) $(SITE_ADAPTERS); do \
+	@set -e; for name in $(STANDALONE_ADAPTERS); do \
 		install -p -m 0755 "$(RUST_OUTPUT)/librptadv_$${name}_adapter.so" "build/librptadv_$${name}_adapter.so.1"; \
 	done
 	@set -e; for name in $(MEDIA_ADAPTERS); do \
@@ -102,7 +101,7 @@ standalone-check: standalone-build sherpa-check
 	python3 tests/test_standalone_service.py
 	python3 tests/test_package_combinations.py
 
-$(LIBRARIES) $(STANDALONE_LIBRARIES) $(SITE_LIBRARIES): rust-build
+$(LIBRARIES) $(STANDALONE_LIBRARIES): rust-build
 	@test -f $@
 
 artifacts: all product-abi-check
@@ -225,13 +224,13 @@ build/test_radio_interlock: tests/test_radio_interlock.c | build
 radio-interlock-check: build/test_radio_interlock
 	./build/test_radio_interlock
 
-build/test_site_gpio_abi: tests/test_site_gpio_abi.c rust/gpiod-adapter/include/rptadv_gpiod_adapter.h | build
+build/test_site_gpio_abi: tests/test_site_gpio_abi.c /usr/include/rptadv-system-gpiod/rptadv_gpiod_adapter.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG $< -ldl -o $@
 
 site-gpio-check: build/test_site_gpio_abi build/librptadv_gpiod_adapter.so.1
 	./build/test_site_gpio_abi "$(CURDIR)/build/librptadv_gpiod_adapter.so.1"
 
-build/test_site_hwmon_abi: tests/test_site_hwmon_abi.c rust/hwmon-adapter/include/rptadv_hwmon_adapter.h | build
+build/test_site_hwmon_abi: tests/test_site_hwmon_abi.c /usr/include/rptadv-system-hwmon/rptadv_hwmon_adapter.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG $< -ldl -o $@
 
 site-hwmon-check: build/test_site_hwmon_abi build/librptadv_hwmon_adapter.so.1
@@ -251,7 +250,8 @@ install-site-development:
 	install -d $(DESTDIR)$(libdir)
 	@set -e; for name in $(SITE_ADAPTERS); do \
 		ln -sfn "librptadv_$${name}_adapter.so.1" "$(DESTDIR)$(libdir)/librptadv_$${name}_adapter.so"; \
-		install -D -m 0644 "rust/$$name-adapter/include/rptadv_$${name}_adapter.h" \
+		install -d "$(DESTDIR)$(prefix)/include/rpt_advanced/$$name"; \
+		ln -sfn "../../rptadv-system-$$name/rptadv_$${name}_adapter.h" \
 			"$(DESTDIR)$(prefix)/include/rpt_advanced/$$name/rptadv_$${name}_adapter.h"; \
 	done
 
@@ -262,9 +262,9 @@ standalone-install: standalone-build install-jitter-development install-site-dev
 	install -m 0755 $(RUST_OUTPUT)/rpt-advanced $(DESTDIR)$(prefix)/bin/rpt-advanced
 	install -m 0755 $(RUST_OUTPUT)/rpt-advanced-cli $(DESTDIR)$(prefix)/bin/rpt-advanced-cli
 	install -m 0755 build/librptadv_product.so.3 $(MEDIA_LIBRARIES) \
-		$(STANDALONE_LIBRARIES) $(SITE_LIBRARIES) \
+		$(STANDALONE_LIBRARIES) \
 		$(DESTDIR)$(libdir)/
-	@set -e; for name in $(NETWORK_ADAPTERS); do \
+	@set -e; for name in $(NETWORK_ADAPTERS) $(SITE_ADAPTERS); do \
 		soname="librptadv_$${name}_adapter.so.1"; \
 		ln -sfn "../$$soname" "$(DESTDIR)$(libdir)/$$soname"; \
 	done

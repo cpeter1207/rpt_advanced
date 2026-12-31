@@ -228,9 +228,9 @@ def staged(root: Path, stage: Path, multiarch: str) -> None:
         assert (stage / link).readlink() == Path(soname)
         header = Path(f"usr/include/rpt_advanced/{name}/rptadv_{name}_adapter.h")
         expected.add(header)
-        assert (stage / header).read_bytes() == (
-            root / f"rust/{name}-adapter/include/rptadv_{name}_adapter.h"
-        ).read_bytes()
+        assert (stage / header).readlink() == Path(
+            f"../../rptadv-system-{name}/rptadv_{name}_adapter.h"
+        )
     link = library / "librptadv_resolver_adapter.so"
     expected.add(link)
     assert (stage / link).is_symlink()
@@ -325,9 +325,9 @@ def staged(root: Path, stage: Path, multiarch: str) -> None:
     assert found == expected, (
         f"staged manifest: missing={expected - found}, extra={found - expected}"
     )
-    for name in (JITTER, RESOLVER):
+    for name in (JITTER, RESOLVER, GPIOD, HWMON):
         assert (stage / library / name).readlink() == Path("..") / name
-    for name in EXPORTS.keys() - {JITTER, RESOLVER}:
+    for name in EXPORTS.keys() - {JITTER, RESOLVER, GPIOD, HWMON}:
         assert (stage / library / name).read_bytes() == (
             root / "build" / name
         ).read_bytes()
@@ -1177,7 +1177,7 @@ def verify_stage_policy() -> None:
         library = "usr/lib/test-linux-gnu/rpt_advanced"
         for name in EXPORTS:
             write(root, f"build/{name}")
-            if name in (JITTER, RESOLVER):
+            if name in (JITTER, RESOLVER, GPIOD, HWMON):
                 (stage / library).mkdir(parents=True, exist_ok=True)
                 (stage / library / name).symlink_to(Path("..") / name)
             else:
@@ -1209,8 +1209,11 @@ def verify_stage_policy() -> None:
         for destination, source in speech_assets(root, Path(library)).items():
             write(stage, str(destination), source.read_text())
         for name, soname in (("gpiod", GPIOD), ("hwmon", HWMON)):
-            write(root, f"rust/{name}-adapter/include/rptadv_{name}_adapter.h")
-            write(stage, f"usr/include/rpt_advanced/{name}/rptadv_{name}_adapter.h")
+            header_dir = stage / f"usr/include/rpt_advanced/{name}"
+            header_dir.mkdir(parents=True)
+            (header_dir / f"rptadv_{name}_adapter.h").symlink_to(
+                f"../../rptadv-system-{name}/rptadv_{name}_adapter.h"
+            )
             (stage / library / f"librptadv_{name}_adapter.so").symlink_to(soname)
         write(
             stage,
