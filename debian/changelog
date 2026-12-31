@@ -1,3 +1,9 @@
+rpt-advanced (0.1.0~alpha42-1) unstable; urgency=medium
+
+  * Build the peer and phone codec clients using the installed Rust SDK.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 31 Dec 2026 02:27:00 +0000
+
 rpt-advanced (0.1.0~alpha41-1) unstable; urgency=medium
 
   * Use the independently packaged site GPIO and hardware monitoring

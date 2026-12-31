@@ -280,7 +280,7 @@ def test_codec_packages_require_the_provenance_release() -> None:
     stanzas = package_stanzas()
     source = (ROOT / "debian/control").read_text().split("\n\n", 1)[0]
     minimum = "0.1.0~alpha2"
-    assert f"librptadv-codec-dev (>= {minimum})" in source
+    assert "librptadv-codec-dev (>= 0.1.0~alpha3-1.deb13)" in source
     runtime = depends(stanzas["rpt-advanced"])
     for codec in (
         "g711",
