@@ -155,7 +155,7 @@ test('inventory pages, observed versions and disruption prompts are visible on a
   await expect(page.getByText('On hold', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: /Upgrade held/ })).toHaveCount(0);
   await expect(page.getByText('last:arm64')).toBeVisible();
-  const menu = button(page, 'Actions for radio:arm64');
+  const menu = page.getByRole('button', { name: /Actions for .*radio:arm64/ });
   await expect(menu).toHaveAttribute('aria-haspopup', 'menu');
   await menu.press('ArrowDown');
   const upgrade = page.getByRole('menuitem', { name: /Upgrade .*radio:arm64/ });
@@ -388,7 +388,7 @@ test('updates are the default, refresh is a job and rollback confirms the advert
   await button(page, 'Refresh').click();
   await expect.poll(() => state.writes[0]?.configuration.action).toEqual(command('refresh_packages'));
   await page.getByRole('combobox').selectOption('all');
-  await button(page, 'Actions for example:arm64').click();
+  await page.getByRole('button', { name: /Actions for .*example:arm64/ }).click();
   await page.getByRole('menuitem', { name: 'Roll Back' }).click();
   await button(page.getByRole('dialog'), 'Confirm').click();
   await expect.poll(() => state.writes[1]?.configuration.action).toEqual({
