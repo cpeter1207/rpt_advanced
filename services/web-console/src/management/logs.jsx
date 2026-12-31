@@ -49,10 +49,9 @@ function LogFile({ api, file, t, onDenied, close }) {
         <a href={view.link} download={file.name}><ControlIcon name="download" />{t('management-log-download')}</a>
       </div>
       <p role="status">{matches && t('management-log-matches', { count: matches.length })}</p>
-      <pre className="log-snapshot" role="region" aria-label={file.name} tabIndex={0}>
-        {matches ? matches.join('\n') : view.text}
-      </pre>
-    </> : <p role="status">{t('management-loading')}</p>}
+      <textarea className="log-snapshot" readOnly autoFocus spellCheck={false} aria-label={file.name}
+        value={matches ? matches.join("\n") : view.text} />
+    </> : <p role="status">{t('management-log-loading')}</p>}
   </SettingsModal>;
 }
 

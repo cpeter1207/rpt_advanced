@@ -1,3 +1,10 @@
+rpt-advanced-console (0.1.0~alpha14) unstable; urgency=medium
+
+  * Use Settings package action menus, omit missing timestamps and focus the
+    read-only log viewer when its contents arrive.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 31 Dec 2026 22:00:00 +0000
+
 rpt-advanced-console (0.1.0~alpha13) unstable; urgency=medium
 
   * Require the operator manual and reload the active nginx site after upgrades.

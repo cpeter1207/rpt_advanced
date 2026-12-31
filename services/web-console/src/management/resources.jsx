@@ -1,3 +1,4 @@
+import { ActionPopup } from '../configuration/action-menu.jsx';
 import { useState, useEffect } from 'react';
 import { ControlIcon } from '../icons.jsx';
 import { ScheduleBuilder } from '../configuration/schedule-builder.jsx';
@@ -137,7 +138,7 @@ export function Packages(props) {
     </div>
     {inventory.error ? <p role="alert">{t(message(inventory.error))}</p> : !items ?
       <p role="status">{t('management-loading')}</p> : <>
-      <p>{updated ? t('management-index', { date: dateTime(updated, locale) }) : t('management-index-unknown')}</p>
+      {updated != null && <p>{t('management-index', { date: dateTime(updated, locale) })}</p>}
       {items.length ? <div className="inventory-scroll" tabIndex={0} role="region" aria-label={t('management-packages')}>
         <table>
           <thead><tr>{['name','version','available','actions'].map(key => <th scope="col" key={key}>{t('management-' + key)}</th>)}</tr></thead>
@@ -145,14 +146,12 @@ export function Packages(props) {
             <tr key={package_id}>
               <th scope="row"><bdi>{package_id}</bdi>{held && <p>{t('management-on-hold')}</p>}</th>
               <td>{installed_version}</td><td>{candidate_version || '—'}</td>
-              <td>{(eligible || rollback_version) && <details>
-                <summary>{t('management-actions')} <span className="visually-hidden">{package_id}</span></summary>
-                {eligible && <button type="button" disabled={busy} onClick={() => ask({ action: 'upgrade_package', package_id, candidate_version })}>
-                  {t('management-upgrade', { name: package_id })}</button>}
-                {rollback_version && <button type="button" disabled={busy}
-                  onClick={() => ask({ action: 'rollback_package', package_id, candidate_version: rollback_version })}>
-                  {t('management-rollback_package')}</button>}
-              </details>}</td>
+              <td>{(eligible || rollback_version) && <ActionPopup t={t} title={t('management-package-actions', { name: package_id })} items={[
+                ...(eligible ? [{ key: 'upgrade', icon: 'download', label: t('management-upgrade', { name: package_id }),
+                  disabled: busy, dialog: true, activate: () => ask({ action: 'upgrade_package', package_id, candidate_version }) }] : []),
+                ...(rollback_version ? [{ key: 'rollback', icon: 'back', label: t('management-rollback_package'),
+                  disabled: busy, dialog: true, activate: () => ask({ action: 'rollback_package', package_id, candidate_version: rollback_version }) }] : []),
+              ]} />}</td>
             </tr>)}</tbody>
         </table>
       </div> : <p role="status">{t('management-none')}</p>}
