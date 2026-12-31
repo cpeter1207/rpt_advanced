@@ -46,6 +46,13 @@ jobs:
   push-preflight:
     if: github.event_name == 'push'
     uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-preflight.yml@6a25fe3f15eafae61a7deba6fe32a102e0d826ce
+  cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/component-cache-main.yml@b0c0a6b5474937a77e5195452bc7c9d289f9343a
   quality:
     if: github.event_name != 'push'
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-product-quality.yml@c8a1a6b01ceb411c341a0d8bde5b340a7c4031b2
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-product-quality.yml@b0c0a6b5474937a77e5195452bc7c9d289f9343a
