@@ -166,10 +166,12 @@ function Scalar({ schema: declared, keyName, name, path, value, update, context,
   const type = variants.has(currentType) ? currentType : variants.keys().next().value;
   const schema = variants.get(type) ?? declared;
   const isRigMode = profile === 'memories' && keyName === 'mode' || profile === 'limits' && path.at(-2) === 'modes';
-  const portLanguage = context.portSetup && pointer(path) === '/configuration/language';
-  const languageOptions = ['en-US', 'en-GB', 'en-CA', 'en-AU', 'es-US', 'es-MX', 'es-ES', 'fr-CA', 'fr-FR',
-    'de-DE', 'it-IT', 'pt-BR', ...(globalThis.navigator?.languages ?? [])];
-  const choices = portLanguage ? schema.enum ?? [...new Set(languageOptions)]
+  const portLanguage = pointer(path) === '/configuration/language';
+  const installed = context.entry?.body?._embedded?.['rpt:message-locales']?.locales;
+  const languageOptions = Array.isArray(installed)
+    ? [...new Set(installed.filter(locale => typeof locale === 'string' && locale && (!schema.enum || schema.enum.includes(locale))))]
+    : schema.enum ?? [];
+  const choices = portLanguage ? languageOptions
     : isRigMode ? rigModes(context.rigModel, schema.enum) : schema.enum;
   const languageNames = portLanguage ? new Intl.DisplayNames(undefined, { type: 'language', languageDisplay: 'standard' }) : null;
   const languageName = tag => {
