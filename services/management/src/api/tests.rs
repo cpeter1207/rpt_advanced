@@ -34,6 +34,7 @@ impl Services for Fixture {
             Call::Destination => {
                 Ok(json!({"configuration":{"kind":"local"},"status":{"ready":true,"profiles":[]}}))
             }
+            Call::Logs { path } if path == "Z29uZQ" => Err("missing"),
             Call::Logs { path } => Ok(json!({"path":path,"entries":[]})),
             Call::Backups => Ok(json!([])),
             Call::Packages => Ok(
@@ -527,4 +528,22 @@ fn frequent_backups_cannot_permanently_consume_manual_request_capacity() {
         .unwrap();
     assert_eq!(receipt.body["receipt"]["state"], "succeeded");
     assert_eq!(host.sent.get(), LIMIT as u32 + 22);
+}
+
+#[test]
+fn log_lookup_preserves_missing_files_and_rejects_unrecognized_queries() {
+    let mut ledger = Ledger::new();
+    let host = Fixture::default();
+    let read =
+        |ledger: &mut Ledger, path| ledger.handle(&host, &identity(), &Request::get(path), 0);
+    let reply = read(&mut ledger, "logs/?path=YXB0").unwrap();
+    assert_eq!(reply.body["path"], "YXB0");
+    assert_eq!(
+        read(&mut ledger, "logs/?path=Z29uZQ").unwrap_err(),
+        "missing"
+    );
+    assert_eq!(
+        read(&mut ledger, "logs/?other=test").unwrap_err(),
+        "invalid"
+    );
 }
