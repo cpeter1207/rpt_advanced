@@ -23,20 +23,21 @@ def check_package(artifact: Path | None, staging: Path) -> Path:
             [
                 "dpkg-query",
                 "-W",
-                "-f=${Package}\n${Architecture}\n${Depends}\n${Recommends}\n",
+                "-f=${Package}\n${Architecture}\n${Depends}\n",
                 PACKAGE,
             ],
             text=True,
         ).splitlines()
         share = SHARE
+        assert Path("/usr/share/doc/rpt-advanced-doc/index.html").is_file()
     else:
         fields = [
             subprocess.check_output(["dpkg-deb", "-f", artifact, name], text=True).strip()
-            for name in ("Package", "Architecture", "Depends", "Recommends")
+            for name in ("Package", "Architecture", "Depends")
         ]
         subprocess.run(["dpkg-deb", "-x", artifact, staging], check=True)
         share = staging / SHARE.relative_to("/")
-    assert fields == [PACKAGE, "all", "nginx", "rpt-advanced-doc"], fields
+    assert fields == [PACKAGE, "all", "nginx, rpt-advanced-doc"], fields
     assert {path.name for path in (share / "www").iterdir()} == {
         "assets",
         "index.html",

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+# The running nginx workers retain the old static routes until a reload.
+if [ "$1" = configure ] && [ -s /run/nginx.pid ]; then
+    nginx -t
+    invoke-rc.d nginx reload
+fi
+
+#DEBHELPER#
+
+exit 0
