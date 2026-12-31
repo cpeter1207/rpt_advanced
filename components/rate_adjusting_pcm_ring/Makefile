@@ -132,13 +132,16 @@ test: all
 	$(MAKE) $(C_INTEGRATION_BINARY)
 	LD_LIBRARY_PATH="$(CURDIR)/build:$(SAMPLERATE_ADAPTER_LIBDIR):$$LD_LIBRARY_PATH" ./$(C_INTEGRATION_BINARY)
 
-$(C_INTEGRATION_BINARY): $(C_INTEGRATION_SOURCE) $(C_ALLOCATION_GUARD) $(HEADER) $(LIBRARY_LINK) | build
-	$(CC) $(C_WARNINGS) -Iinclude $(C_INTEGRATION_SOURCE) $(C_ALLOCATION_GUARD) -Lbuild -L$(SAMPLERATE_ADAPTER_LIBDIR) \
+build/%.o: tests/%.c $(HEADER) | build
+	$(CC) $(C_WARNINGS) -Iinclude -c $< -o $@
+
+$(C_INTEGRATION_BINARY): build/plc_integration.o build/allocation_guard.o $(LIBRARY_LINK) | build
+	$(CC) build/plc_integration.o build/allocation_guard.o -Lbuild -L$(SAMPLERATE_ADAPTER_LIBDIR) \
 		-l$(CRATE) -Wl,-rpath,'$$ORIGIN' \
 		-Wl,-rpath-link,$(SAMPLERATE_ADAPTER_LIBDIR) -o $@
 
-$(C_SMOKE_BINARY): $(C_SMOKE_SOURCE) $(HEADER) $(LIBRARY_LINK) | build
-	$(CC) $(C_WARNINGS) -Iinclude $< -Lbuild -L$(SAMPLERATE_ADAPTER_LIBDIR) \
+$(C_SMOKE_BINARY): build/descriptor_smoke.o $(LIBRARY_LINK) | build
+	$(CC) $< -Lbuild -L$(SAMPLERATE_ADAPTER_LIBDIR) \
 		-l$(CRATE) -Wl,-rpath,'$$ORIGIN' \
 		-Wl,-rpath-link,$(SAMPLERATE_ADAPTER_LIBDIR) -o $@
 
@@ -211,7 +214,8 @@ debian-package-check: dist adapter-debs
 		"$$source_dir"/debian/copyright "$$source_dir"/debian/*.docs \
 		"$$source_dir"/debian/*.install "$$source_dir"/debian/source/*; \
 	chmod 0755 "$$source_dir"/debian/rules; \
-	cd "$$source_dir" && dpkg-buildpackage -us -uc -b; \
+	cd "$$source_dir" && dpkg-buildpackage -us -uc -b && \
+	cp "target/release/$(LIBRARY_BASENAME).so" "$(DEBIAN_OUTPUT_DIR)/" && \
 	cp "$$build_root"/*.deb "$(DEBIAN_OUTPUT_DIR)/"
 	test -z "$$(find "$(DEBIAN_OUTPUT_DIR)" -maxdepth 1 -type f \
 		\( -name 'librate-adjusting-pcm-ring1_*.deb' -o \
@@ -255,7 +259,11 @@ debian-package-check: dist adapter-debs
 	LD_LIBRARY_PATH="$(CURDIR)/$(DEBIAN_STAGE)/usr/lib/$(DEBIAN_MULTIARCH)" \
 		$(DEBIAN_STAGE)/descriptor-smoke
 
+.PHONY: installed-package-test qualified-platform
 autopkgtest: debian-package-check adapter-debs
+	$(MAKE) installed-package-test
+
+installed-package-test: adapter-debs
 	rm -rf $(AUTOPKGTEST_DIR)
 	mkdir -p $(AUTOPKGTEST_DIR)
 	set -eu; \
@@ -302,6 +310,16 @@ distcheck: dist
 	tar -C build/dist-unpacked -xzf build/$(PACKAGE)-$(PACKAGE_VERSION).tar.gz
 	$(MAKE) -C build/dist-unpacked/$(PACKAGE)-$(PACKAGE_VERSION) \
 		SAMPLERATE_ADAPTER_LIBDIR=$(SAMPLERATE_ADAPTER_LIBDIR) install-check
+
+# The Debian build compiles the source distribution first. Exercise its unstripped
+# library in the workspace and in the installation test of the unpacked source.
+qualified-platform: debian-package-check
+	raw_id=$$($(READELF) -n "$(DEBIAN_OUTPUT_DIR)/$(LIBRARY_BASENAME).so" | awk '/Build ID:/ {print $$3}'); \
+	pkg_id=$$($(READELF) -n "$(DEBIAN_STAGE)/usr/lib/$(DEBIAN_MULTIARCH)/$(LIBRARY_BASENAME).so.$(SOVERSION)" | awk '/Build ID:/ {print $$3}'); \
+	test -n "$$raw_id" && test "$$raw_id" = "$$pkg_id" && echo "Qualified PCM build ID $$raw_id"
+	mkdir -p "$(TARGET_RELEASE)"
+	cp "$(DEBIAN_OUTPUT_DIR)/$(LIBRARY_BASENAME).so" "$(TARGET_LIBRARY)"
+	$(MAKE) CARGO_TARGET_DIR="$(abspath $(CARGO_TARGET_DIR))" test install-check installed-package-test distcheck $(EXTRA_QUALITY_TARGETS)
 
 platform-verify: test coverage install-check autopkgtest distcheck
 
