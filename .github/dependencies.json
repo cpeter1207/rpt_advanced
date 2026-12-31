@@ -1,6 +1,7 @@
 [
   {
     "repository": "rptadv-codec-adapters",
+    "signed_archive": "39c04b9aad6d0dff3aa1bb5925c34ba6dfb14cf8",
     "sha": "641dfa0beeef4056dab8f766e7129c2e35808a64",
     "packages": [
       "librptadv-codec-dev", "librptadv-codec-g7111", "librptadv-codec-pcm1",
