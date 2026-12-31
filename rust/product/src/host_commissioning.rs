@@ -10,9 +10,7 @@ use crate::{
         MeasurementPrompt, MeasurementState, Observations, PortHardware, Reading, ReceiverNoise,
         ResultStatus, Selection, Settings, TestSignal, ToneFamily,
     },
-    commissioning_calibration::{
-        calibrate_dtmf, ctcss_gain_delta, fit_voice_gain, shifted_speech_levels,
-    },
+    commissioning_calibration::{VoiceCalibration, calibrate_dtmf, ctcss_gain_delta},
     commissioning_hardware,
     commissioning_noise::{DEEMPHASIS_CORNER_HZ, NoiseSpectrum},
     commissioning_presets, commissioning_sa818,
@@ -51,6 +49,9 @@ const TRANSMIT_HEARTBEAT_MS: u64 = setup::REFERENCE_HEARTBEAT_SECONDS * 1_000;
 const SQUELCH_SAMPLE_MS: u64 = 750;
 const SQUELCH_STABLE_MS: u64 = 180;
 const GUIDED_RECEIVE_MS: u64 = 24_000;
+const VOICE_OBSERVATION_MS: u64 = 30_000;
+const VOICE_OBSERVATION_FRAMES: u64 =
+    crate::status_meter::NATIVE_RATE as u64 * VOICE_OBSERVATION_MS / 1_000;
 const CTCSS_SETTLE_MS: u64 = 500;
 const CTCSS_LEVEL_WINDOW_MS: u64 = 300;
 const CTCSS_LOCK_MS: u64 = 300;
@@ -182,6 +183,8 @@ impl Drive {
 }
 
 const VOICE_CAPTURE: u64 = 1;
+// A fresh gain trial within an already armed transmission.
+const VOICE_CONTINUATION: u64 = 1 << 63;
 const DTMF_CAPTURE: u64 = 2;
 const DTMF_IDLE_SETTLE_MS: u64 = 750;
 const DTMF_KEYPAD_MS: u64 = 8_000;
@@ -211,7 +214,10 @@ enum ProbeEvent {
         keyed: bool,
         at: u64,
     },
-    Speech(SpeechLevels),
+    Speech {
+        levels: SpeechLevels,
+        frames: usize,
+    },
     Digit(char),
     DtmfComplete(bool),
     Noise {
@@ -225,6 +231,7 @@ struct ReceiveProbe {
     keyed: Option<bool>,
     voiced: bool,
     sent_speech: bool,
+    voice_gap: bool,
     speech: SpeechCapture,
     detector: Option<DtmfDetector>,
     adjusted: Box<[f32]>,
@@ -243,6 +250,7 @@ impl ReceiveProbe {
             keyed: None,
             voiced: false,
             sent_speech: false,
+            voice_gap: false,
             speech: SpeechCapture::new(),
             detector: DtmfDetector::new(false).ok(),
             adjusted: vec![0.0; MAXIMUM_FRAMES].into_boxed_slice(),
@@ -259,8 +267,9 @@ impl ReceiveProbe {
         if self.epochs != request {
             self.epochs = request;
             self.keyed = None;
-            self.voiced = false;
+            self.voiced = request & VOICE_CONTINUATION != 0;
             self.sent_speech = false;
+            self.voice_gap = false;
             self.dtmf_released_at = None;
             self.speech.clear();
             self.count = 0;
@@ -271,6 +280,25 @@ impl ReceiveProbe {
             }
         }
         let previous_keyed = self.keyed;
+        if request & 3 == VOICE_CAPTURE {
+            if self.voiced && !keyed {
+                // Deliver the last measured syllables before the matching release.
+                self.publish_voice_window(request);
+                self.speech.clear();
+                self.voiced = false;
+            }
+            if self.voice_gap {
+                // A full queue lost evidence. Invalidate it before admitting a release.
+                let gap = ProbeEvent::Speech {
+                    levels: SpeechLevels::default(),
+                    frames: 0,
+                };
+                if self.events.push((request, gap)).is_err() {
+                    return;
+                }
+                self.voice_gap = false;
+            }
+        }
         if request != 0
             && self.keyed != Some(keyed)
             && self
@@ -281,18 +309,15 @@ impl ReceiveProbe {
             self.keyed = Some(keyed);
         }
         match request & 3 {
-            VOICE_CAPTURE if !self.sent_speech => {
-                if keyed && (self.voiced || previous_keyed == Some(false)) {
-                    self.voiced = true;
-                    self.speech.observe(samples);
-                }
-                if self.voiced && !keyed {
-                    if let Some(levels) = self.speech.levels() {
-                        self.sent_speech = true;
-                        let _ = self.events.push((request, ProbeEvent::Speech(levels)));
-                    } else {
-                        self.voiced = false;
-                        self.speech.clear();
+            VOICE_CAPTURE if keyed && (self.voiced || previous_keyed == Some(false)) => {
+                self.voiced = true;
+                let mut remaining = samples;
+                while !remaining.is_empty() {
+                    let consumed = self.speech.observe(remaining);
+                    remaining = &remaining[consumed..];
+                    if self.speech.frames() == SpeechCapture::WINDOW_FRAMES {
+                        self.publish_voice_window(request);
+                        self.speech.clear_window();
                     }
                 }
             }
@@ -329,6 +354,16 @@ impl ReceiveProbe {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn publish_voice_window(&mut self, request: u64) {
+        if let Some(levels) = self.speech.levels() {
+            let window = ProbeEvent::Speech {
+                levels,
+                frames: self.speech.frames(),
+            };
+            self.voice_gap |= self.events.push((request, window)).is_err();
         }
     }
 
@@ -578,7 +613,9 @@ struct Check {
     transitions: u8,
     token: u64,
     carrier: Option<(bool, u64)>,
-    speech: Option<SpeechLevels>,
+    voice: VoiceCalibration,
+    voice_released: bool,
+    retiring_voice: Option<(u64, f64)>,
     digits: Vec<char>,
     pcm: Vec<f32>,
     dtmf_carrier_ends: Vec<usize>,
@@ -620,7 +657,9 @@ impl Check {
             token,
             carrier: None,
             original_clips: clips,
-            speech: None,
+            voice: VoiceCalibration::default(),
+            voice_released: false,
+            retiring_voice: None,
             digits: Vec::new(),
             pcm: Vec::new(),
             dtmf_carrier_ends: Vec::new(),
@@ -651,6 +690,15 @@ impl Check {
     }
 
     fn observe_carrier(&mut self, keyed: bool, at: u64) {
+        if self.kind == Measurement::Voice && self.transitions != 0 && at < self.expires {
+            if keyed {
+                self.expires = self.expires.max(at.saturating_add(VOICE_OBSERVATION_MS));
+            } else if self.carrier.is_some_and(|(was_keyed, _)| was_keyed)
+                && (self.voice.levels.is_some() || self.voice.frames != 0)
+            {
+                self.voice_released = true;
+            }
+        }
         self.carrier = Some((keyed, at));
         if matches!(
             self.kind,
@@ -659,26 +707,6 @@ impl Check {
         {
             self.transitions = 1;
         }
-    }
-
-    fn prepare_voice_gain(&mut self, now: u64, current_gain: f64) -> Option<f64> {
-        let levels = self.speech?;
-        self.adjusted = true;
-        if self.clipped || self.original_clips.is_none() || now >= self.expires {
-            return None;
-        }
-        let gain = fit_voice_gain(levels, current_gain)?;
-        if gain == current_gain {
-            self.passed = true;
-        }
-        Some(gain)
-    }
-
-    fn apply_voice_gain(&mut self, delta: f64) {
-        self.speech = self
-            .speech
-            .map(|levels| shifted_speech_levels(levels, delta));
-        self.passed = true;
     }
 
     fn observe_dsp_squelch(&mut self, open: Option<bool>, now: u64) -> bool {
@@ -814,7 +842,6 @@ impl Check {
             }
         }
         (state == MeasurementState::Running
-            && self.speech.is_none()
             && !(self.kind == Measurement::Dtmf && self.dtmf_complete.is_some()))
         .then(|| self.prompt(now))
     }
@@ -844,10 +871,13 @@ impl Check {
             Measurement::Voice => match carrier_after_idle {
                 None => WaitForIdle,
                 Some((false, _)) => KeyRadio,
-                Some((true, began)) if now.saturating_sub(began) < SpeechCapture::DURATION_MS => {
-                    RecordVoice
+                Some((true, _))
+                    if self.voice.converged && self.voice.frames >= VOICE_OBSERVATION_FRAMES =>
+                {
+                    UnkeyRadio
                 }
-                Some((true, _)) => UnkeyRadio,
+                Some((true, _)) if self.voice.confirmable => ConfirmVoice,
+                Some((true, _)) => RecordVoice,
             },
             Measurement::Dtmf | Measurement::DtmfFull => match carrier_after_idle {
                 None => WaitForIdle,
@@ -1104,14 +1134,45 @@ impl ProvisionalRadio {
     fn reading(&mut self) -> Reading {
         let now = self.callbacks.now();
         while let Ok((token, observation)) = self.events.pop() {
-            if let Some(check) = self
-                .measurement
-                .as_mut()
-                .filter(|check| check.token == token)
-            {
+            if let Some(check) = self.measurement.as_mut() {
+                if token != check.token {
+                    // A release may already be queued when a gain trial completes.
+                    // It ends the original transmission even if it rekeyed during staging.
+                    if let Some((_, old_gain)) =
+                        check.retiring_voice.filter(|(prior, _)| *prior == token)
+                        && !check.voice_released
+                        && !check.adjusted
+                    {
+                        match observation {
+                            ProbeEvent::Carrier { keyed: false, at } => {
+                                check.observe_carrier(false, at)
+                            }
+                            ProbeEvent::Speech { levels, frames } => {
+                                check.voice.check_retiring_window(levels, frames, old_gain)
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
                 match observation {
                     ProbeEvent::Carrier { keyed, at } => check.observe_carrier(keyed, at),
-                    ProbeEvent::Speech(levels) => check.speech = Some(levels),
+                    ProbeEvent::Speech { levels, frames }
+                        if !check.voice_released && !check.adjusted =>
+                    {
+                        let prior = check.voice.frames;
+                        check
+                            .voice
+                            .observe(levels, frames, self.settings.rx_gain_db);
+                        if check.voice.frames != prior && now < check.expires {
+                            // A keyed talker can continue beyond thirty seconds. Loss of the
+                            // input stream or management lease still stops the measurement.
+                            check.expires = check
+                                .expires
+                                .max(now.saturating_add(receive_check_window(Measurement::Voice)));
+                        }
+                    }
+                    ProbeEvent::Speech { .. } => {}
                     ProbeEvent::Noise { peak, spectrum } => {
                         check.noise_peak = Some(peak);
                         check.noise_spectrum = spectrum;
@@ -1236,11 +1297,19 @@ impl ProvisionalRadio {
                 self.receiver_noise = Some(ReceiverNoise::Silence);
                 observations.receiver_noise = self.receiver_noise;
             }
-            if let Some(levels) = check.speech {
+            if check.kind == Measurement::Voice {
+                self.callbacks
+                    .probe_until
+                    .store(check.expires, Ordering::Release);
+            }
+            if let Some(levels) = check.voice.levels {
                 observations.voice_peak_dbfs = levels.peak_dbfs;
                 observations.voice_rms_dbfs = levels.rms_dbfs;
                 observations.voice_lufs = levels.lufs;
-                observations.adc_clipped = check.original_clips.map(|_| check.clipped);
+            }
+            if check.kind == Measurement::Voice {
+                observations.adc_clipped =
+                    physical.and(check.original_clips).map(|_| check.clipped);
             }
             check.passed |= now < check.expires
                 && now.saturating_sub(check.started) >= FRESH_MS
@@ -1313,7 +1382,7 @@ impl ProvisionalRadio {
                 MeasurementState::NotApplicable
             } else if now >= check.expires
                 || (check.kind == Measurement::Ctcss && check.clipped)
-                || (check.speech.is_some() && check.adjusted)
+                || (check.kind == Measurement::Voice && check.adjusted)
                 || check.noise_peak.is_some()
                 || (check.kind == Measurement::Dtmf
                     && check.dtmf_complete.is_some()
@@ -1323,10 +1392,19 @@ impl ProvisionalRadio {
             } else {
                 MeasurementState::Running
             };
+            let prompt = match check.result_prompt(now, state, carrier) {
+                Some(MeasurementPrompt::ConfirmVoice | MeasurementPrompt::UnkeyRadio)
+                    if check.kind == Measurement::Voice
+                        && observations.adc_clipped != Some(false) =>
+                {
+                    Some(MeasurementPrompt::RecordVoice)
+                }
+                prompt => prompt,
+            };
             ResultStatus {
                 kind: check.kind,
                 state,
-                prompt: check.result_prompt(now, state, carrier),
+                prompt,
                 received: check.digits.iter().map(char::to_string).collect(),
             }
         });
@@ -1412,10 +1490,6 @@ impl ProvisionalRadio {
         let mut settings = self.settings.clone();
         let mut profile = self.profile.clone();
         match check.kind {
-            Measurement::Voice => {
-                settings.rx_gain_db = check.prepare_voice_gain(now, settings.rx_gain_db)?;
-                profile.settings.rx_audio.input_gain_db = settings.rx_gain_db;
-            }
             Measurement::Dtmf if check.dtmf_complete.is_some() => {
                 check.adjusted = true;
                 self.dtmf_deemphasis = Some(DtmfDeemphasis::Inconclusive);
@@ -2222,7 +2296,18 @@ impl Host {
             return;
         };
         let now = owner.callbacks.now();
-        let _ = owner.reading();
+        let reading = owner.reading();
+        if kind == Measurement::Voice {
+            if self
+                .maintain_voice(now, reading.observations.adc_clipped)
+                .is_err()
+            {
+                let owner = self.commissioning.as_mut().expect("retained owner");
+                owner.stop();
+                owner.closing = true;
+            }
+            return;
+        }
         if kind == Measurement::Ctcss {
             let check = owner.measurement.as_ref().expect("active probe");
             if now >= check.expires || check.clipped {
@@ -2317,13 +2402,10 @@ impl Host {
                 detector_multiplier(settings.dtmf_gain_db),
                 Ordering::Release,
             );
-            let voice_gain_delta = settings.rx_gain_db - owner.settings.rx_gain_db;
             owner.settings = settings;
             owner.profile = profile;
             let check = owner.measurement.as_mut().expect("active probe");
-            if kind == Measurement::Voice {
-                check.apply_voice_gain(voice_gain_delta);
-            } else if kind == Measurement::Dtmf {
+            if kind == Measurement::Dtmf {
                 check.passed = true;
                 check.digits = vec!['1', 'A', 'D', '*'];
             }
@@ -2344,6 +2426,63 @@ impl Host {
                 self.commissioning.as_mut().expect("retained owner").closing = true;
             }
         }
+    }
+
+    /// Stage gain trials without changing retained settings. Only a carrier release
+    /// with actual unclipped evidence can select a gain for the saved draft.
+    fn maintain_voice(&mut self, now: u64, clipped: Option<bool>) -> Result<(), RuntimeError> {
+        let owner = self.commissioning.as_mut().expect("retained owner");
+        let check = owner.measurement.as_mut().expect("active probe");
+        if check.adjusted {
+            return Ok(());
+        }
+        if check.voice_released || check.clipped || now >= check.expires {
+            owner.callbacks.probe_request.store(0, Ordering::Release);
+            check.adjusted = true;
+            if check.voice_released
+                && clipped == Some(false)
+                && now < check.expires
+                && let Some((gain, levels)) = check.voice.confirmed
+            {
+                // An operator may have released while an optional finer trial was
+                // being applied. Restore the most recent gain actually verified.
+                owner.settings.rx_gain_db = gain;
+                owner.profile.settings.rx_audio.input_gain_db = gain;
+                check.voice.levels = Some(levels);
+                check.passed = true;
+            }
+            return self.restore_commissioning_profile();
+        }
+        if let Some(gain) = check.voice.next_gain
+            && clipped == Some(false)
+        {
+            let mut profile = owner.profile.clone();
+            profile.settings.rx_audio.input_gain_db = gain;
+            tune_receive(
+                &mut profile,
+                Measurement::Voice,
+                owner.settings.cos_inverted,
+            );
+            self.apply_commissioning_profile(&profile, true)?;
+            let owner = self.commissioning.as_mut().expect("retained owner");
+            let check = owner.measurement.as_mut().expect("active probe");
+            let token = (owner.next_probe << 2) | VOICE_CONTINUATION | VOICE_CAPTURE;
+            owner.next_probe = owner
+                .next_probe
+                .checked_add(1)
+                .ok_or(RuntimeError::Preparation)?;
+            check.retiring_voice = Some((
+                check.token,
+                check.voice.trial_gain.unwrap_or(owner.settings.rx_gain_db),
+            ));
+            check.voice.begin_trial(gain);
+            check.token = token;
+            owner
+                .callbacks
+                .probe_request
+                .store(token, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn commissioning_owner(
@@ -3183,7 +3322,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_guidance_waits_for_receiver_pcm_and_requests_release_after_three_seconds() {
+    fn voice_guidance_requires_measured_convergence_before_requesting_release() {
         use MeasurementPrompt::*;
 
         let mut check = Check::new(Measurement::Voice, 0, 12_000, 5, Some(0));
@@ -3193,8 +3332,27 @@ mod tests {
         check.observe_carrier(false, 100);
         assert_eq!(check.prompt(100), KeyRadio);
         check.observe_carrier(true, 200);
-        assert_eq!(check.prompt(3_199), RecordVoice);
-        assert_eq!(check.prompt(3_200), UnkeyRadio);
+        assert_eq!(check.prompt(30_000), RecordVoice);
+        let levels = SpeechLevels {
+            peak_dbfs: Some(-9.0),
+            rms_dbfs: Some(-24.0),
+            lufs: Some(-23.0),
+        };
+        for _ in 0..9 {
+            check.voice.observe(levels, 144_000, 0.0);
+        }
+        assert_eq!(check.prompt(30_001), ConfirmVoice);
+        check.voice.observe(SpeechLevels::default(), 144_000, 0.0);
+        assert_eq!(check.prompt(33_001), ConfirmVoice);
+        check.voice.observe(levels, 144_000, 0.0);
+        assert_eq!(check.prompt(36_001), UnkeyRadio);
+        let quiet = SpeechLevels {
+            lufs: Some(-34.0),
+            ..levels
+        };
+        check.voice.observe(quiet, 144_000, 0.0);
+        assert_eq!(check.prompt(39_001), RecordVoice);
+        assert!(!check.passed);
     }
 
     #[test]
@@ -3262,18 +3420,24 @@ mod tests {
     }
 
     #[test]
-    fn voice_capture_waits_for_a_new_carrier_and_reports_only_after_release() {
+    fn voice_capture_reports_whole_windows_while_keyed_and_partial_before_release() {
         let (events, mut received) = RingBuffer::new(16);
         let (pcm, _) = RingBuffer::new(1);
         let mut probe = ReceiveProbe::new(events, pcm);
-        let samples: [f32; 480] = std::array::from_fn(|sample| {
-            (std::f32::consts::TAU * sample as f32 / 48.0).sin() * 0.1
-        });
+        let samples: [f32; 481] =
+            std::array::from_fn(|i| (std::f32::consts::TAU * i as f32 / 48.0).sin() * 0.1);
         let token = VOICE_CAPTURE | 4;
-        for frame in 0..300 {
-            probe.observe(token, true, &samples, 1.0, frame * 10);
-        }
-        probe.observe(token, false, &samples, 1.0, 3_000);
+        let observe = |probe: &mut ReceiveProbe, keyed, frames: usize| {
+            let mut remaining = frames;
+            while remaining > 0 {
+                let count = remaining.min(samples.len());
+                probe.observe(token, keyed, &samples[..count], 1.0, 0);
+                remaining -= count;
+            }
+        };
+        // Opening the wizard on an already keyed station must not collect that speech.
+        observe(&mut probe, true, SpeechCapture::WINDOW_FRAMES);
+        observe(&mut probe, false, 1);
         assert!(matches!(
             received.pop().unwrap().1,
             ProbeEvent::Carrier { keyed: true, .. }
@@ -3284,32 +3448,86 @@ mod tests {
         ));
         assert!(received.pop().is_err());
 
-        probe.observe(token, true, &samples, 1.0, 3_010);
-        probe.observe(token, false, &samples, 1.0, 3_020);
+        let tail = 24_119;
+        observe(&mut probe, true, 2 * SpeechCapture::WINDOW_FRAMES + tail);
         assert!(matches!(
             received.pop().unwrap().1,
             ProbeEvent::Carrier { keyed: true, .. }
         ));
-        assert!(matches!(
-            received.pop().unwrap().1,
-            ProbeEvent::Carrier { keyed: false, .. }
-        ));
-        assert!(received.pop().is_err());
-
-        for frame in 0..320 {
-            probe.observe(token, true, &samples, 1.0, 3_040 + frame * 10);
+        for _ in 0..2 {
+            let ProbeEvent::Speech { levels, frames } = received.pop().unwrap().1 else {
+                panic!("expected a keyed speech window");
+            };
+            assert_eq!(frames, SpeechCapture::WINDOW_FRAMES);
+            assert!(levels.lufs.is_some());
         }
-        assert!(matches!(
-            received.pop().unwrap().1,
-            ProbeEvent::Carrier { keyed: true, .. }
-        ));
         assert!(received.pop().is_err());
-        probe.observe(token, false, &samples, 1.0, 6_240);
+        observe(&mut probe, false, 1);
+        assert!(
+            matches!(received.pop().unwrap().1, ProbeEvent::Speech { frames, .. } if frames == tail)
+        );
         assert!(matches!(
             received.pop().unwrap().1,
             ProbeEvent::Carrier { keyed: false, .. }
         ));
-        assert!(matches!(received.pop().unwrap().1, ProbeEvent::Speech(_)));
+        assert!(received.pop().is_err());
+    }
+
+    #[test]
+    fn a_new_voice_gain_trial_discards_old_pcm_without_requiring_another_key_press() {
+        let (events, mut received) = RingBuffer::new(8);
+        let (pcm, _) = RingBuffer::new(1);
+        let mut probe = ReceiveProbe::new(events, pcm);
+        let token = VOICE_CAPTURE | 4;
+        probe.observe(token, false, &[], 1.0, 0);
+        let samples = [0.1; PROBE_PACKET];
+        for _ in 0..50 {
+            probe.observe(token, true, &samples, 1.0, 1);
+        }
+        let trial = VOICE_CONTINUATION | VOICE_CAPTURE | 8;
+        let quiet = [0.0; PROBE_PACKET];
+        for _ in 0..50 {
+            probe.observe(trial, true, &quiet, 1.0, 2);
+        }
+        probe.observe(trial, false, &[], 1.0, 3);
+        let windows: Vec<_> = std::iter::from_fn(|| received.pop().ok())
+            .filter_map(|(epoch, event)| match event {
+                ProbeEvent::Speech { levels, frames } => Some((epoch, levels.lufs, frames)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(windows, [(trial, None, 50 * PROBE_PACKET)]);
+    }
+
+    #[test]
+    fn voice_queue_loss_is_reported_before_an_unkey_can_verify_the_previous_level() {
+        let (events, mut received) = RingBuffer::new(2);
+        let (pcm, _) = RingBuffer::new(1);
+        let mut probe = ReceiveProbe::new(events, pcm);
+        let token = VOICE_CAPTURE | 4;
+        let block = [0.1; PROBE_PACKET];
+        probe.observe(token, false, &[], 1.0, 0);
+        for _ in 0..SpeechCapture::WINDOW_FRAMES / PROBE_PACKET {
+            probe.observe(token, true, &block, 1.0, 1);
+        }
+        probe.observe(token, false, &[], 1.0, 2);
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Carrier { keyed: false, .. }
+        ));
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Carrier { keyed: true, .. }
+        ));
+        probe.observe(token, false, &[], 1.0, 3);
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Speech { frames: 0, .. }
+        ));
+        assert!(matches!(
+            received.pop().unwrap().1,
+            ProbeEvent::Carrier { keyed: false, .. }
+        ));
     }
 
     #[test]
@@ -3329,37 +3547,38 @@ mod tests {
     }
 
     #[test]
-    fn clean_voice_calibration_passes_after_the_retained_gain_is_updated() {
+    fn voice_release_during_refinement_uses_only_the_last_confirmed_gain() {
         let levels = SpeechLevels {
             peak_dbfs: Some(-11.0),
             rms_dbfs: Some(-28.0),
             lufs: Some(-27.0),
         };
-        let mut check = Check::new(Measurement::Voice, 0, 12_000, 5, Some(0));
-        assert_eq!(check.prepare_voice_gain(3_000, 0.0), None);
-        check.speech = Some(levels);
-        assert_eq!(check.prepare_voice_gain(3_200, 0.0), Some(4.0));
-        assert!(!check.passed);
-        check.apply_voice_gain(4.0);
-        assert!(check.passed);
-        let corrected = check.speech.unwrap();
-        assert_eq!(corrected.peak_dbfs, Some(-7.0));
-        assert_eq!(corrected.rms_dbfs, Some(-24.0));
-        assert_eq!(corrected.lufs, Some(-23.0));
-
-        for (clips, clipped, expired) in [
-            (None, false, false),
-            (Some(0), true, false),
-            (Some(0), false, true),
+        let mut voice = VoiceCalibration::default();
+        voice.observe(levels, 144_000, 0.0);
+        assert!(voice.confirmable);
+        assert!(voice.next_gain.is_none());
+        voice.observe(levels, 144_000, 0.0);
+        let gain = voice.next_gain.unwrap();
+        voice.begin_trial(gain);
+        assert_eq!(voice.confirmed.unwrap().0, 0.0);
+        assert!(!voice.confirmable);
+        voice.observe(SpeechLevels::default(), 24_000, 0.0);
+        assert_eq!(voice.confirmed.unwrap().0, 0.0);
+        // A loud final syllable or a lost window revokes earlier permission.
+        for (tail, frames) in [
+            (SpeechLevels::default(), 0),
+            (
+                SpeechLevels {
+                    peak_dbfs: Some(-1.0),
+                    ..SpeechLevels::default()
+                },
+                480,
+            ),
         ] {
-            let mut check = Check::new(Measurement::Voice, 0, 12_000, 5, clips);
-            check.speech = Some(levels);
-            check.clipped = clipped;
-            assert_eq!(
-                check.prepare_voice_gain(if expired { 12_000 } else { 3_200 }, 0.0),
-                None
-            );
-            assert!(!check.passed);
+            voice.observe(levels, 144_000, 0.0);
+            assert!(voice.confirmable);
+            voice.observe(tail, frames, 0.0);
+            assert!(voice.confirmed.is_none());
         }
     }
 

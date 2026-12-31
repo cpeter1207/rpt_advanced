@@ -53,11 +53,18 @@ struct Driver {
     stage_replies: Mutex<VecDeque<i32>>,
     finish_replies: Mutex<VecDeque<i32>>,
     service_failed: AtomicBool,
+    release_during_stage: Mutex<Option<f32>>,
 }
 
 unsafe extern "C" fn stage(context: *mut c_void, _: *mut c_void, _: *const c_void) -> i32 {
     // SAFETY: the fixture keeps its driver alive through every native station operation.
     let driver = unsafe { &*context.cast::<Driver>() };
+    if let Some(tail) = driver.release_during_stage.lock().unwrap().take() {
+        // Complete the old callback window before the staged change returns.
+        driver.feed(true, [tail; 480]);
+        driver.feed(false, [0.0; 480]);
+        driver.feed(true, [0.0; 480]);
+    }
     driver.staged.fetch_add(1, Ordering::AcqRel);
     // SAFETY: a test publishing this pointer retains the callback owner throughout staging.
     if let Some(callbacks) = unsafe { driver.callbacks.load(Ordering::Acquire).as_ref() }
@@ -1024,9 +1031,30 @@ fn commissioning_native_retries_clipped_noise_then_applies_voice_gain() {
     send(&mut host, Input::Measure(Measurement::Voice));
     driver.feed(false, [0.0; 480]);
     let voiced =
-        std::array::from_fn(|index| 0.05 * (std::f32::consts::TAU * index as f32 / 48.0).sin());
-    for _ in 0..320 {
+        std::array::from_fn(|index| 0.025 * (std::f32::consts::TAU * index as f32 / 48.0).sin());
+    for _ in 0..300 {
         driver.feed(true, voiced);
+    }
+    let trial = send(&mut host, Input::Keepalive);
+    assert_eq!(
+        trial.result.unwrap().prompt,
+        Some(MeasurementPrompt::RecordVoice)
+    );
+    assert!(trial.observations.voice_lufs.is_none());
+    let gain = host
+        .commissioning
+        .as_ref()
+        .unwrap()
+        .measurement
+        .as_ref()
+        .unwrap()
+        .voice
+        .trial_gain
+        .unwrap();
+    assert!(gain > trial.settings.rx_gain_db);
+    let adjusted = voiced.map(|sample| sample * 10_f32.powf(gain as f32 / 20.0));
+    for _ in 0..90 {
+        driver.feed(true, adjusted);
     }
     driver.feed(false, [0.0; 480]);
     let voice = send(&mut host, Input::Keepalive);
@@ -2875,9 +2903,8 @@ fn commissioning_native_times_out_silent_noise_and_rejects_clipped_voice() {
     send(&mut host, Input::Measure(Measurement::Voice));
     driver.feed(false, [0.0; 480]);
     for _ in 0..320 {
-        driver.feed(true, tones);
+        driver.feed(true, tones.map(|sample| sample * 0.25));
     }
-    driver.feed(false, [0.0; 480]);
     *driver.stage_replies.lock().unwrap() = VecDeque::from([-1]);
     assert!(matches!(
         host.input_commissioning(session, Input::Keepalive, None),
@@ -4372,6 +4399,172 @@ fn commissioning_native_fences_uart_while_keyed_or_stale_and_rf_without_actuator
             Err(RuntimeError::Unavailable)
         ));
         assert_eq!(render(&host), (0, 0, false));
+    }
+    host.close_commissioning().unwrap();
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn commissioning_native_voice_extends_past_thirty_seconds_until_gain_converges() {
+    use MeasurementPrompt::{ConfirmVoice, RecordVoice, UnkeyRadio};
+
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let driver = Driver {
+        manual_pcm: true,
+        meters: Mutex::new(Some(Meters {
+            input_peak: 0.25,
+            ..Meters::default()
+        })),
+        ..Driver::default()
+    };
+    let (mut host, session, _) = begin(&driver);
+    let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
+    let baseline = send(&mut host, Input::Measure(Measurement::Voice))
+        .settings
+        .rx_gain_db;
+    driver.feed(false, [0.0; 480]);
+    let talk = |amplitude: f32| {
+        let block = std::array::from_fn(|index| {
+            amplitude * (std::f32::consts::TAU * index as f32 / 48.0).sin()
+        });
+        for _ in 0..300 {
+            driver.feed(true, block);
+        }
+    };
+    for _ in 0..9 {
+        driver.advance_pcm_clock(&mut host, 3_000);
+        talk(0.1);
+        let reading = send(&mut host, Input::Keepalive);
+        assert_eq!(reading.result.unwrap().prompt, Some(ConfirmVoice));
+    }
+    driver.advance_pcm_clock(&mut host, 3_000);
+    talk(0.022);
+    let unsettled = send(&mut host, Input::Keepalive);
+    assert_eq!(unsettled.result.unwrap().prompt, Some(RecordVoice));
+    assert_eq!(unsettled.settings.rx_gain_db, baseline);
+    let gain = host
+        .commissioning
+        .as_ref()
+        .unwrap()
+        .measurement
+        .as_ref()
+        .unwrap()
+        .voice
+        .trial_gain
+        .unwrap();
+    driver.advance_pcm_clock(&mut host, 3_000);
+    talk(0.1 * 10_f32.powf((gain - baseline) as f32 / 20.0));
+    let ready = send(&mut host, Input::Keepalive);
+    assert_eq!(ready.result.unwrap().prompt, Some(UnkeyRadio));
+    assert_eq!(ready.settings.rx_gain_db, baseline);
+    for _ in 0..50 {
+        driver.feed(true, [0.0; 480]);
+    }
+    driver.feed(false, [0.0; 480]);
+    let released = send(&mut host, Input::Keepalive);
+    assert_eq!(released.result.unwrap().state, MeasurementState::Passed);
+    assert_eq!(released.settings.rx_gain_db, gain);
+    host.close_commissioning().unwrap();
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn commissioning_native_voice_restores_confirmed_or_original_gain_on_trial_release() {
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let driver = Driver {
+        manual_pcm: true,
+        meters: Mutex::new(Some(Meters {
+            input_peak: 0.25,
+            ..Meters::default()
+        })),
+        ..Driver::default()
+    };
+    let (mut host, session, _) = begin(&driver);
+    let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
+    for (amplitude, windows, expected) in [
+        (0.06, 2, MeasurementState::Passed),
+        (0.025, 1, MeasurementState::NeedsVerification),
+    ] {
+        let baseline = send(&mut host, Input::Measure(Measurement::Voice))
+            .settings
+            .rx_gain_db;
+        driver.feed(false, [0.0; 480]);
+        let block =
+            std::array::from_fn(|i| amplitude * (std::f32::consts::TAU * i as f32 / 48.0).sin());
+        for _ in 0..windows {
+            for _ in 0..300 {
+                driver.feed(true, block);
+            }
+            send(&mut host, Input::Keepalive);
+        }
+        let owner = host.commissioning.as_ref().unwrap();
+        assert!(owner.temporary);
+        assert!(
+            owner
+                .measurement
+                .as_ref()
+                .unwrap()
+                .voice
+                .trial_gain
+                .is_some()
+        );
+        driver.feed(false, [0.0; 480]);
+        let released = send(&mut host, Input::Keepalive);
+        assert_eq!(released.result.unwrap().state, expected);
+        assert_eq!(released.settings.rx_gain_db, baseline);
+        assert!(!host.commissioning.as_ref().unwrap().temporary);
+    }
+    host.close_commissioning().unwrap();
+    assert!(host.fixture_stop(20));
+}
+
+#[test]
+fn commissioning_native_retains_release_and_invalidating_tail_queued_during_gain_activation() {
+    let _serial = fixture::LIFECYCLE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let driver = Driver {
+        manual_pcm: true,
+        meters: Mutex::new(Some(Meters {
+            input_peak: 0.25,
+            ..Meters::default()
+        })),
+        ..Driver::default()
+    };
+    let (mut host, session, _) = begin(&driver);
+    let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
+    let block = std::array::from_fn(|i| 0.06 * (std::f32::consts::TAU * i as f32 / 48.0).sin());
+    for (tail, expected) in [
+        (0.0, MeasurementState::Passed),
+        (0.95, MeasurementState::NeedsVerification),
+    ] {
+        let baseline = send(&mut host, Input::Measure(Measurement::Voice))
+            .settings
+            .rx_gain_db;
+        driver.feed(false, [0.0; 480]);
+        for _ in 0..300 {
+            driver.feed(true, block);
+        }
+        assert_eq!(
+            send(&mut host, Input::Keepalive).result.unwrap().prompt,
+            Some(MeasurementPrompt::ConfirmVoice)
+        );
+        *driver.release_during_stage.lock().unwrap() = Some(tail);
+        for _ in 0..300 {
+            driver.feed(true, block);
+        }
+        send(&mut host, Input::Keepalive);
+        // The new epoch is keyed again. Its PCM cannot reopen the prior talk.
+        for _ in 0..300 {
+            driver.feed(true, block);
+        }
+        let released = send(&mut host, Input::Keepalive);
+        assert_eq!(released.result.unwrap().state, expected);
+        assert_eq!(released.settings.rx_gain_db, baseline);
     }
     host.close_commissioning().unwrap();
     assert!(host.fixture_stop(20));

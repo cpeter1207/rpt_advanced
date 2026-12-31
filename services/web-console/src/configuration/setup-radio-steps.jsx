@@ -71,12 +71,13 @@ export function PortIdentityStep({ identity, update, radioless, chooseMode, mode
 }
 
 const operatorPrompts = new Set(['wait_for_idle', 'key_radio', 'unkey_radio', 'open_squelch', 'close_squelch',
-  'measure_noise', 'record_voice', 'send_digits', 'hold_carrier']);
+  'measure_noise', 'record_voice', 'confirm_voice', 'send_digits', 'hold_carrier']);
 const localPrompts = {
   wait_for_idle: 'release',
   unkey_radio: 'release',
   key_radio: 'press',
   record_voice: 'speak',
+  confirm_voice: 'confirm-voice',
   hold_carrier: 'hold',
 };
 
@@ -483,6 +484,7 @@ export function CalibrationStep({ step, result, observations, draft, update, lim
   const verified = matching?.state === 'passed' || checks[step] === 'passed';
   const fullKeypadVerified = checks.dtmf_full === 'passed' || (kind === 'dtmf_full' && matching?.state === 'passed');
   const localVoice = radioless && step === 'voice';
+  const microphoneGainsLocked = busy || verified || ['waiting', 'running'].includes(matching?.state);
   const decoderPeak = observations?.ctcss_decoder_peak_codes;
   const readings = step === 'ctcss' && Number.isFinite(decoderPeak) && decoderPeak >= 0
     ? { ...observations, ctcss_decoder_peak_dbfs: 20 * Math.log10(decoderPeak / 32768) } : observations;
@@ -502,9 +504,9 @@ export function CalibrationStep({ step, result, observations, draft, update, lim
     {calibrationObservations[step].length > 0 && <SetupObservations observations={readings} t={t} fields={calibrationObservations[step]} />}
     {voiceFeedback && <p>{t(voiceFeedback)}</p>}
     {localVoice && capabilities.capture_gain && <GainInputs {...{ draft, update, limits, t }} keys={['capture_gain']}
-      label={t('config-radio-setup-local-microphone-input')} disabled={busy || verified} />}
+      label={t('config-radio-setup-local-microphone-input')} disabled={microphoneGainsLocked} />}
     {localVoice && <GainInputs {...{ draft, update, limits, t }} keys={['rx_gain_db']}
-      label={t('config-radio-setup-local-microphone-gain')} disabled={busy || verified} />}
+      label={t('config-radio-setup-local-microphone-gain')} disabled={microphoneGainsLocked} />}
     <Result result={matching ?? (verified ? { state: 'passed' } : undefined)} t={t} />
     {showDeemphasis && <p role="status">{t('config-radio-setup-dtmf-deemphasis-' + deemphasis.replaceAll('_', '-'))}</p>}
     {showDeemphasis && observations.dtmf_deemphasis_changed && checks.voice === 'needs_verification' &&
