@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: rate_adjusting_pcm_ring
-Source: https://github.com/cpeter1207/rate_adjusting_pcm_ring
+Source: https://github.com/cpeter1207/rpt_advanced/tree/main/components/rate_adjusting_pcm_ring
 
 Files: *
 Copyright: 2026 Chris Peterson and rate_adjusting_pcm_ring contributors

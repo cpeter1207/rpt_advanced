@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: RPT Advanced shipped defaults
-Source: https://github.com/cpeter1207/rpt-advanced-defaults
+Source: https://github.com/cpeter1207/rpt_advanced/tree/main/components/rpt-advanced-defaults
 
 Files: *
 Copyright: 2026 Chris Peterson and rpt_advanced contributors

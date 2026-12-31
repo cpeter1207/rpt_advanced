@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: librptadvcontrollerapi
-Source: https://github.com/cpeter1207/librptadvcontrollerapi
+Source: https://github.com/cpeter1207/rpt_advanced/tree/main/services/api/components/librptadvcontrollerapi
 
 Files: *
 Copyright: 2026 Chris Peterson

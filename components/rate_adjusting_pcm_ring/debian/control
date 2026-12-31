@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
 Build-Depends: cargo, debhelper-compat (= 13), librptadv-samplerate-adapter-dev (>= 0.2.0~alpha2), pkg-config, rustc
 Standards-Version: 4.7.2
-Homepage: https://github.com/cpeter1207/rate_adjusting_pcm_ring
+Homepage: https://github.com/cpeter1207/rpt_advanced/tree/main/components/rate_adjusting_pcm_ring
 Rules-Requires-Root: no
 
 Package: librate-adjusting-pcm-ring3
