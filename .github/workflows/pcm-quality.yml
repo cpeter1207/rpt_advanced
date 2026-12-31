@@ -21,7 +21,7 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/component-cache-main.yml@cf90ecfaeb4eedf2bc7919132aa0de772719685b
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/component-cache-main.yml@10805b831a376b0dad2b97baba8cc30ef2491e64
     with:
       workflow: pcm-quality.yml
   quality:
