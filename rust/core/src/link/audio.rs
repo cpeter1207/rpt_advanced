@@ -885,7 +885,7 @@ impl<P: PeerInput> LinkAudio<P> {
                                     .input
                                     .render(&mut peer.audio[..count])
                                     .map(|n| peer.input.native_real_count(n));
-                                peer.receive.rendered(real, count)
+                                peer.receive.finish_block(real, &mut peer.audio[..count])
                             }
                         }
                 }

@@ -2190,6 +2190,29 @@ fn authoritative_asl_hard_fence_blocks_both_ptt_paths_with_buffered_pcm() {
 }
 
 #[test]
+fn concealment_preserves_only_the_audible_prefix_at_the_existing_deadline() {
+    for frames in [960, 1920, 4096] {
+        let mut state = super::ReceiveState::new(48_000).unwrap();
+        assert!(state.should_render(1, 12_480, false, frames));
+        assert!(state.rendered(Some(frames), frames));
+        let mut elapsed = 0;
+        while elapsed < 2880 {
+            let mut block = vec![0.125; frames];
+            assert!(state.should_render(1, 0, false, frames));
+            assert!(state.finish_block(Some(0), &mut block));
+            let allowed = frames.min(2880 - elapsed);
+            assert!(block[..allowed].iter().all(|&sample| sample == 0.125));
+            assert!(block[allowed..].iter().all(|&sample| sample == 0.0));
+            elapsed += frames;
+        }
+        assert!(!state.should_render(1, 0, false, frames));
+    }
+    let mut state = super::ReceiveState::new(48_000).unwrap();
+    assert!(!state.finish_block(None, &mut [0.125; 960]));
+    assert!(!state.finish_block(Some(0), &mut [0.0; 1920]));
+}
+
+#[test]
 fn webrtc_ptt_holds_across_one_concealed_frame() {
     const FRAME: usize = 960;
     let signals = PeerSignals::for_webrtc(uuid::Uuid::from_u128(1));
