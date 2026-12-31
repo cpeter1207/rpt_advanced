@@ -52,7 +52,7 @@ jobs:
       actions: read
       contents: read
       pull-requests: read
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/component-cache-main.yml@b0c0a6b5474937a77e5195452bc7c9d289f9343a
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/component-cache-main.yml@ece7a7c10417d33e5f307a7e36d38da1d8f0b5b3
   quality:
     if: github.event_name != 'push'
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-product-quality.yml@b0c0a6b5474937a77e5195452bc7c9d289f9343a
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-product-quality.yml@ece7a7c10417d33e5f307a7e36d38da1d8f0b5b3
