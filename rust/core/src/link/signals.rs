@@ -77,6 +77,8 @@ struct ReplyState {
     asl_receive_fence: OnceLock<Arc<AtomicU64>>,
     asl_watchdog: OnceLock<Arc<AtomicU64>>,
     ended: AtomicBool,
+    pcm_hold_until_ns: AtomicU64,
+    pcm_hold_release: AtomicU64,
     radio_keyed: AtomicBool,
     radio_key_epoch: AtomicU64,
     edge: AtomicU64,
@@ -334,6 +336,8 @@ impl PeerSignals {
                 asl_receive_fence: OnceLock::new(),
                 asl_watchdog: OnceLock::new(),
                 ended: AtomicBool::new(false),
+                pcm_hold_until_ns: AtomicU64::new(0),
+                pcm_hold_release: AtomicU64::new(0),
                 radio_keyed: AtomicBool::new(false),
                 radio_key_epoch: AtomicU64::new(0),
                 edge: AtomicU64::new(0),
@@ -538,6 +542,25 @@ impl PeerSignals {
     pub fn ended(&self) -> bool {
         self.reply.ended()
     }
+    /// Publish the station-clock expiry of an accepted ordinary ASL voice packet.
+    /// This can retain PTT only after the mixer has admitted current audio.
+    pub fn set_pcm_hold_until(&self, until_ns: u64) {
+        self.reply
+            .0
+            .pcm_hold_until_ns
+            .store(until_ns, Ordering::Release);
+    }
+
+    pub(super) fn pcm_hold(&self) -> Option<(u64, u64)> {
+        let expiry = self.reply.0.pcm_hold_until_ns.load(Ordering::Acquire);
+        (expiry != 0).then(|| {
+            (
+                expiry,
+                self.reply.0.pcm_hold_release.load(Ordering::Acquire),
+            )
+        })
+    }
+
     /// Publish a transport radio-key edge independently of decoded PCM arrival.
     pub fn set_radio_keyed(&self, keyed: bool) {
         self.set_radio_keyed_at(keyed, self.receive_epoch());
@@ -546,6 +569,12 @@ impl PeerSignals {
     pub fn set_radio_keyed_at(&self, keyed: bool, epoch: u64) {
         if keyed {
             self.reply.0.radio_key_epoch.store(epoch, Ordering::Relaxed);
+        } else {
+            self.set_pcm_hold_until(0);
+            self.reply
+                .0
+                .pcm_hold_release
+                .fetch_add(1, Ordering::Release);
         }
         self.reply.0.radio_keyed.store(keyed, Ordering::Release);
     }

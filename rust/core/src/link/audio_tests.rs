@@ -2124,7 +2124,8 @@ fn authoritative_asl_deadline_holds_only_after_real_audio_and_releases_at_bounda
     tick(&mut graph, &mut node, BLOCK_NS, true, true);
     graph.peers[0].input.samples.clear();
     tick(&mut graph, &mut node, DEADLINE - BLOCK_NS - 1, true, false);
-    tick(&mut graph, &mut node, DEADLINE - BLOCK_NS, false, false);
+    tick(&mut graph, &mut node, DEADLINE - BLOCK_NS, true, false);
+    tick(&mut graph, &mut node, DEADLINE, false, false);
 
     // Renewing the hold cannot reopen a fenced or terminated peer.
     let signal = graph.peers[0].input.signals();
@@ -2832,4 +2833,76 @@ fn asl_render_cannot_renew_a_hold_across_a_closed_and_reopened_fence() {
     assert_eq!(reopened & 1, 0);
     assert!(graph.peers[0].asl_qualified_epoch.is_none());
     assert_eq!(output, [0.0; 960]);
+}
+
+#[test]
+fn ordinary_asl_holds_only_ptt_through_loss_until_unkey_or_one_second() {
+    const FRAME: usize = 960;
+    const MS: u64 = 1_000_000;
+    for (carrier, unkey_ms, resume) in [
+        (false, 0, false),
+        (true, 0, false),
+        (true, 200, false),
+        (false, 200, false),
+        (false, 0, true),
+    ] {
+        let input = FiniteInput {
+            signals: PeerSignals::new(),
+            samples: vec![0.25; 14 * FRAME].into(),
+        };
+        input.signals.publish_pcm();
+        input.signals.set_radio_keyed(carrier);
+        input.signals.set_pcm_hold_until(1000 * MS);
+        let (writer, _reader) = LinkAudioQueue::new(FRAME, 64).unwrap().into_endpoints();
+        let peer = AudioPeer::new("200", Mode::TRANSCEIVE, input, writer, FRAME, 0).unwrap();
+        let (mut graph, _) = LinkAudio::new(vec![peer], FRAME).unwrap();
+        let (mut node, _) = NodeController::new(
+            ControllerSettings::default(),
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        for ms in (0..=1440).step_by(20) {
+            if ms == 20 {
+                graph.peers[0].input.samples.clear();
+            }
+            if unkey_ms != 0 && ms == unkey_ms {
+                graph.peers[0].input.signals.set_radio_keyed(false);
+            }
+            if resume && ms == 400 {
+                let input = &mut graph.peers[0].input;
+                input.samples.extend([0.25; FRAME]);
+                input.signals.publish_pcm();
+                input.signals.set_pcm_hold_until(1400 * MS);
+            }
+            let mut output = [0.0; FRAME];
+            let ptt = graph
+                .process(
+                    &mut node,
+                    false,
+                    &mut output,
+                    SourcePosition {
+                        born_ns: Some(ms * MS),
+                        ..SourcePosition::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                ptt,
+                ms < if unkey_ms != 0 {
+                    unkey_ms
+                } else if resume {
+                    1400
+                } else {
+                    1000
+                },
+                "at {ms} ms"
+            );
+            assert_eq!(
+                output.iter().any(|&s| s != 0.0),
+                ms == 0 || (resume && ms == 400)
+            );
+        }
+    }
 }

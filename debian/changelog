@@ -1,3 +1,10 @@
+rpt-advanced (0.1.0~alpha46-1) unstable; urgency=medium
+
+  * Keep AllStarLink PTT through one second of missing voice packets and
+    cancel the hold on explicit unkey.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 31 Dec 2026 15:24:00 +0000
+
 rpt-advanced (0.1.0~alpha45-1) unstable; urgency=medium
 
   * Refine receive voice gain over sustained speech and verify early release

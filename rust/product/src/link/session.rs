@@ -464,6 +464,7 @@ enum PendingInput {
         len: usize,
         epoch: u64,
         asl: Option<AslPcm>,
+        fallback_deadline: Option<u64>,
     },
     Gap(u64),
 }
@@ -490,6 +491,7 @@ impl AslPcm {
 
 #[derive(Default)]
 struct AslWatch {
+    station_at_observation: Option<u64>,
     enabled: bool,
     serial: Option<u64>,
     cutoff: u64,
@@ -499,6 +501,13 @@ struct AslWatch {
 }
 
 impl AslWatch {
+    // The gateway uses boot-relative CLOCK_MONOTONIC. Mixer timestamps start
+    // at the station clock epoch. Transfer the remaining duration only.
+    fn station_deadline(&self, provider_now: u64, provider_deadline: u64) -> u64 {
+        self.station_at_observation
+            .zip(provider_deadline.checked_sub(provider_now))
+            .map_or(0, |(station, remaining)| station.saturating_add(remaining))
+    }
     // A new verified release always wins, including with a positive key and
     // already queued PCM in the same station control snapshot.
     fn observe(&mut self, snapshot: AslObservation) -> bool {
@@ -1129,6 +1138,7 @@ impl PeerSession {
     }
 
     fn sync_asl_radio(&mut self) -> Result<Option<AslObservation>, Error> {
+        let station_now = self.outbound.station_now_ns();
         let snapshot = match self.io.asl_radio_ingress() {
             Ok(snapshot) => snapshot,
             Err(Error::RemoteHangup) if self.asl_radio.enabled && self.asl_radio.deadline != 0 => {
@@ -1163,11 +1173,13 @@ impl PeerSession {
         }
         if !self.asl_radio.enabled {
             self.asl_radio.enabled = true;
+            self.inbound.signals().set_pcm_hold_until(0);
             self.inbound.signals().prepare_asl_receive_fence();
             self.inbound.signals().set_asl_watchdog(Some(0));
             self.inbound.signals().set_asl_receive_fenced(true);
             self.pending_input = None;
         }
+        self.asl_radio.station_at_observation = station_now;
         let previous_serial = self.asl_radio.serial;
         let had_accepted_audio = self.asl_radio.deadline != 0;
         if self.asl_radio.observe(snapshot) {
@@ -1200,6 +1212,7 @@ impl PeerSession {
                 len,
                 epoch,
                 asl,
+                fallback_deadline,
             }) => {
                 let pending = &self.pending_pcm[*next..*len];
                 let accepted = self
@@ -1216,6 +1229,11 @@ impl PeerSession {
                 *next += accepted;
                 if accepted != 0 {
                     accepted_radio = *asl;
+                    if let Some(until) = *fallback_deadline
+                        && self.inbound.signals().receive_epoch() == *epoch
+                    {
+                        self.inbound.signals().set_pcm_hold_until(until);
+                    }
                 }
                 *next == *len
             }
@@ -1230,7 +1248,10 @@ impl PeerSession {
         if let Some(pcm) = accepted_radio
             && let Some(deadline) = self.asl_radio.accepted(pcm)
         {
-            self.inbound.signals().set_asl_watchdog(Some(deadline));
+            let expiry = snapshot.map_or(0, |obs| {
+                self.asl_radio.station_deadline(obs.now_ns, deadline)
+            });
+            self.inbound.signals().set_asl_watchdog(Some(expiry));
         }
         if finished {
             self.pending_input = None;
@@ -1643,6 +1664,10 @@ impl PeerSession {
             let pending_pcm = &mut self.pending_pcm;
             let meter = &mut self.decoded_meter;
             let identity = &self.text_identity;
+            let fallback_asl = radio_snapshot.is_none()
+                && self.io.identity().protocol()
+                    == rpt_advanced_core::link::ProtocolId::AllStarLink;
+            let clock = &self.outbound;
             let seen = self.io.read(|input| match input {
                 PeerInput::Text(bytes) => event = Some(Event::Text(bytes.into())),
                 PeerInput::Digit(digit) => event = Some(Event::Digit(digit)),
@@ -1655,6 +1680,19 @@ impl PeerSession {
                     } else {
                         match inbound.write_received(samples, receive_epoch) {
                             Ok(accepted) => {
+                                let fallback_deadline = if fallback_asl && !samples.is_empty() {
+                                    clock
+                                        .station_now_ns()
+                                        .map(|now| now.saturating_add(ASL_SILENCE_NS))
+                                } else {
+                                    None
+                                };
+                                if accepted != 0
+                                    && inbound.signals().receive_epoch() == receive_epoch
+                                    && let Some(until) = fallback_deadline
+                                {
+                                    inbound.signals().set_pcm_hold_until(until);
+                                }
                                 meter.accept(
                                     self.ingress_graph_generation.load(Ordering::Relaxed),
                                     identity.connection,
@@ -1669,6 +1707,7 @@ impl PeerSession {
                                         next: accepted,
                                         len: samples.len(),
                                         asl: None,
+                                        fallback_deadline,
                                     });
                                 }
                             }
@@ -1709,6 +1748,7 @@ impl PeerSession {
                     len,
                     epoch,
                     asl: Some(pcm),
+                    fallback_deadline: None,
                 });
                 self.flush_pending_input(now_ms, Some(snapshot))?;
             }
