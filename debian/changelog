@@ -1,4 +1,4 @@
-rpt-advanced (0.1.0~alpha44-1) unstable; urgency=medium
+rpt-advanced (0.1.0~alpha45-1) unstable; urgency=medium
 
   * Refine receive voice gain over sustained speech and verify early release
     when the measured level is in range.
