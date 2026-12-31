@@ -11,14 +11,14 @@ function Resource({ context, relation, page, children }) {
 }
 
 
-function Editor({ context, document, editor, children }) {
+function ScheduleForm({ context, document, children }) {
   const { api, entry, t, onDenied, onSwitch, refresh, busy } = context;
   const [progress, setProgress] = useState('');
   async function save(event) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
     const configuration = Object.fromEntries(fields);
-    if (editor === 'schedule') configuration.enabled = fields.has('enabled');
+    configuration.enabled = fields.has('enabled');
     setProgress('management-submitting');
     try {
       const updated = await api.write(entry, document.url, 'PUT', { etag: document.etag, body: { configuration } });
@@ -33,7 +33,7 @@ function Editor({ context, document, editor, children }) {
   return <form className="config-settings-editor" onSubmit={save}>
     <fieldset disabled={busy || progress === 'management-submitting'}>
       {children}
-      <button type="submit">{t('management-save-' + editor)}</button>
+      <button type="submit">{t('management-save-schedule')}</button>
     </fieldset>
     {progress && <p role="status">{t(progress)}</p>}
   </form>;
@@ -46,7 +46,7 @@ function Schedule({ context, document }) {
   const [at, setAt] = useState(configuration.at);
   const [latest] = api.links(document, 'rpt:latest');
   return <>
-    <Editor context={context} document={document} editor="schedule">
+    <ScheduleForm context={context} document={document}>
       <label>
         <input type="checkbox" name="enabled" checked={enabled} onChange={event => setEnabled(event.target.checked)} />
         {t('management-enabled')}
@@ -54,7 +54,7 @@ function Schedule({ context, document }) {
       <input type="hidden" name="at" value={at} />
       <ScheduleBuilder name={t('management-time')} path={['at']} value={at} update={setAt}
         context={{ t }} required={enabled} schema={{ type: 'string' }} />
-    </Editor>
+    </ScheduleForm>
     {status.timezone && <p>{t('management-timezone', { zone: status.timezone })}</p>}
     {status.next_occurrence && <p>{t('management-due', { date: dateTime(status.next_occurrence, locale) })}</p>}
     {latest && <button type="button" onClick={() => onSwitch(latest)}>{t('management-latest')}</button>}
