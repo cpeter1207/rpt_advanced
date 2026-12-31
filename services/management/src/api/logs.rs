@@ -133,6 +133,7 @@ mod tests {
         let file = root.join(name);
         fs::write(&file, vec![0xff; CHUNK + 1]).unwrap();
         symlink("/etc", root.join("escape")).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, root.join("pipe"), Mode::RUSR).unwrap();
         symlink(&file, root.join("link")).unwrap();
         fs::write(root.join(std::ffi::OsStr::from_bytes(&[255])), []).unwrap();
         let get = |s: &str| read(&root, &URL_SAFE_NO_PAD.encode(s));
@@ -174,6 +175,7 @@ mod tests {
             "../etc",
             "/etc/passwd",
             "link",
+            "pipe",
             "missing",
         ] {
             assert_eq!(get(key), Err("missing"));
