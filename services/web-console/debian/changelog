@@ -1,3 +1,9 @@
+rpt-advanced-console (0.1.0~alpha13) unstable; urgency=medium
+
+  * Require the operator manual and reload the active nginx site after upgrades.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 31 Dec 2026 21:40:00 +0000
+
 rpt-advanced-console (0.1.0~alpha12) unstable; urgency=medium
 
   * Add searchable operator help, package actions, recent jobs and log browsing.

@@ -45,7 +45,7 @@ test('Help reports a missing or invalid manual without blocking Back', async ({ 
   for (const status of [404, 200]) {
     await page.route('**/help/', route => route.fulfill({ status, body: '', contentType: 'text/html' }));
     await page.goto('/?view=help');
-    await expect(page.getByText(/Could not load the operator manual/)).toBeVisible();
+    await expect(page.getByText(/Could not load the operator manual.*rpt-advanced-doc/)).toBeVisible();
     await page.getByRole('button', { name: 'Back', exact: true }).click();
     await expect(page.getByRole('banner')).toBeVisible();
   }

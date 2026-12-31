@@ -21,7 +21,7 @@ jobs:
       source-directory: services/web-console
   quality:
     if: github.event_name != 'push'
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-quality.yml@caf3b63f0282b4cc03079acd63136e09330d4b47
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/web-console-quality.yml@dc4b9256fc4b3a5ca7bfd5efdacd1863fcd1fb7d
     with:
       source-directory: services/web-console
       sharded-coverage: true
