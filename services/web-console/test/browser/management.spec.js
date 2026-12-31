@@ -393,3 +393,39 @@ test('package upgrades queue behind a running job and retain both statuses', asy
   await expect(page.getByText('Queued', { exact: true }).first()).toBeVisible();
   await expect(page.getByText(/another operation is already/i)).toHaveCount(0);
 });
+
+test('an open tab reloads once when an upgrade replaces the entry bundle', async ({ page }) => {
+  await page.addInitScript(() => {
+    const listen = window.addEventListener.bind(window);
+    window.addEventListener = (type, handler, options) => {
+      if (type === 'vite:preloadError') window.probeBundle = handler;
+      return listen(type, handler, options);
+    };
+  });
+  await management(page);
+  let version = 'old';
+  let documents = 0;
+  await page.route('**/assets/{old,new}.js', route => route.fulfill({ contentType: 'text/javascript', body: '' }));
+  await page.route(url => url.pathname === '/', async route => {
+    const request = route.request();
+    const marker = '<script type="module" src="/assets/' + version + '.js"></script>';
+    if (request.resourceType() === 'document') {
+      documents++;
+      const response = await route.fetch();
+      return route.fulfill({ response, body: (await response.text()).replace(/<head[^>]*>/i, match => match + marker) });
+    }
+    if (version === 'offline') return route.abort();
+    if (version === 'down') return route.fulfill({ status: 503 });
+    return route.fulfill({ contentType: 'text/html', body: version === 'empty' ? '<html></html>' : marker });
+  });
+  await open(page);
+  await expect(page.locator('script[src="/assets/old.js"]')).toHaveCount(1);
+  for (version of ['offline', 'down', 'empty', 'old']) {
+    await page.evaluate(() => window.probeBundle());
+    expect(documents).toBe(1);
+  }
+  version = 'new';
+  await Promise.all([page.waitForEvent('load'), page.evaluate(() => window.dispatchEvent(new Event('vite:preloadError')))]);
+  await expect(page.getByRole('heading', { name: 'System Management' })).toBeVisible();
+  expect(documents).toBe(2);
+});

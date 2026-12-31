@@ -335,7 +335,11 @@ test("compact authorization recovery focuses the Station bar Sign in button", as
   await expect(signIn).toBeFocused();
   await expect(station.getByRole("button", { name: "Home", exact: true })).toHaveCount(0);
   await page.keyboard.press("Shift+Tab");
+  await expect(station.getByRole("button", { name: "Help", exact: true })).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
   await expect(station.getByRole("button", { name: "Settings", exact: true })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(station.getByRole("button", { name: "Help", exact: true })).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(signIn).toBeFocused();
 });
@@ -474,13 +478,15 @@ test("enlarged text reflows with visible and reachable navigation", async ({ pag
   await expect(skip).toBeFocused();
   await page.keyboard.press("Tab");
   const stationActions = page.getByRole("banner").getByRole("navigation").getByRole("button");
-  await expect(stationActions).toHaveText(["Settings", "Sign out"]);
+  await expect(stationActions).toHaveText(["Settings", "Help", "Sign out"]);
   await expect(stationActions.first()).toBeFocused();
   const style = await stationActions.first().evaluate((element) => {
     const { outlineColor, outlineWidth } = getComputedStyle(element);
     return { outlineColor, outlineWidth, width: document.documentElement.scrollWidth };
   });
   expect(style).toEqual({ outlineColor: "rgb(255, 255, 255)", outlineWidth: "3px", width: 320 });
+  await page.keyboard.press("Tab");
+  await expect(stationActions.nth(1)).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(stationActions.last()).toBeFocused();
   for (const item of await stationActions.all()) {
@@ -615,7 +621,7 @@ test("right-to-left reflow keeps a long skip control fully visible with enlarged
   const skip = page.locator(".skip-control");
   await skip.evaluate((link) => { link.textContent = "انتقالإلىالمحتوىالرئيسي".repeat(3); });
   const stationActions = page.getByRole("banner").getByRole("navigation").getByRole("button");
-  await expect(stationActions).toHaveText(["Settings", "Sign out"]);
+  await expect(stationActions).toHaveText(["Settings", "Help", "Sign out"]);
 
   for (const viewport of [{ width: 320, height: 640 }, { width: 640, height: 320 }]) {
     await page.setViewportSize(viewport);
@@ -624,6 +630,8 @@ test("right-to-left reflow keeps a long skip control fully visible with enlarged
     await stationActions.nth(0).focus();
     await page.keyboard.press("Tab");
     await expect(stationActions.nth(1)).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(stationActions.last()).toBeFocused();
     await skip.focus();
     await expect(skip).toBeInViewport({ ratio: 1 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width);
