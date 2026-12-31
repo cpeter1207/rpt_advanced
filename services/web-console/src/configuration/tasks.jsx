@@ -693,7 +693,7 @@ function TaskEditor({ task, api, t, onMembersReadback, active, part, onParts, ow
 }
 
 /** Reuse port authoring in the home screen's create and remove dialogs. */
-export function PortHomeAction({ action, port, api, entry, t, label, onPortsReadback, onMetadataReadback, onClose, setup, fromSettings, returnFocusFallback }) {
+export function PortHomeAction({ action, port, api, entry, t, label, onPortsReadback, onMetadataReadback, onClose, setup, fromSettings, closing, returnFocusFallback }) {
   const create = action === 'add';
   const [portRound, setPortRound] = useState(0);
   const result = useRead(async signal => ({ round: portRound, resource: create
@@ -731,10 +731,8 @@ export function PortHomeAction({ action, port, api, entry, t, label, onPortsRead
     else if (!serviceBusy) onClose();
   }, [onClose, serviceBusy]);
   useEffect(() => {
-    if (!fromSettings) return;
-    window.addEventListener('popstate', dismiss);
-    return () => window.removeEventListener('popstate', dismiss);
-  }, [fromSettings, dismiss]);
+    if (closing) dismiss();
+  }, [closing, dismiss]);
   const [commissionedMode, setCommissionedMode] = useState(null);
   const [commissioningComplete, setCommissioningComplete] = useState(false);
   const readSaved = async (accepted, multiple = commissionedMode) => {

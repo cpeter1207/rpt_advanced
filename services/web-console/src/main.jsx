@@ -154,6 +154,7 @@ function Console() {
       const legacyView = ["radio", "connections"].includes(requested)
         || (query.has("port") && (requested === "overview" || !requested));
       if (history.state?.settingsAddPort) setPortAction({ action: "add", fromSettings: true });
+      else if (popstate) setPortAction(current => current?.fromSettings ? { ...current, closing: true } : current);
       if (!popstate && !legacyView) return;
       const next = readLocation(query);
       if (next.view === "overview" && next.scope === "site") setMinimized(true);
@@ -540,7 +541,8 @@ function Console() {
                 visible={configuring || siteWorkspaceView}
                 sections={siteSections} parts={settingsParts[workspaceScope] ?? {}}
                 task={siteWorkspaceView ? view : settings?.task} part={siteWorkspaceView ? undefined : settings?.part}
-                t={t} label={label} ports={resources.ports} returnControl={returnControl} hasPrevious={history.state?.fromPorts}
+                t={t} label={label} ports={resources.ports} returnControl={portAction?.fromSettings ? null : returnControl}
+                hasPrevious={history.state?.fromPorts}
                 addPort={canAddPort ? addSettingsPort : undefined}
                 back={() => history.state?.fromPorts ? history.back() : move({ view: "overview", scope: "site" })}
                 select={({ task, part, scope: targetScope = workspaceScope, view: targetView = "configuration" }, control) => {
@@ -621,7 +623,7 @@ function Console() {
         </div>
         </div>
         {portAction && (!portAction.fromSettings || canAddPort) && <Suspense fallback={null}><PortHomeAction {...props} action={portAction.action}
-          setup={!multiport && !portAction.fromSettings} fromSettings={portAction.fromSettings}
+          setup={!multiport && !portAction.fromSettings} fromSettings={portAction.fromSettings} closing={portAction.closing}
           returnFocusFallback={heading} port={portAction.resource} onClose={closePortAction}
           onMetadataReadback={updateMetadata} onPortsReadback={ports => {
             updatePorts(ports);

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { enterPortSettings, homeHeading, homeActionName, installFixture, openHomePortActions, openNavigationPage, port, selectPortSetting } from './fixture.js';
+import { enterPortSettings, homeHeading, homeActionName, installFixture, openHomePortActions, openNavigationPage, port } from './fixture.js';
 import { installRadio } from './radio-fixture.js';
 
 test('the site header sticks while scrolling Home and hides in Settings', async ({ page }) => {
@@ -96,14 +96,11 @@ test('Ports in Settings starts collapsed and opens each configured port with a w
     [roster]: { _links: { item: [port, second].map(id => ({ href: roster + id + '/' })) } },
     [roster + second + '/']: { id: second, key: 'uhf', configuration: { name: 'UHF link', enabled: false }, _links: {} },
   } });
-  await page.goto('/');
-  await openNavigationPage(page, 'Settings');
-  await selectPortSetting(page, 'General Settings');
+  await page.goto('/?view=configuration');
   const main = page.getByRole('main');
   await expect(main.getByRole('heading', { level: 1, name: 'General Settings' })).toBeVisible();
   const origin = page.url();
   const categories = main.getByRole('navigation', { name: 'Settings categories', exact: true });
-  if (!await categories.isVisible()) await main.locator('summary').filter({ hasText: /^Settings categories$/ }).press('Enter');
   const heading = categories.getByRole('heading', { name: 'Ports', level: 2, exact: true });
   const toggle = heading.getByRole('button', { name: 'Ports', exact: true });
   const section = heading.locator('..');

@@ -50,7 +50,7 @@ function Categories({ sections, parts, scope, currentScope, currentTask, current
         </div> : <div key="direct">{buttons(choices)}</div>)}
       </div>;
     })}
-    <div className="port-settings-category">
+    {(addPort || ports.length > 0) && <div className="port-settings-category">
       <h2><button type="button" aria-expanded={portsOpen} aria-controls={listId}
         onClick={() => setPortsOpen(!portsOpen)}><ControlIcon name={portsOpen ? 'up' : 'down'} />{t('config-workspace-ports')}</button></h2>
       <ul id={listId} className="port-settings-choices" hidden={!portsOpen}>
@@ -62,7 +62,7 @@ function Categories({ sections, parts, scope, currentScope, currentTask, current
             onClick={() => select({ scope: id, task: 'metadata' }, control)}><bdi>{name ?? t('console-unnamed-port')}</bdi></button></li>;
         })}
       </ul>
-    </div>
+    </div>}
   </nav>;
 }
 

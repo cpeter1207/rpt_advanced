@@ -2014,7 +2014,7 @@ test('the Ports sidebar preserves the return path for manual Add and nested port
   await ports.press('Enter');
   const add = categories.getByRole('button', { name: 'Add Port', exact: true });
   await add.press('Enter');
-  const manual = page.getByRole('dialog', { name: 'Add port', exact: true });
+  const manual = page.getByRole('dialog', { name: 'Add Port', exact: true });
   await expect(manual.getByRole('textbox', { name: 'Key', exact: true })).toBeVisible();
   await page.goBack();
   await expect(manual).toHaveCount(0);
