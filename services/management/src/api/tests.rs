@@ -34,6 +34,8 @@ impl Services for Fixture {
             Call::Destination => {
                 Ok(json!({"configuration":{"kind":"local"},"status":{"ready":true,"profiles":[]}}))
             }
+            Call::Logs { path } if path == "Z29uZQ" => Err("missing"),
+            Call::Logs { path } => Ok(json!({"path":path,"entries":[]})),
             Call::Backups => Ok(json!([])),
             Call::Packages => Ok(
                 json!([{"package_id":"example:arm64","eligible":true,"candidate_version":"1.0"}]),
@@ -62,6 +64,84 @@ fn job(ledger: &Ledger) -> String {
 }
 fn intent(submit: bool) -> Value {
     json!({"action":{"action":"restart_controller"},"submitted":submit})
+}
+
+#[test]
+fn package_jobs_queue_without_losing_authentication_or_overlapping_other_tasks() {
+    let mut book = Ledger::new();
+    let host = Fixture::default();
+    book.refresh_if_due(20);
+    book.refresh_if_due(919);
+    assert!(book.entries.is_empty());
+    book.refresh_if_due(920);
+    assert_eq!(book.entries.len(), 1);
+    let request = |action: Value| put(&job(&book), json!({"submitted":true,"action":action}));
+    let upgrade = request(json!({"action":"upgrade_all_packages"}));
+    let rollback = request(
+        json!({"action":"rollback_package","package_id":"demo:amd64","candidate_version":"1.0"}),
+    );
+    let backup = request(json!({"action":"create_backup"}));
+    for request in [upgrade, rollback] {
+        assert_eq!(
+            book.handle(&host, &identity(), &request, 920)
+                .unwrap()
+                .status,
+            202
+        );
+    }
+    book.refresh_if_due(1820);
+    assert_eq!(book.entries.len(), 3);
+    for i in 0..3 {
+        assert_eq!(
+            book.handle(&host, &identity(), &backup, 930).unwrap_err(),
+            "busy"
+        );
+        book.dispatch(&host).unwrap();
+        assert_eq!(book.entries[i].receipt["state"], "running");
+        book.dispatch(&host).unwrap();
+        assert_eq!(book.entries[i].receipt["state"], "succeeded");
+    }
+    book.refresh_if_due(1821);
+    assert_eq!(book.entries.len(), 4);
+    assert_eq!(host.sent.get(), 3);
+}
+
+#[test]
+fn package_queue_honors_non_package_exclusion_and_manual_refresh_ownership() {
+    let mut book = Ledger::new();
+    let actor = Uuid::new_v4();
+    let refresh = put(
+        &job(&book),
+        json!({"submitted":true,"action":{"action":"refresh_packages"}}),
+    );
+    let restart = put(&job(&book), intent(true));
+    book.operation(&restart, &identity(), actor).unwrap();
+    assert_eq!(
+        book.operation(&refresh, &identity(), actor).unwrap_err(),
+        "busy"
+    );
+    book.entries[0].receipt = json!({"state":"succeeded"});
+    book.operation(&refresh, &identity(), actor).unwrap();
+    assert!(!book.entries[1].automatic());
+}
+
+#[test]
+fn update_filter_precedes_paging() {
+    let rows = json!(
+        (0..130)
+            .map(|i| json!({"package_id":i.to_string(),"eligible":i >= 65}))
+            .collect::<Vec<_>>()
+    );
+    let listing = contract::collection("packages/?updates=true", rows.clone(), true).unwrap();
+    assert_eq!(listing.body["_embedded"]["item"][0]["package_id"], "65");
+    let path = listing.body["_links"]["next"]["href"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(ROOT)
+        .unwrap();
+    assert!(path.contains("updates=true&page="));
+    let tail = contract::collection(path, rows, true).unwrap();
+    assert_eq!(tail.body["_embedded"]["item"][0]["package_id"], "129");
 }
 
 #[test]
@@ -145,6 +225,7 @@ fn discovery_is_independent_and_requires_current_grants() {
     for resource in [
         "",
         "health/",
+        "logs/",
         "openapi.json",
         "packages/",
         "packages/example:arm64/",
@@ -466,4 +547,22 @@ fn frequent_backups_cannot_permanently_consume_manual_request_capacity() {
         .unwrap();
     assert_eq!(receipt.body["receipt"]["state"], "succeeded");
     assert_eq!(host.sent.get(), LIMIT as u32 + 22);
+}
+
+#[test]
+fn log_lookup_preserves_missing_files_and_rejects_unrecognized_queries() {
+    let mut ledger = Ledger::new();
+    let host = Fixture::default();
+    let read =
+        |ledger: &mut Ledger, path| ledger.handle(&host, &identity(), &Request::get(path), 0);
+    let reply = read(&mut ledger, "logs/?path=YXB0").unwrap();
+    assert_eq!(reply.body["path"], "YXB0");
+    assert_eq!(
+        read(&mut ledger, "logs/?path=Z29uZQ").unwrap_err(),
+        "missing"
+    );
+    assert_eq!(
+        read(&mut ledger, "logs/?other=test").unwrap_err(),
+        "invalid"
+    );
 }

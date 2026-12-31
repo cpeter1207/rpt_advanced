@@ -1,3 +1,10 @@
+rpt-advanced-management (0.1.0~alpha6-1) trixie; urgency=medium
+
+  * Cache package inventory, refresh indexes and serialize package actions.
+  * Support explicit rollback to an available older package and log browsing.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Thu, 31 Dec 2026 20:00:00 +0000
+
 rpt-advanced-management (0.1.0~alpha5-2) trixie; urgency=medium
 
   * Publish the independently versioned package from the grouped controller source.

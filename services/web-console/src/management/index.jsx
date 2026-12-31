@@ -1,8 +1,11 @@
+import { Workspace } from '../workspace.jsx';
+import Logs from './logs.jsx';
+import { checkConsoleUpdate } from '../console-update.js';
 import { useCallback, useEffect, useState } from 'react';
 import { SettingsModal } from '../configuration/modal.jsx';
 import { ControlIcon } from '../icons.jsx';
 import { useDocument, message } from './service.js';
-import { Backups, Destination, Packages } from './resources.jsx';
+import { Backups, Packages } from './resources.jsx';
 import './management.css';
 
 function Receipt({ api, target, t, onDenied, onActive, onComplete }) {
@@ -22,6 +25,7 @@ function Receipt({ api, target, t, onDenied, onActive, onComplete }) {
         onActive(running);
         if (!running) {
           if (pending) onComplete();
+          if (body.receipt.state === 'succeeded' && body.configuration?.action?.action?.startsWith('upgrade_')) void checkConsoleUpdate();
           return;
         }
         pending = true;
@@ -76,10 +80,13 @@ function System(props) {
   </section>;
 }
 
-const pages = { system: System, packages: Packages, backups: Backups, destination: Destination };
+function ignoreActivity() {}
 
-export default function Management({ api, entry, receipt, setReceipt, t, locale, onDenied }) {
+const pages = { system: System, packages: Packages, backups: Backups, logs: Logs };
+
+export default function Management({ back, api, entry, receipt, setReceipt, t, locale, onDenied }) {
   const [page, setPage] = useState('system');
+  const [query, setQuery] = useState('');
   const [confirmation, ask] = useState(null);
   const [revision, setRevision] = useState(0);
   const [active, setActive] = useState(false);
@@ -115,32 +122,43 @@ export default function Management({ api, entry, receipt, setReceipt, t, locale,
   }
 
   const busy = saving || active || !operations.document;
-  return <div className="management">
-    <div className="management-row">
-      {Object.keys(pages).map(name =>
-        <button type="button" key={name} aria-pressed={name === page} onClick={() => setPage(name)}>{t('management-' + name)}</button>)}
-      <button type="button" onClick={() => { setError(null); refresh(); }}>
-        <ControlIcon name="refresh" />{t('management-refresh')}
+  const matches = Object.keys(pages).filter(name =>
+    [name, ...(name === 'packages' ? ['upgrade_all_packages', 'rollback_package'] :
+      name === 'system' ? ['reboot_host', 'restart_controller'] : name === 'backups' ? ['schedule', 'restore_backup'] : [])]
+      .some(key => t('management-' + key).toLocaleLowerCase(locale).includes(query.trim().toLocaleLowerCase(locale))));
+  const categories = <ul className="port-settings-choices">
+    {matches.map(name => <li key={name}>
+      <button type="button" aria-current={name === page ? 'page' : undefined}
+        onClick={() => { setPage(name); setQuery(''); }}>
+        <ControlIcon name={{ system: 'management', packages: 'download', backups: 'save', logs: 'folder' }[name]} />
+        {t('management-' + name)}
       </button>
-    </div>
-    {(error || operations.error) && <p role="alert">{t(error || message(operations.error))}</p>}
-    <Page {...props} ask={ask} submit={submit} busy={busy} onSwitch={setReceipt} refresh={refresh} />
-    <section className="console-panel">
-      <h2>{t('management-history')}</h2>
-      {saving ? <p role="status">{t('management-submitting')}</p> : selected ?
-        <Receipt key={selected} {...props} target={selected} onActive={setActive} onComplete={refresh} /> :
-        <p>{t('management-no-receipts')}</p>}
-      {history.length > 1 && <div className="management-row">
-        {history.slice(0, 8).map((url, index) => <button type="button" key={url}
-          aria-pressed={selected === url} disabled={busy} onClick={() => setReceipt(url)}>
-          {t('management-previous', { number: index + 1 })}
-        </button>)}
+    </li>)}
+  </ul>;
+  const jobs = [...new Set([selected, ...history].filter(Boolean))].slice(0, 5);
+  return <Workspace {...{ t, back, query, setQuery, categories }}>
+    <div className="management">
+      {page !== 'packages' && page !== 'logs' && <div className="management-row">
+        <button type="button" onClick={() => { setError(null); refresh(); }}>
+          <ControlIcon name="refresh" />{t('management-refresh')}
+        </button>
       </div>}
-    </section>
+      {(error || operations.error) && <p role="alert">{t(error || message(operations.error))}</p>}
+      {matches.length === 0 && !['packages', 'logs'].includes(page) && <p role="status">{t('management-none')}</p>}
+      <Page {...props} ask={ask} submit={submit} busy={page === "packages" ? saving || !operations.document : busy} onSwitch={setReceipt} refresh={refresh}
+        query={matches.includes(page) ? '' : query} />
+      <section className="console-panel">
+        <h2>{t('management-history')}</h2>
+        {saving ? <p role="status">{t('management-submitting')}</p> : jobs.length ?
+          <ul className="management-list">{jobs.map(target => <li key={target}>
+            <Receipt {...props} target={target} onActive={target === selected ? setActive : ignoreActivity} onComplete={refresh} />
+          </li>)}</ul> : <p>{t('management-no-receipts')}</p>}
+      </section>
     {confirmation && <SettingsModal t={t} title={t('management-' + confirmation.action)} onClose={() => ask(null)} showClose={false}>
       <p>{t('management-confirm-' + confirmation.action, confirmation)}</p>
       <button type="button" onClick={() => ask(null)}>{t('config-cancel')}</button>
-      <button type="button" disabled={busy} onClick={() => submit(confirmation)}>{t('management-confirm')}</button>
+      <button type="button" disabled={saving || !operations.document || (active && page !== "packages")} onClick={() => submit(confirmation)}>{t('management-confirm')}</button>
     </SettingsModal>}
-  </div>;
+    </div>
+  </Workspace>;
 }

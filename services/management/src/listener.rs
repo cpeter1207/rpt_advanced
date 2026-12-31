@@ -117,6 +117,7 @@ impl Local<'_> {
         )?;
         match response["error"].as_str() {
             Some("busy") => Err("busy"),
+            Some("missing") => Err("missing"),
             Some("unknown_receipt") => Ok(json!({"state":"indeterminate"})),
             _ => response.get("result").cloned().ok_or(DOWN),
         }
@@ -245,7 +246,12 @@ fn now() -> i64 {
 pub fn timer(root: &Path) -> Result<()> {
     let poll = || {
         transaction(root, true, |ledger| ledger.dispatch(&APPLIANCE))?;
-        transaction(root, true, |ledger| ledger.tick(now()))?;
+        transaction(root, true, |ledger| {
+            let timestamp = now();
+            ledger.tick(timestamp)?;
+            ledger.refresh_if_due(timestamp);
+            Ok(())
+        })?;
         transaction(root, true, |ledger| ledger.dispatch(&APPLIANCE))
     };
     // A concurrent edit or worker owns the lease. The next timer poll

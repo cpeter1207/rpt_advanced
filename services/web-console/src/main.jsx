@@ -1,3 +1,4 @@
+import "./console-update.js";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { createHalClient } from "./hal/client.js";
@@ -26,6 +27,7 @@ const SettingsWorkspace = lazy(() => import("./configuration/workspace.jsx").the
 const Accounts = lazy(() => import("./account/index.jsx").then(({ Accounts }) => ({ default: Accounts })));
 const VoiceInbox = lazy(() => import("./account/voice-inbox.jsx").then(({ VoiceInbox }) => ({ default: VoiceInbox })));
 const Management = lazy(() => import("./management/index.jsx"));
+const Help = lazy(() => import("./help.jsx"));
 const PortHomeAction = lazy(() => import("./configuration/index.jsx").then(({ PortHomeAction }) => ({ default: PortHomeAction })));
 const RemoteRig = lazy(() => import("./remote-rig.jsx").then(({ RemoteRig }) => ({ default: RemoteRig })));
 const RadioDtmf = lazy(() => import("./radio-dtmf.jsx").then(({ RadioDtmf }) => ({ default: RadioDtmf })));
@@ -262,7 +264,8 @@ function Console() {
   const siteWorkspaceView = ["preferences", "accounts", "roles", "user-groups"].includes(view);
   const messagesPage = !signedOut && view === "voice-messaging";
   const managementPage = !signedOut && view === "management";
-  const hideChrome = !signedOut && (configuring || siteWorkspaceView || messagesPage);
+  const helpPage = !signedOut && view === "help";
+  const hideChrome = helpPage || managementPage || !signedOut && (configuring || siteWorkspaceView || messagesPage);
   useLayoutEffect(() => {
     if (configuring && resolvedTask && scope === visibleScope) {
       setLastSettings({ scope, task: resolvedTask, part: activePart });
@@ -505,8 +508,10 @@ function Console() {
         <TelemetryToast activity={port ? activity : detached}
           portId={port?.body.id ?? pinned?.id} t={t} />
       </div>
-      {managementPage ? management ? <Suspense fallback={<p>{t("management-loading")}</p>}>
-        <Management api={api} entry={management} t={t} locale={statusLocale}
+      {helpPage ? <Suspense fallback={<p>{t("console-loading")}</p>}>
+        <Help t={t} back={() => move({ view: "overview", scope: "site" })} />
+      </Suspense> : managementPage ? management ? <Suspense fallback={<p>{t("management-loading")}</p>}>
+        <Management back={() => move({ view: "overview", scope: "site" })} api={api} entry={management} t={t} locale={statusLocale}
           receipt={receipt} setReceipt={setReceipt} onDenied={denyManagement} />
       </Suspense> : management === undefined ? <p>{t("management-loading")}</p> :
         <div>
@@ -516,7 +521,7 @@ function Console() {
         {t("console-signed-out")}
       </p> : portUnavailable ? <p role="alert">{t("console-port-removed")}</p>
         : discovery === "loading" && <p>{t("console-loading")}</p>}
-      {!signedOut && !managementPage && discovery === "failed" && <div>
+      {!signedOut && !helpPage && !managementPage && discovery === "failed" && <div>
         <p role="alert">{t("console-load-failed")}</p>
         <button type="button" onClick={() => {
           heading.current?.focus();
@@ -524,7 +529,7 @@ function Console() {
           setRetry((value) => value + 1);
         }}>{t("console-retry")}</button>
       </div>}
-      {!signedOut && resources && <div className="view-content">
+      {!signedOut && !helpPage && resources && <div className="view-content">
         <StatusWarnings status={activity} t={t} />
         <div className={"workspace" + (split ? " split" : "") + (dockedRadio ? " minimized" : "")}
           style={{ "--radio-size": radioSize + "%", "--diagnostics-size": diagnosticsSize + "%" }}>

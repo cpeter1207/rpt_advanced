@@ -11,6 +11,7 @@ Rules-Requires-Root: no
 Package: rpt-advanced-console
 Architecture: all
 Depends: ${misc:Depends}, nginx
+Recommends: rpt-advanced-doc
 Description: browser console for RPT Advanced controllers
  Static React console for managing controller configuration, monitoring status
  and operating the radio. Includes nginx templates for accessing a controller

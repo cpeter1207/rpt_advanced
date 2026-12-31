@@ -174,6 +174,12 @@ def exercise(port, root, backend_context, credential):
     request(401, ROOT + "health/")
     request(401, ROOT + "openapi.json", MACHINE)
     request(401, ROOT + "operations/", MACHINE)
+    request(401, ROOT + "logs/", MACHINE)
+    request(
+        403,
+        ROOT + "logs/?path=YWJj",
+        {**SESSION, "Origin": "https://other.example.invalid"},
+    )
     request(403, headers={**SESSION, "Origin": "https://other.example.invalid"})
     request(421, headers={**SESSION, "Host": "other.example.invalid"})
     supplied = {
@@ -198,6 +204,8 @@ def exercise(port, root, backend_context, credential):
     assert request(200, headers=session)[0] is None
     cursor = ROOT + "packages/?cursor=abc%2F123"
     assert request(200, cursor, SESSION)[1][0] == cursor
+    chunk = ROOT + "logs/?path=YXB0L2hpc3RvcnkubG9n&at=123.2000000-1048576"
+    assert request(200, chunk, SESSION)[1][0] == chunk
     op = ROOT + "operations/"
     write = {**session, "Origin": ORIGIN, "Content-Type": "application/hal+json"}
     request(403, op, {**write, **MACHINE}, "PUT", b"{}")

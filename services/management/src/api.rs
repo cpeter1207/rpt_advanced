@@ -6,6 +6,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 mod contract;
+pub(crate) mod logs;
 mod operations;
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,11 @@ pub enum Action {
         candidate_version: String,
     },
     UpgradeAllPackages {},
+    RefreshPackages {},
+    RollbackPackage {
+        package_id: String,
+        candidate_version: String,
+    },
     CreateBackup {},
     RestoreBackup {
         backup_id: Uuid,
@@ -57,6 +63,7 @@ pub enum Call {
     Receipt { id: Uuid },
     Destination,
     Packages,
+    Logs { path: String },
     Backups,
 }
 
@@ -209,6 +216,8 @@ pub struct Ledger {
     policy: Policy,
     generation: Uuid,
     claim: Option<(Uuid, i64)>,
+    #[serde(default)]
+    last_package_refresh: i64,
     entries: Vec<Entry>,
 }
 
@@ -223,6 +232,7 @@ impl Ledger {
         Self {
             boot: Uuid::new_v4(),
             generation: Uuid::new_v4(),
+            last_package_refresh: 0,
             entries: vec![],
             claim: None,
             policy: Policy {
@@ -251,7 +261,7 @@ impl Ledger {
         let actor = host.authorize(identity)?;
         let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
         let route = contract::route(path, &req.method)?;
-        if !query.is_empty() && path != "packages/" {
+        if !query.is_empty() && !matches!(path, "packages/" | "logs/") {
             return Err("invalid");
         }
         let response = match route {
@@ -277,6 +287,12 @@ impl Ledger {
             "backup-destination/" => {
                 self.destination(req, identity, actor, host.query(Call::Destination)?)?
             }
+            "logs/" => Reply::hal(
+                path,
+                host.query(Call::Logs {
+                    path: logs::path(query)?,
+                })?,
+            ),
             "packages/" | "packages/{package_id}/" => {
                 contract::collection(&req.path, host.query(Call::Packages)?, true)?
             }

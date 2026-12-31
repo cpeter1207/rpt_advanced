@@ -163,7 +163,11 @@ fn handle(
             return Ok(());
         }
         Call::Packages => {
-            reply(&system::inventory()?);
+            reply(&system::cached_inventory()?);
+            return Ok(());
+        }
+        Call::Logs { path } => {
+            reply(&crate::api::logs::read(Path::new("/var/log"), &path)?);
             return Ok(());
         }
         Call::Backups => return inventory::read(root, reply),
@@ -230,6 +234,15 @@ fn execute(id: Uuid, task: &Task) -> Result<Value> {
                 package_id,
                 candidate_version,
             } => system::execute(id, "upgrade_package", Some((package_id, candidate_version))),
+            Action::RefreshPackages {} => system::execute(id, "refresh_packages", None),
+            Action::RollbackPackage {
+                package_id,
+                candidate_version,
+            } => system::execute(
+                id,
+                "rollback_package",
+                Some((package_id, candidate_version)),
+            ),
             Action::UpgradeAllPackages {} => system::execute(id, "upgrade_all_packages", None),
             Action::RestartController {} => system::execute(id, "restart_controller", None),
             Action::RebootHost {} => system::execute(id, "reboot_host", None),

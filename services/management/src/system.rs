@@ -16,7 +16,7 @@ use uuid::Uuid;
 mod packages;
 mod probe;
 mod recovery;
-pub use packages::{inventory, validate};
+pub use packages::{cached_inventory, inventory, validate};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -255,7 +255,8 @@ fn record(id: Uuid, action: &str, before: Value) -> Result<()> {
 /// Execute a typed job while the appliance-operation lease is held.
 pub fn execute(request_id: Uuid, action: &str, package: Option<(&str, &str)>) -> Result<Value> {
     match (action, package) {
-        ("upgrade_package", Some((id, version))) => {
+        ("refresh_packages", None) => packages::refresh(),
+        ("upgrade_package" | "rollback_package", Some((id, version))) => {
             validate(id, version)?;
             packages::upgrade(request_id, action, package)
         }
@@ -313,7 +314,9 @@ pub fn reconcile(request_id: Uuid) -> Result<Value> {
             let previous = serde_json::from_value(before.clone()).ok().ok_or(UNKNOWN)?;
             running(previous).ok().ok_or(UNKNOWN)
         }
-        Some("upgrade_package" | "upgrade_all_packages") => packages::outcome(before, true),
+        Some("upgrade_package" | "upgrade_all_packages" | "rollback_package") => {
+            packages::outcome(before, true)
+        }
         _ => Err(UNKNOWN),
     }
 }

@@ -37,3 +37,10 @@
 .management form button { margin-block-start: var(--space-3); }
 .management fieldset { margin: 0; border: 1px solid var(--divider); }
 .management form > fieldset { padding: 0; border: 0; }
+.inventory-scroll { max-inline-size: 100%; overflow: auto; margin-block: var(--space-3); }
+.inventory-scroll table { inline-size: 100%; border-collapse: collapse; }
+.inventory-scroll :is(th,td) { padding: var(--space-2); text-align: start; border-block-end: 1px solid var(--divider); }
+.inventory-scroll thead { background: var(--surface-tint); }
+.inventory-scroll summary { cursor: pointer; padding: .5rem; color: var(--primary); }
+.inventory-scroll details button { display: block; margin-block: var(--space-1); }
+.management, .management .console-panel { min-inline-size: 0; }

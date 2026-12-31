@@ -184,6 +184,52 @@ fn local_read_is_stable_without_package_writes() {
 }
 
 #[test]
+fn cache_changes_only_after_scan_and_rollback_requires_a_current_positive_pin() {
+    packages();
+    let original = cached_inventory().unwrap();
+    assert_eq!(cached_inventory().unwrap(), original);
+    assert_eq!(log().matches("apt-cache ").count(), 1);
+    put(
+        "policy",
+        "demo:
+  Candidate: 1.0
+  Version table:
+ *** 1.0 100
+        100 /var/lib/dpkg/status
+     malformed
+     0.99 -1
+     0.98 500
+     0.97 500
+other:arm64:
+ *** 3 100
+     2 500
+local:
+ *** 2 100
+     1 0
+old:
+ *** 2 100
+     1 500
+",
+    );
+    execute(Uuid::new_v4(), "refresh_packages", None).unwrap();
+    let rows = cached_inventory().unwrap();
+    assert_eq!(rows[0]["rollback_version"], "0.98");
+    assert_eq!(rows[2]["rollback_version"], Value::Null);
+    assert_eq!(rows[3]["rollback_version"], "2");
+    let rollback = "rollback_package";
+    assert_eq!(
+        execute(Uuid::new_v4(), rollback, Some((ID, "0.97"))),
+        Err("candidate_changed")
+    );
+    put("changed", &BASE.replace("1.0", "0.98"));
+    let id = Uuid::new_v4();
+    let report = execute(id, rollback, Some((ID, "0.98"))).unwrap();
+    assert_eq!(cached_inventory().unwrap()[0]["installed_version"], "0.98");
+    assert_eq!(reconcile(id).unwrap(), report);
+    assert!(log().contains("--allow-downgrades demo:amd64=0.98"));
+}
+
+#[test]
 fn individual_upgrade_refreshes_then_uses_exact_candidate_and_confirms_dpkg() {
     packages();
     let request = Uuid::new_v4();

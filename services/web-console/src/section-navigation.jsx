@@ -18,6 +18,7 @@ function navigationItems({ t, view, scope, home, settingsActive, hasVoice, hasMa
     ...(hasManagement ? [page("management")] : []),
     { key: "settings", title: t("console-settings"), current: settingsActive,
       target: { view: "preferences", scope: "site" } },
+    page("help"),
     ...(sessionAction ? [sessionAction] : []),
   ];
 }

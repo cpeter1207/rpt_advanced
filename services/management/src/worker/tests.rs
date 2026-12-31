@@ -94,6 +94,11 @@ fn socket_job_answers_before_effects_and_only_fixed_tasks_can_run() {
             package_id: "bad".into(),
             candidate_version: "0".into(),
         }),
+        Task::Manual(Action::RefreshPackages {}),
+        Task::Manual(Action::RollbackPackage {
+            package_id: "bad".into(),
+            candidate_version: "1".into(),
+        }),
         Task::Manual(Action::UpgradeAllPackages {}),
         Task::Manual(Action::RebootHost {}),
         Task::Manual(Action::RestartController {}),
@@ -268,4 +273,19 @@ fn poll_during_boot_cannot_finalize_a_restore_awaiting_activation() {
     )
     .unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn log_inventory_bypasses_job_admission() {
+    let mut result = Value::Null;
+    handle(
+        Path::new("/"),
+        Call::Logs {
+            path: String::new(),
+        },
+        |value| result = value.clone(),
+        |_, _| panic!("unexpected job"),
+    )
+    .unwrap();
+    assert!(result["entries"].is_array());
 }
