@@ -14,7 +14,7 @@ export function ActionMenu({ title, name, items, t }) {
   return <ActionPopup {...{ title, items, t }} />;
 }
 
-function ActionPopup({ title, items, t }) {
+export function ActionPopup({ title, items, t }) {
   const [open, setOpen] = useState(null);
   const root = useRef(null);
   const button = useRef(null);

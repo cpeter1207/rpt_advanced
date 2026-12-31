@@ -155,8 +155,16 @@ test('inventory pages, observed versions and disruption prompts are visible on a
   await expect(page.getByText('On hold', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: /Upgrade held/ })).toHaveCount(0);
   await expect(page.getByText('last:arm64')).toBeVisible();
-  await page.locator('summary').filter({ hasText: 'radio:arm64' }).click();
-  await confirm(page, /Upgrade .*radio:arm64/);
+  const menu = button(page, 'Actions for radio:arm64');
+  await expect(menu).toHaveAttribute('aria-haspopup', 'menu');
+  await menu.press('ArrowDown');
+  const upgrade = page.getByRole('menuitem', { name: /Upgrade .*radio:arm64/ });
+  await expect(upgrade).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeFocused();
+  await menu.click();
+  await upgrade.click();
+  await button(page.getByRole('dialog'), 'Confirm').click();
   await expect(page.getByText('Reboot required')).toBeVisible();
   await expect(page.getByText(/Skipped.*held-back:all/)).toBeVisible();
   await expect(page.getByText(/Held.*held:all/)).toBeVisible();
@@ -317,17 +325,23 @@ test('a log dialog searches the opened snapshot and downloads identical bytes', 
     'logs/?path=abc': { data: btoa('First\n'), _links: { next: link('logs/?path=abc&at=1.12-6') } },
     'logs/?path=abc&at=1.12-6': { data: btoa('Other\n') },
   } });
+  const ready = Promise.withResolvers();
+  await page.route('**/logs/?path=abc', async route => { await ready.promise; await route.fallback(); });
   await open(page);
   await button(page, 'Logs').click();
   await page.getByRole('button', { name: /apt Folder/ }).click();
   await page.getByRole('button', { name: /debug\.log/ }).click();
   const dialog = page.getByRole('dialog', { name: 'debug.log' });
-  const text = dialog.getByRole('region', { name: 'debug.log' });
-  await expect(text).toContainText('First');
-  await expect(text).toContainText('Other');
+  await expect(dialog.getByRole('status')).toHaveText('Loading log file…');
+  ready.resolve();
+  const text = dialog.getByRole('textbox', { name: 'debug.log' });
+  await expect(text).toBeFocused();
+  await expect(text).toHaveJSProperty('readOnly', true);
+  await expect(text).toHaveValue('First\nOther\n');
   const find = dialog.getByRole('searchbox');
   await find.fill('FIRST');
-  await expect(text).not.toContainText('Other');
+  await expect(text).toHaveValue('First');
+  await expect(find).toBeFocused();
   await expect(dialog.getByRole('status')).toContainText('1');
   const next = page.waitForEvent('download');
   await dialog.getByRole('link', { name: 'Download log' }).click();
@@ -370,11 +384,13 @@ test('updates are the default, refresh is a job and rollback confirms the advert
   await open(page);
   await button(page, 'Packages').click();
   await expect(page.getByText('No matching packages.')).toBeVisible();
+  await expect(page.getByText('Package index time unavailable')).toHaveCount(0);
   await button(page, 'Refresh').click();
   await expect.poll(() => state.writes[0]?.configuration.action).toEqual(command('refresh_packages'));
   await page.getByRole('combobox').selectOption('all');
-  await page.locator('summary').filter({ hasText: 'example:arm64' }).click();
-  await confirm(page, 'Roll Back');
+  await button(page, 'Actions for example:arm64').click();
+  await page.getByRole('menuitem', { name: 'Roll Back' }).click();
+  await button(page.getByRole('dialog'), 'Confirm').click();
   await expect.poll(() => state.writes[1]?.configuration.action).toEqual({
     action: 'rollback_package', package_id: 'example:arm64', candidate_version: '1',
   });
@@ -466,6 +482,7 @@ test('management search filters categories and package rows and Back clears the 
   const search = page.getByRole('searchbox', { name: 'Search', exact: true });
   await search.fill('missing category');
   await expect(page.getByText('No matching packages.')).toBeVisible();
+  await expect(page.getByText('Package index time unavailable')).toHaveCount(0);
   await button(page, 'Back').click();
   await expect(search).toBeFocused();
   await expect(search).toHaveValue('');

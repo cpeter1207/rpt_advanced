@@ -25,6 +25,13 @@
 .log-tools input { display: block; max-inline-size: 100%; }
 .log-tools a { display: inline-flex; align-items: center; gap: var(--space-2); min-block-size: 2.75rem; }
 .log-snapshot {
+  display: block;
+  inline-size: 100%;
+  block-size: 48dvh;
+  font-family: monospace;
+  font-size: 1rem;
+  color: var(--ink);
+  background: var(--surface);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow: auto;
