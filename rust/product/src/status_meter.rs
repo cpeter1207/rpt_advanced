@@ -347,6 +347,11 @@ impl SpeechCapture {
         if self.frames == 0 {
             return None;
         }
+        if self.square_sum == 0.0 {
+            // K-weighting can still ring after speech ends. A window containing
+            // only digital silence contributes no new loudness measurement.
+            return Some(SpeechLevels::default());
+        }
         let windows = self.weighted_blocks[..self.frames / Self::BLOCK]
             .windows(4)
             .map(|blocks| blocks.iter().sum::<f64>() / (4 * Self::BLOCK) as f64);

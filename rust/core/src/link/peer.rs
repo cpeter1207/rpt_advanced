@@ -135,6 +135,8 @@ pub struct ReceiveState {
     draining: bool,
 }
 impl ReceiveState {
+    const CONCEALMENT_SAMPLES: u64 = 48_000 * 60 / 1000;
+
     /// Establish source units; activity timing always advances at native 48 kHz.
     pub fn new(source_rate: u32) -> Result<Self, AdmissionError> {
         Self::with_policy(source_rate, ReceivePolicy::Peer)
@@ -180,6 +182,27 @@ impl ReceiveState {
         !ended && self.draining
     }
 
+    /// Keep already rendered concealment through the grace boundary, including a
+    /// partial final block. The next callback still observes the drained state.
+    pub(super) fn finish_block(
+        &mut self,
+        real_samples: Option<usize>,
+        audio: &mut [f32],
+        concealment: usize,
+    ) -> bool {
+        let remaining = Self::CONCEALMENT_SAMPLES.saturating_sub(self.age_native_samples);
+        if self.rendered(real_samples, audio.len()) {
+            return true;
+        }
+        if real_samples != Some(0) {
+            return false;
+        }
+        let allowed = audio.len().min(remaining as usize).min(concealment);
+        let (tail, expired) = audio.split_at_mut(allowed);
+        expired.fill(0.0);
+        tail.iter().any(|&sample| sample != 0.0)
+    }
+
     /// Keep receive active until real converter output drains, then allow 60 ms of PLC.
     /// Raw input occupancy can reach zero with hundreds of milliseconds still converted.
     pub fn rendered(&mut self, real_samples: Option<usize>, native_frames: usize) -> bool {
@@ -188,7 +211,8 @@ impl ReceiveState {
         } else {
             self.age_native_samples.saturating_add(native_frames as u64)
         };
-        self.draining = real_samples.is_some() && self.age_native_samples < 48000 * 60 / 1000;
+        self.draining =
+            real_samples.is_some() && self.age_native_samples < Self::CONCEALMENT_SAMPLES;
         self.draining
     }
 }
