@@ -8,6 +8,6 @@ permissions:
   id-token: write
 jobs:
   publish:
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-documentation.yml@d6d40b6840ae17aac0c5011ae368a8f0e7218651
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-documentation.yml@e25e015e5e79a37b46efdb057d39bc98f3c66960
     with:
       code_ref: ${{ github.sha }}
