@@ -28,7 +28,7 @@ fn occurrence(policy: &Policy, now: i64) -> Result<Option<schedule::Occurrences>
 }
 
 impl Entry {
-    fn automatic(&self) -> bool {
+    pub(super) fn automatic(&self) -> bool {
         matches!(self.task, Some(Task::Scheduled | Task::Switch(_)))
             || (self.actor.is_nil()
                 && matches!(self.task, Some(Task::Manual(Action::RefreshPackages {}))))

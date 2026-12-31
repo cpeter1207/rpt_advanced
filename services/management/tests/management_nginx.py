@@ -176,7 +176,9 @@ def exercise(port, root, backend_context, credential):
     request(401, ROOT + "operations/", MACHINE)
     request(401, ROOT + "logs/", MACHINE)
     request(
-        403, ROOT + "logs/?path=YWJj", {**SESSION, "Origin": "https://other.example.invalid"}
+        403,
+        ROOT + "logs/?path=YWJj",
+        {**SESSION, "Origin": "https://other.example.invalid"},
     )
     request(403, headers={**SESSION, "Origin": "https://other.example.invalid"})
     request(421, headers={**SESSION, "Host": "other.example.invalid"})
