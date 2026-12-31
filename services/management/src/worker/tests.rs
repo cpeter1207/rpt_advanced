@@ -94,6 +94,11 @@ fn socket_job_answers_before_effects_and_only_fixed_tasks_can_run() {
             package_id: "bad".into(),
             candidate_version: "0".into(),
         }),
+        Task::Manual(Action::RefreshPackages {}),
+        Task::Manual(Action::RollbackPackage {
+            package_id: "bad".into(),
+            candidate_version: "1".into(),
+        }),
         Task::Manual(Action::UpgradeAllPackages {}),
         Task::Manual(Action::RebootHost {}),
         Task::Manual(Action::RestartController {}),
@@ -275,7 +280,9 @@ fn log_inventory_bypasses_job_admission() {
     let mut result = Value::Null;
     handle(
         Path::new("/"),
-        Call::Logs { path: String::new() },
+        Call::Logs {
+            path: String::new(),
+        },
         |value| result = value.clone(),
         |_, _| panic!("unexpected job"),
     )

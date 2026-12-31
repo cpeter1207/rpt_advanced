@@ -32,6 +32,11 @@ pub enum Action {
         candidate_version: String,
     },
     UpgradeAllPackages {},
+    RefreshPackages {},
+    RollbackPackage {
+        package_id: String,
+        candidate_version: String,
+    },
     CreateBackup {},
     RestoreBackup {
         backup_id: Uuid,
@@ -211,6 +216,8 @@ pub struct Ledger {
     policy: Policy,
     generation: Uuid,
     claim: Option<(Uuid, i64)>,
+    #[serde(default)]
+    last_package_refresh: i64,
     entries: Vec<Entry>,
 }
 
@@ -225,6 +232,7 @@ impl Ledger {
         Self {
             boot: Uuid::new_v4(),
             generation: Uuid::new_v4(),
+            last_package_refresh: 0,
             entries: vec![],
             claim: None,
             policy: Policy {
@@ -279,7 +287,12 @@ impl Ledger {
             "backup-destination/" => {
                 self.destination(req, identity, actor, host.query(Call::Destination)?)?
             }
-            "logs/" => Reply::hal(path, host.query(Call::Logs { path: logs::path(query)? })?),
+            "logs/" => Reply::hal(
+                path,
+                host.query(Call::Logs {
+                    path: logs::path(query)?,
+                })?,
+            ),
             "packages/" | "packages/{package_id}/" => {
                 contract::collection(&req.path, host.query(Call::Packages)?, true)?
             }

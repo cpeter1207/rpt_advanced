@@ -262,6 +262,7 @@ fn worker_query_reads_only_bounded_results() {
         for reply in [
             json!({"result":[1]}),
             json!({"error":"busy"}),
+            json!({"error":"missing"}),
             json!({"error":"unknown_receipt"}),
             json!({}),
         ] {
@@ -274,6 +275,7 @@ fn worker_query_reads_only_bounded_results() {
     });
     assert_eq!(client.query(Call::Packages), Ok(json!([1])));
     assert_eq!(client.query(Call::Packages), Err("busy"));
+    assert_eq!(client.query(Call::Packages), Err("missing"));
     assert_eq!(
         client.query(Call::Packages).unwrap()["state"],
         "indeterminate"

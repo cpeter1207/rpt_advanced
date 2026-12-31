@@ -36,6 +36,7 @@ struct Package {
     architecture: String,
     installed_version: String,
     candidate_version: Option<String>,
+    rollback_version: Option<String>,
     held: bool,
     eligible: bool,
     index_updated_at: Option<u64>,
@@ -89,6 +90,7 @@ fn candidates(rows: &mut Inventory) -> Result<()> {
     let native = query("dpkg", &["--print-architecture"])?;
     let keys = rows.keys().map(String::as_str).collect::<Vec<_>>();
     let mut policy = BTreeMap::new();
+    let mut previous = BTreeMap::new();
     // With disk caches disabled each invocation rebuilds APT's policy
     // database. Group normal Pi inventories in a single invocation, while
     // bounding argv bytes (including the NULs and native pointer array).
@@ -121,18 +123,42 @@ fn candidates(rows: &mut Inventory) -> Result<()> {
         args.extend_from_slice(chunk);
         let text = query("apt-cache", &args)?;
         let mut heading = "";
+        let mut older = false;
         for line in text.lines() {
             if let Some(version) = line.strip_prefix("  Candidate: ") {
                 if version != "(none)" {
                     policy.insert(heading.to_owned(), version.to_owned());
                 }
             } else if !line.starts_with(' ') {
+                older = false;
                 heading = line.strip_suffix(':').ok_or(FAILURE)?;
+            } else if line.starts_with(" *** ") {
+                older = true;
+            } else if let Some(details) = line.strip_prefix("     ")
+                && older
+            {
+                // APT lists versions newest first after the installed marker.
+                // Source details have greater indentation than version rows.
+                if let Some((version, priority)) = details.split_once(' ')
+                    && !version.is_empty()
+                    && priority.parse::<i32>().is_ok_and(|pin| pin > 0)
+                {
+                    previous.insert(heading.to_owned(), version.to_owned());
+                    older = false;
+                }
             }
         }
     }
     for package in rows.values_mut() {
         let bare = package.architecture == "all" || package.architecture == native.trim();
+        if !package.held
+            && let Some(version) = previous
+                .get(&package.package_id)
+                .or_else(|| previous.get(&package.name).filter(|_| bare))
+        {
+            validate(&package.package_id, version)?;
+            package.rollback_version = Some(version.clone());
+        }
         let candidate = policy
             .get(&package.package_id)
             .or_else(|| policy.get(&package.name).filter(|_| bare));
@@ -175,6 +201,7 @@ fn installed() -> Result<Inventory> {
                 architecture: arch.into(),
                 installed_version: version.into(),
                 candidate_version: None,
+                rollback_version: None,
                 held: status.starts_with('h'),
                 eligible: false,
                 index_updated_at: updated,
@@ -189,6 +216,27 @@ fn installed() -> Result<Inventory> {
 /// APT caches. dpkg's selected state identifies holds, including multiarch.
 pub fn inventory() -> Result<Value> {
     Ok(json!(installed()?.into_values().collect::<Vec<_>>()))
+}
+
+fn cache_path() -> std::path::PathBuf {
+    path(crate::JOB_ROOT).join("packages.json")
+}
+
+fn publish(rows: &Inventory) -> Result<Value> {
+    let value = json!(rows.values().collect::<Vec<_>>());
+    crate::save(&cache_path(), &value)?;
+    Ok(value)
+}
+
+/// Read the last complete scan even while an update is rebuilding APT lists.
+pub fn cached_inventory() -> Result<Value> {
+    crate::load(&cache_path()).or_else(|_| publish(&installed()?))
+}
+
+pub(super) fn refresh() -> Result<Value> {
+    apt(&["update", "--error-on=any"])?;
+    publish(&installed()?)?;
+    Ok(json!({}))
 }
 
 fn audit() -> Result<()> {
@@ -254,21 +302,23 @@ pub(super) fn upgrade(
     audit()?;
     apt(&["update", "--error-on=any"])?;
     let packages = installed()?;
+    publish(&packages)?;
+    let rollback = action == "rollback_package";
     let mut targets = BTreeMap::new();
     if let Some((id, version)) = selection {
         let package = packages.get(id).ok_or("package_missing")?;
         if package.held {
             return Err("package_held");
         }
-        if package
-            .candidate_version
-            .as_deref()
-            .ok_or("candidate_missing")?
-            != version
-        {
+        let available = if rollback {
+            &package.rollback_version
+        } else {
+            &package.candidate_version
+        };
+        if available.as_deref().ok_or("candidate_missing")? != version {
             return Err("candidate_changed");
         }
-        if !package.eligible {
+        if !rollback && !package.eligible {
             return Err("not_upgradable");
         }
         targets.insert(id, version);
@@ -286,7 +336,12 @@ pub(super) fn upgrade(
     let before = json!({"targets":targets,"individual":selection.is_some()});
     record(request_id, action, before.clone())?;
     if let Some((id, version)) = selection {
-        apt(&["install", "--only-upgrade", &format!("{id}={version}")])?;
+        let target = format!("{id}={version}");
+        if rollback {
+            apt(&["install", "--only-upgrade", "--allow-downgrades", &target])?;
+        } else {
+            apt(&["install", "--only-upgrade", &target])?;
+        }
     } else {
         apt(&["upgrade", "--with-new-pkgs"])?;
     }
@@ -297,6 +352,7 @@ pub(super) fn upgrade(
 pub(super) fn outcome(before: &Value, recovering: bool) -> Result<Value> {
     audit()?;
     let packages = installed()?;
+    publish(&packages)?;
     let held = packages
         .values()
         .filter(|p| p.held)

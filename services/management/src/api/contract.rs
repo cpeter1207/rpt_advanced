@@ -79,9 +79,11 @@ pub(super) fn schema() -> Value {
                 "responses":{"200":{"description":"Current representation"},"default":{"description":"Structured error"}}});
             if *path == "logs/" {
                 params.push(json!({"name":"path","in":"query","schema":{"type":"string"}}));
+                params.push(json!({"name":"at","in":"query","schema":{"type":"string"}}));
             }
             if *path == "packages/" {
                 params.push(json!({"name":"page","in":"query","schema":{"type":"string"}}));
+                params.push(json!({"name":"updates","in":"query","schema":{"type":"boolean"}}));
             }
             if method != "get" {
                 let create = method == "put" && *edit == "Draft";
@@ -114,9 +116,27 @@ pub(super) fn collection(path: &str, rows: Value, packages: bool) -> Result<Repl
     } else {
         ("backups", "backup_id")
     };
-    let list = rows.as_array().ok_or("unavailable")?;
+
     let (bare, query) = path.split_once('?').unwrap_or((path, ""));
     let selector = bare.split('/').nth(1).unwrap_or_default();
+    let (updates, query) = if packages
+        && selector.is_empty()
+        && (query == "updates=true" || query.starts_with("updates=true&page="))
+    {
+        (
+            true,
+            query.strip_prefix("updates=true&").unwrap_or_default(),
+        )
+    } else {
+        (false, query)
+    };
+    let mut rows = rows;
+    if updates {
+        rows.as_array_mut()
+            .ok_or("unavailable")?
+            .retain(|row| row["eligible"] == true);
+    }
+    let list = rows.as_array().ok_or("unavailable")?;
     let item = |data: &Value| {
         let mut record = data.clone();
         let name = data[key].as_str().unwrap_or_default();
@@ -165,8 +185,7 @@ pub(super) fn collection(path: &str, rows: Value, packages: bool) -> Result<Repl
         "_links":{"item":entries.iter().map(|r|&r["_links"]["self"]).collect::<Vec<_>>()}}),
     );
     if start + count < list.len() {
-        reply.body["_links"]["next"] =
-            json!({"href":format!("{ROOT}{bare}?page={revision}.{}",start+count)});
+        reply.body["_links"]["next"] = json!({"href":format!("{ROOT}{bare}?{}page={revision}.{}", if updates {"updates=true&"} else {""},start+count)});
     }
     Ok(reply)
 }

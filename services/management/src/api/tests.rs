@@ -66,6 +66,65 @@ fn intent(submit: bool) -> Value {
 }
 
 #[test]
+fn package_jobs_queue_without_losing_authentication_or_overlapping_other_tasks() {
+    let mut book = Ledger::new();
+    let host = Fixture::default();
+    book.refresh_if_due(20);
+    book.refresh_if_due(919);
+    assert!(book.entries.is_empty());
+    book.refresh_if_due(920);
+    assert_eq!(book.entries.len(), 1);
+    let request = |action: Value| put(&job(&book), json!({"submitted":true,"action":action}));
+    let upgrade = request(json!({"action":"upgrade_all_packages"}));
+    let rollback = request(
+        json!({"action":"rollback_package","package_id":"demo:amd64","candidate_version":"1.0"}),
+    );
+    let backup = request(json!({"action":"create_backup"}));
+    for request in [upgrade, rollback] {
+        assert_eq!(
+            book.handle(&host, &identity(), &request, 920)
+                .unwrap()
+                .status,
+            202
+        );
+    }
+    book.refresh_if_due(1820);
+    assert_eq!(book.entries.len(), 3);
+    for i in 0..3 {
+        assert_eq!(
+            book.handle(&host, &identity(), &backup, 930).unwrap_err(),
+            "busy"
+        );
+        book.dispatch(&host).unwrap();
+        assert_eq!(book.entries[i].receipt["state"], "running");
+        book.dispatch(&host).unwrap();
+        assert_eq!(book.entries[i].receipt["state"], "succeeded");
+    }
+    book.refresh_if_due(1821);
+    assert_eq!(book.entries.len(), 4);
+    assert_eq!(host.sent.get(), 3);
+}
+
+#[test]
+fn update_filter_precedes_paging() {
+    let rows = json!(
+        (0..130)
+            .map(|i| json!({"package_id":i.to_string(),"eligible":i >= 65}))
+            .collect::<Vec<_>>()
+    );
+    let listing = contract::collection("packages/?updates=true", rows.clone(), true).unwrap();
+    assert_eq!(listing.body["_embedded"]["item"][0]["package_id"], "65");
+    let path = listing.body["_links"]["next"]["href"]
+        .as_str()
+        .unwrap()
+        .strip_prefix(ROOT)
+        .unwrap();
+    assert!(path.contains("updates=true&page="));
+    let tail = contract::collection(path, rows, true).unwrap();
+    assert_eq!(tail.body["_embedded"]["item"][0]["package_id"], "129");
+}
+
+#[test]
 fn frozen_submission_survives_lost_reply_restart_and_reauthorization() {
     let mut book = Ledger::new();
     let host = Fixture::default();

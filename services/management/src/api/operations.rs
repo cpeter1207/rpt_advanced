@@ -27,16 +27,52 @@ fn occurrence(policy: &Policy, now: i64) -> Result<Option<schedule::Occurrences>
     schedule::evaluate(&policy.at, host_zone().as_deref(), now).map(Some)
 }
 
+impl Entry {
+    fn automatic(&self) -> bool {
+        matches!(self.task, Some(Task::Scheduled | Task::Switch(_)))
+            || (self.actor.is_nil()
+                && matches!(self.task, Some(Task::Manual(Action::RefreshPackages {}))))
+    }
+}
+
+impl Task {
+    fn package_job(&self) -> bool {
+        matches!(
+            self,
+            Task::Manual(
+                Action::UpgradePackage { .. }
+                    | Action::UpgradeAllPackages {}
+                    | Action::RollbackPackage { .. }
+                    | Action::RefreshPackages {}
+            )
+        )
+    }
+}
+
 impl Ledger {
+    /// Reuse the durable worker queue, leaving interactive jobs and backups first.
+    pub(crate) fn refresh_if_due(&mut self, now: i64) {
+        if self.last_package_refresh == 0 {
+            self.last_package_refresh = now;
+        }
+        if now.saturating_sub(self.last_package_refresh) >= 900
+            && !self.entries.iter().any(Entry::active)
+        {
+            let mut row = self.fresh(Uuid::new_v4(), Uuid::nil());
+            row.task = Some(Task::Manual(Action::RefreshPackages {}));
+            row.configuration = json!({"submitted":true,"action":{"action":"refresh_packages"}});
+            row.receipt = json!({"state":"queued"});
+            self.last_package_refresh = now;
+            self.append_automatic(row);
+        }
+    }
+
     fn room(&self, submitting: bool) -> Result<()> {
         if (submitting && self.entries.iter().any(Entry::active))
             || self
                 .entries
                 .iter()
-                .filter(|row| {
-                    row.boot == self.boot
-                        && !matches!(row.task, Some(Task::Scheduled | Task::Switch(_)))
-                })
+                .filter(|row| row.boot == self.boot && !row.automatic())
                 .count()
                 >= LIMIT
         {
@@ -51,7 +87,7 @@ impl Ledger {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| matches!(e.task, Some(Task::Scheduled | Task::Switch(_))));
+            .filter(|(_, e)| e.automatic());
         if let Some((first, _)) = automatic.next()
             && automatic.count() >= LIMIT - 1
         {
@@ -130,21 +166,35 @@ impl Ledger {
             (req.project(&Value::Null)?, true)
         };
         let draft: Draft = serde_json::from_value(projection.clone()).map_err(|_| "invalid")?;
-        if let Some(Action::UpgradePackage {
-            package_id,
-            candidate_version,
-        }) = &draft.action
+        if let Some(
+            Action::UpgradePackage {
+                package_id,
+                candidate_version,
+            }
+            | Action::RollbackPackage {
+                package_id,
+                candidate_version,
+            },
+        ) = &draft.action
         {
             system::validate(package_id, candidate_version)?;
         }
         if created {
-            self.room(draft.submitted)?;
+            self.room(false)?;
         }
         let task = if draft.submitted {
-            if self.entries.iter().any(Entry::active) {
+            let task = Task::Manual(draft.action.ok_or("invalid")?);
+            if self
+                .entries
+                .iter()
+                .filter(|entry| entry.active())
+                .any(|entry| {
+                    !task.package_job() || !entry.task.as_ref().is_some_and(Task::package_job)
+                })
+            {
                 return Err("busy");
             }
-            Some(Task::Manual(draft.action.ok_or("invalid")?))
+            Some(task)
         } else {
             None
         };
