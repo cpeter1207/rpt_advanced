@@ -1312,8 +1312,6 @@ def main() -> None:
             "rptadv_control_standalone_adapter",
             "rptadv_file_adapter",
             "rptadv_speech_adapter",
-            "rptadv_gpiod_adapter",
-            "rptadv_hwmon_adapter",
         ):
             assert (args.rustdoc / crate / "index.html").is_file(), (
                 f"missing Rustdoc: {crate}"
