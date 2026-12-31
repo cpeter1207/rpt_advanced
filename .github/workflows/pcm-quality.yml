@@ -15,8 +15,17 @@ permissions:
   pages: write
   id-token: write
 jobs:
+  cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/component-cache-main.yml@cf90ecfaeb4eedf2bc7919132aa0de772719685b
+    with:
+      workflow: pcm-quality.yml
   quality:
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-quality.yml@d6d40b6840ae17aac0c5011ae368a8f0e7218651
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-quality.yml@cf90ecfaeb4eedf2bc7919132aa0de772719685b
     with:
       source-directory: components/rate_adjusting_pcm_ring
       code_ref: ${{ github.sha }}
