@@ -1,5 +1,5 @@
 import { expect, test } from './runner.js';
-import { installFixture, openPortConfiguration, selectPortSetting } from './fixture.js';
+import { installFixture, openNavigationPage, openPortConfiguration, selectPortSetting } from './fixture.js';
 import AxeBuilder from '@axe-core/playwright';
 
 const api = '/api/v1';
@@ -220,6 +220,37 @@ async function installCommissioning(page, { interfaces = () => [radio], multipor
   }
   return { dialog, writes };
 }
+
+test('Add Port in the Settings sidebar opens a new port wizard and Back returns to Settings', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const { writes } = await installCommissioning(page, {
+    existing: { name: 'North simplex repeater', callsign: 'N0FIX', radio: {} },
+  });
+  await openNavigationPage(page, 'Settings');
+  const origin = page.url();
+  const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
+  const heading = categories.getByRole('heading', { name: 'Ports', level: 2, exact: true });
+  const toggle = heading.getByRole('button', { name: 'Ports', exact: true });
+  await expect(heading).toBeVisible();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await toggle.press('Enter');
+  const add = categories.getByRole('button', { name: 'Add Port', exact: true });
+  await add.press('Enter');
+  const wizard = page.getByRole('dialog');
+  await expect(wizard.getByRole('heading', { name: 'Identify the port', exact: true })).toBeVisible();
+  await expect(wizard.getByRole('textbox', { name: 'Callsign', exact: true })).toHaveValue('');
+  await wizard.getByRole('button', { name: 'Back', exact: true }).press('Enter');
+  await expect(wizard).toHaveCount(0);
+  await expect(page).toHaveURL(origin);
+  await expect(add).toBeFocused();
+  await expect(categories.getByRole('button', { name: 'North simplex repeater', exact: true })).toBeVisible();
+  await page.goForward();
+  await expect(wizard.getByRole('heading', { name: 'Identify the port', exact: true })).toBeVisible();
+  await page.goBack();
+  await expect(wizard).toHaveCount(0);
+  await expect(add).toBeFocused();
+  expect(writes).toEqual([]);
+});
 
 test('a saved port opens the first setup option, releases a cancelled session and saves back to that port', async ({ page }) => {
   const { writes } = await installCommissioning(page, {

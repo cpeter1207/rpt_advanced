@@ -1186,6 +1186,11 @@ test('limited administrators can edit users without account or port lifecycle co
   await card.getByRole('button', { name: /Actions for/ }).press('Enter');
   await expect(card.getByRole('menuitem', { name: /Remove/ })).toHaveCount(0);
   await card.getByRole('button', { name: /Actions for/ }).press('Escape');
+  await openNavigationPage(page, 'Settings');
+  const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
+  await categories.getByRole('button', { name: 'Ports', exact: true }).press('Enter');
+  await expect(categories.getByRole('button', { name: '2 m repeater', exact: true })).toBeVisible();
+  await expect(categories.getByRole('button', { name: 'Add Port', exact: true })).toHaveCount(0);
   const panel = await openNavigationPage(page, 'Settings', 'Users and API Keys');
   await expect(panel.getByRole('rowheader', { name: 'operator', exact: true })).toBeVisible();
   await expect(panel.getByRole('button', { name: 'Add user', exact: true })).toHaveCount(0);

@@ -37,7 +37,7 @@ const setupErrors = {
   commissioning_sa818_unavailable: 'config-radio-setup-sa818-uncertain',
 };
 
-export function PortSetupWizard({ api, entry, collection, existingPorts, existingPort, t, closeRequest, onClose, onSaved, onNetworkHub }) {
+export function PortSetupWizard({ api, entry, collection, existingPorts, existingPort, t, closeRequest, onClose, onSaved, onNetworkHub, backAtStart }) {
   const form = useId();
   const stepHeading = useId();
   const stepProgress = useId();
@@ -168,12 +168,14 @@ export function PortSetupWizard({ api, entry, collection, existingPorts, existin
   useLayoutEffect(() => {
     const close = () => setClosing(true);
     closeRequest.current = close;
-    globalThis.addEventListener('popstate', close);
+    // A wizard opened from Settings uses its enclosing dialog's history entry.
+    const historyOwner = backAtStart ? null : globalThis;
+    historyOwner?.addEventListener('popstate', close);
     return () => {
       closeRequest.current = null;
-      globalThis.removeEventListener('popstate', close);
+      historyOwner?.removeEventListener('popstate', close);
     };
-  }, [closeRequest]);
+  }, [closeRequest, backAtStart]);
   useEffect(() => {
     if (!closing || busy) return;
     setClosing(false);
@@ -433,7 +435,8 @@ export function PortSetupWizard({ api, entry, collection, existingPorts, existin
       {existingPort && session && <button type="button" disabled={controlsBusy} onClick={() => setClosing(true)}>
         {t('config-radio-setup-retest-cancel')}
       </button>}
-      {step > 1 && <button type="button" disabled={controlsBusy} onClick={() => navigate(-1)}>{t('config-setup-service-back')}</button>}
+      {(step > 1 || backAtStart) && <button type="button" disabled={controlsBusy}
+        onClick={() => step > 1 ? navigate(-1) : setClosing(true)}>{t('config-setup-service-back')}</button>}
       {stage === 'verify' ? <button className="setup-primary-action" type="button" disabled={controlsBusy || !session}
         onClick={save}>{t('config-radio-setup-save')}</button>
         : stage === 'identity' || stage === 'port' ? <button className="setup-primary-action" type="submit" form={form}
