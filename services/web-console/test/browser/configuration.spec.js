@@ -2037,6 +2037,35 @@ test('the Ports sidebar preserves the return path for manual Add and nested port
   expect(calls).toEqual([]);
 });
 
+test('Back to Settings focuses the category disclosure when the invoking port was removed', async ({ page }) => {
+  const calls = await installAuthoring(page, { configuredPort: true, multiport: true });
+  await page.goto('/');
+  await openNavigationPage(page, 'Settings');
+  const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
+  await categories.getByRole('button', { name: 'Ports', exact: true }).press('Enter');
+  const entry = categories.getByRole('button', { name: 'Fixture port', exact: true });
+  await entry.press('Enter');
+  const back = page.getByRole('main').getByRole('button', { name: 'Back', exact: true });
+  await expect(page.getByRole('heading', { level: 1, name: 'General Settings' })).toBeVisible();
+  await back.press('Enter');
+  await expect(entry).toBeFocused();
+  await back.press('Enter');
+
+  const card = await openHomePortActions(page, 'Fixture port');
+  await card.getByRole('menuitem', { name: homeActionName('Fixture port', 'Remove') }).press('Enter');
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Remove resource', exact: true }).press('Enter');
+  await dialog.getByRole('button', { name: 'Confirm resource removal', exact: true }).press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(card).toHaveCount(0);
+  expect(calls.map(({ method, pathname }) => [method, pathname])).toEqual([['DELETE', portPath]]);
+
+  await page.goBack();
+  await expect(page.getByRole('heading', { level: 1, name: 'Application Settings' })).toBeVisible();
+  await expect(page.locator('summary').filter({ hasText: /^Settings categories$/ })).toBeFocused();
+  await expect(entry).toHaveCount(0);
+});
+
 test('an advertised commissioning collection without POST leaves manual port creation available', async ({ page }) => {
   const calls = await installAuthoring(page);
   const discovery = mount + '/commissioning/';
