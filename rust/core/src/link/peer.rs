@@ -206,7 +206,8 @@ impl ReceiveState {
         } else {
             self.age_native_samples.saturating_add(native_frames as u64)
         };
-        self.draining = real_samples.is_some() && self.age_native_samples < Self::CONCEALMENT_SAMPLES;
+        self.draining =
+            real_samples.is_some() && self.age_native_samples < Self::CONCEALMENT_SAMPLES;
         self.draining
     }
 }
