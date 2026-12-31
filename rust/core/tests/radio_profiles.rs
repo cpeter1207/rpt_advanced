@@ -691,6 +691,31 @@ fn stage_fields_inherit_individually_and_provider_projection_preserves_roles_and
 }
 
 #[test]
+fn extra_audio_buffer_defaults_and_explicit_zero() {
+    for (timing, expected) in [
+        (json!({}), (60, 60)),
+        (json!({"input_extra_buffer_ms": 0}), (0, 60)),
+        (json!({"output_extra_buffer_ms": 0}), (60, 0)),
+    ] {
+        with_port(
+            &[(
+                true,
+                Kind::Interface,
+                Some(json!({"audio": {"timing": timing}})),
+            )],
+            |candidate| {
+                let profiles = candidate.resolve_radio_profiles().unwrap();
+                let audio = &profiles.port(id(2)).unwrap().interface.audio;
+                assert_eq!(
+                    (audio.input_extra_buffer_ms, audio.output_extra_buffer_ms),
+                    expected
+                );
+            },
+        );
+    }
+}
+
+#[test]
 fn exact_device_spans_mixer_intention_and_audio_enables_survive_resource_inheritance() {
     with_port(
         &[
@@ -731,7 +756,7 @@ fn exact_device_spans_mixer_intention_and_audio_enables_survive_resource_inherit
             assert_eq!(radio.interface.audio.usb_serial, " s#1; ");
             assert_eq!(radio.interface.audio.input_gain_db, Some(0.0));
             assert_eq!(radio.interface.audio.output_a_gain_db, None);
-            assert_eq!(radio.interface.audio.input_extra_buffer_ms, 0);
+            assert_eq!(radio.interface.audio.input_extra_buffer_ms, 60);
             assert_eq!(radio.interface.audio.output_extra_buffer_ms, 12);
             assert!(!radio.rx_audio.enabled && radio.tx_audio.enabled);
             assert_eq!(radio.rx_audio.deemphasis.corner_hz, 250.0);
