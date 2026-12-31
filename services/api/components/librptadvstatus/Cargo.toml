@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "GPL-2.0-or-later"
 description = "Status query and discovery ABI for rpt_advanced"
-repository = "https://github.com/cpeter1207/librptadvstatus"
+repository = "https://github.com/cpeter1207/rpt_advanced"
 publish = false
 
 [lib]

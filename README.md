@@ -21,7 +21,7 @@ This is alpha software. Test receive audio, transmit audio, PTT, IDs, and links
 before placing a repeater in service.
 
 Developer references: [quality checks](QUALITY.md), [testing](doc/testing.md),
-and [architecture](doc/architecture/README.md).
+[architecture](doc/architecture/README.md), and the [PCM ring API](https://cpeter1207.github.io/rpt_advanced/components/rate_adjusting_pcm_ring/).
 
 ## License
 

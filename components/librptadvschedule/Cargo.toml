@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.93"
 license = "GPL-2.0-or-later"
 description = "Portable civil scheduling ABI for rpt_advanced"
-repository = "https://github.com/cpeter1207/librptadvschedule"
+repository = "https://github.com/cpeter1207/rpt_advanced"
 publish = false
 
 [dependencies]
