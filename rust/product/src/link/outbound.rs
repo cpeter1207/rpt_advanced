@@ -248,6 +248,9 @@ impl Outbound {
             && self.pcm_position == self.pcm_used
             && self.queue.peek_span().is_none()
     }
+    pub(super) fn station_now_ns(&self) -> Option<u64> {
+        self.clock.as_ref().map(|clock| clock.now_ns())
+    }
     pub(super) fn bind_clock(&mut self, clock: Arc<SourceClock>) {
         self.clock = Some(clock);
     }

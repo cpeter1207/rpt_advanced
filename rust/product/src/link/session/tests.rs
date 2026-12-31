@@ -1438,6 +1438,7 @@ fn authoritative_asl_owner_drains_only_admitted_pcm_and_rearms_only_bound_origin
     let prior_epoch = session.inbound.signals().receive_epoch();
     assert_eq!(prior_epoch & 1, 0);
     session.pending_input = Some(PendingInput::Audio {
+        fallback_deadline: None,
         next: 0,
         len: 160,
         epoch: prior_epoch,
@@ -5410,6 +5411,7 @@ fn asl_pending_suffix_needs_the_same_epoch_serial_and_unexpired_proof() {
     let before = session.inbound.signals().pcm_epoch();
     let mut snapshot = state.lock().unwrap().asl_observation.unwrap();
     let pending = |serial, epoch| PendingInput::Audio {
+        fallback_deadline: None,
         next: 80,
         len: 160,
         epoch,
@@ -5467,6 +5469,7 @@ fn asl_terminal_waits_for_ring_space_and_never_treats_a_failed_token_as_drained(
     }
     session.pending_pcm[..160].fill(-0.25);
     session.pending_input = Some(PendingInput::Audio {
+        fallback_deadline: None,
         next: 0,
         len: 160,
         epoch,
@@ -5780,4 +5783,20 @@ fn leading_gaps_cannot_prevent_the_first_real_pcm_after_redirect() {
     let remaining = consumer.available();
     consumer.silence(&mut scratch);
     assert_eq!(consumer.available(), remaining);
+}
+
+#[test]
+fn asl_mixer_receives_only_the_remaining_packet_lifetime() {
+    let mut watch = AslWatch::default();
+    let gateway_now = 86_400_000_000_000;
+    assert_eq!(
+        watch.station_deadline(gateway_now, gateway_now + 800_000_000),
+        0
+    );
+    watch.station_at_observation = Some(5_000_000_000);
+    assert_eq!(
+        watch.station_deadline(gateway_now, gateway_now + 800_000_000),
+        5_800_000_000
+    );
+    assert_eq!(watch.station_deadline(gateway_now, gateway_now - 1), 0);
 }

@@ -291,6 +291,7 @@ pub struct AudioPeer<P: PeerInput> {
     group_index: Option<usize>,
     reported_active: bool,
     asl_qualified_epoch: Option<u64>,
+    pcm_hold_epoch: Option<(u64, u64)>,
 }
 impl<P: PeerInput> AudioPeer<P> {
     /// Allocate scratch before publication; no endpoint is cloneable.
@@ -429,6 +430,7 @@ impl<P: PeerInput> AudioPeer<P> {
             group_index: None,
             reported_active: false,
             asl_qualified_epoch: None,
+            pcm_hold_epoch: None,
         })
     }
     /// Mark this peer as a one-based member of a configured priority group.
@@ -848,6 +850,7 @@ impl<P: PeerInput> LinkAudio<P> {
                 )
             };
             let mut render_attempted = false;
+            let mut rendered_original = false;
             let finite_playout = peer.input.finite_playout();
             let signals = peer.input.signals();
             let admitted_tail = finite_playout.is_none()
@@ -890,6 +893,7 @@ impl<P: PeerInput> LinkAudio<P> {
                                     .input
                                     .render(&mut peer.audio[..count])
                                     .map(|n| peer.input.native_real_count(n));
+                                rendered_original = real.is_some_and(|n| n != 0);
                                 let output = &mut peer.audio[..count];
                                 let concealment = if real == Some(0) {
                                     peer.input.concealment_frames(output)
@@ -912,7 +916,7 @@ impl<P: PeerInput> LinkAudio<P> {
             if !audio_active || blocked || epoch_changed {
                 peer.audio[..count].fill(0.0);
             }
-            let active = !ended
+            let mut active = !ended
                 && (audio_active
                     || (finite_playout.is_none() && peer.input.signals().radio_keyed()));
             let qualified = peer.input.signals().output_radio_keyed(mute_epoch);
@@ -982,6 +986,9 @@ impl<P: PeerInput> LinkAudio<P> {
                 }
                 AudioOrigin::Direct(_) => {
                     let real = audio_active && peer.input.receive_audio_current();
+                    if finite_playout.is_some() || asl.is_some() {
+                        peer.pcm_hold_epoch = None;
+                    }
                     if finite_playout.is_some() {
                         peer.asl_qualified_epoch = None;
                         real
@@ -990,13 +997,37 @@ impl<P: PeerInput> LinkAudio<P> {
                             && !blocked
                             && !epoch_changed
                             && block_end_ns.is_some_and(|end| end < deadline);
-                        let eligible =
-                            allowed && (real || peer.asl_qualified_epoch == Some(receive_epoch));
+                        // A block ending at the deadline still needs PTT for its
+                        // preceding samples. Keep admission on the stricter clock.
+                        let held = current
+                            && !blocked
+                            && !epoch_changed
+                            && source.born_ns.is_some_and(|start| start < deadline)
+                            && peer.asl_qualified_epoch == Some(receive_epoch);
+                        if !allowed {
+                            peer.audio[..count].fill(0.0);
+                        }
+                        let eligible = (allowed && real) || held;
                         peer.asl_qualified_epoch = eligible.then_some(receive_epoch);
                         eligible
                     } else {
                         peer.asl_qualified_epoch = None;
-                        qualified || real
+                        if let Some((expiry, release)) = peer.input.signals().pcm_hold() {
+                            let epoch = (receive_epoch, release);
+                            let fresh = current
+                                && !blocked
+                                && !epoch_changed
+                                && source.born_ns.is_some_and(|start| start < expiry);
+                            let held = fresh
+                                && (peer.pcm_hold_epoch == Some(epoch)
+                                    || (real && rendered_original));
+                            peer.pcm_hold_epoch = held.then_some(epoch);
+                            active = real || held || (fresh && qualified);
+                            active
+                        } else {
+                            peer.pcm_hold_epoch = None;
+                            qualified || real
+                        }
                     }
                 }
                 AudioOrigin::Phone { .. } => qualified,
