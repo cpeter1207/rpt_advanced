@@ -64,7 +64,10 @@ $(NETWORK_LIBRARIES) $(SITE_LIBRARIES): build/%: /usr/lib/$(multiarch)/% check-p
 	install -C -m 0755 "$<" "$@"
 
 rust-build: sherpa-build $(NETWORK_LIBRARIES) $(SITE_LIBRARIES) | build
+# The native gate can stage the exact release outputs from its Debian build.
+ifneq ($(RPTADV_REUSE_NATIVE_RELEASE),1)
 	$(CARGO) build --locked --release $(RUST_BUILD_SELECTION)
+endif
 	@set -e; for name in $(STANDALONE_ADAPTERS); do \
 		install -p -m 0755 "$(RUST_OUTPUT)/librptadv_$${name}_adapter.so" "build/librptadv_$${name}_adapter.so.1"; \
 	done
@@ -76,10 +79,12 @@ rust-build: sherpa-build $(NETWORK_LIBRARIES) $(SITE_LIBRARIES) | build
 
 sherpa-build: | build
 	sh debian/prepare-sherpa-assets.sh "$(CURDIR)/build"
+ifneq ($(RPTADV_REUSE_NATIVE_RELEASE),1)
 	SHERPA_ONNX_LIB_DIR="$(CURDIR)/build/sherpa-runtime" \
 		PIPER_PHONEMIZE_LIB_DIR="$(CURDIR)/build/sherpa-runtime" \
 		$(CARGO) build --locked --release --manifest-path rust/sherpa-speech/Cargo.toml \
 			--target-dir "$(CARGO_TARGET_DIR)"
+endif
 	install -m 0755 "$(RUST_OUTPUT)/sherpa-speech" build/sherpa-speech
 
 sherpa-check: sherpa-build

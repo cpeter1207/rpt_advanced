@@ -73,7 +73,10 @@ debian-package-check: dist
 		cp "$$stage"/*.deb build/debian-source/
 	sh tests/package-check.sh build/debian-source/$(PACKAGE)_*.deb
 
-platform-verify: test install-check debian-package-check
+# dh_auto_test exercises the distribution source. package-check.sh runs the
+# installed checks on the executable extracted from the resulting .deb.
+platform-verify: override export DEB_BUILD_OPTIONS := $(filter-out nocheck,$(DEB_BUILD_OPTIONS))
+platform-verify: debian-package-check
 
 clean:
 	cargo clean --target-dir "$(CURDIR)/target"
