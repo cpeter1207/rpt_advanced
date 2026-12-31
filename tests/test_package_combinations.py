@@ -2,6 +2,7 @@
 """Check Standalone dependencies, ownership and upgrade safety."""
 
 import os
+import re
 import subprocess
 from email import message_from_string
 from pathlib import Path
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def package_stanzas() -> dict[str, str]:
-    paragraphs = (ROOT / "debian/control").read_text().split("\n\n")
+    paragraphs = re.split(r"\n{2,}", (ROOT / "debian/control").read_text())
     return {
         paragraph.splitlines()[0].removeprefix("Package: "): paragraph
         for paragraph in paragraphs
