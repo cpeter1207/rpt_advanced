@@ -237,18 +237,18 @@ def staged(root: Path, stage: Path, multiarch: str) -> None:
     assert (stage / link).readlink() == Path(RESOLVER)
     header = Path("usr/include/rpt_advanced/resolver/rptadv_resolver_adapter.h")
     expected.add(header)
-    assert (stage / header).read_bytes() == (
-        root / "rust/resolver-adapter/include/rptadv_resolver_adapter.h"
-    ).read_bytes()
+    assert (stage / header).readlink() == Path(
+        "../../rptadv-system-resolver/rptadv_resolver_adapter.h"
+    )
     link = library / "librptadv_jitter_adapter.so"
     expected.add(link)
     assert (stage / link).is_symlink()
     assert (stage / link).readlink() == Path(JITTER)
     header = Path("usr/include/rpt_advanced/jitter/rptadv_jitter_adapter.h")
     expected.add(header)
-    assert (stage / header).read_bytes() == (
-        root / "rust/jitter-adapter/include/rptadv_jitter_adapter.h"
-    ).read_bytes()
+    assert (stage / header).readlink() == Path(
+        "../../rptadv-system-jitter/rptadv_jitter_adapter.h"
+    )
     pkgconfig = Path(f"usr/lib/{multiarch}/pkgconfig/rptadv_jitter_adapter.pc")
     expected.add(pkgconfig)
     metadata = (stage / pkgconfig).read_text(encoding="utf-8")
@@ -325,7 +325,9 @@ def staged(root: Path, stage: Path, multiarch: str) -> None:
     assert found == expected, (
         f"staged manifest: missing={expected - found}, extra={found - expected}"
     )
-    for name in EXPORTS:
+    for name in (JITTER, RESOLVER):
+        assert (stage / library / name).readlink() == Path("..") / name
+    for name in EXPORTS.keys() - {JITTER, RESOLVER}:
         assert (stage / library / name).read_bytes() == (
             root / "build" / name
         ).read_bytes()
@@ -1175,17 +1177,27 @@ def verify_stage_policy() -> None:
         library = "usr/lib/test-linux-gnu/rpt_advanced"
         for name in EXPORTS:
             write(root, f"build/{name}")
-            write(stage, f"{library}/{name}")
+            if name in (JITTER, RESOLVER):
+                (stage / library).mkdir(parents=True, exist_ok=True)
+                (stage / library / name).symlink_to(Path("..") / name)
+            else:
+                write(stage, f"{library}/{name}")
         target_directory = "coverage-target"
         for name in (STANDALONE_BINARY, OPERATOR_BINARY):
             write(root, f"{target_directory}/release/{name}")
             write(stage, f"usr/bin/{name}")
         (stage / "usr/bin" / OPERATOR_BINARY).chmod(0o755)
-        write(root, "rust/resolver-adapter/include/rptadv_resolver_adapter.h")
-        write(stage, "usr/include/rpt_advanced/resolver/rptadv_resolver_adapter.h")
+        header_dir = stage / "usr/include/rpt_advanced/resolver"
+        header_dir.mkdir(parents=True)
+        (header_dir / "rptadv_resolver_adapter.h").symlink_to(
+            "../../rptadv-system-resolver/rptadv_resolver_adapter.h"
+        )
         (stage / library / "librptadv_resolver_adapter.so").symlink_to(RESOLVER)
-        write(root, "rust/jitter-adapter/include/rptadv_jitter_adapter.h")
-        write(stage, "usr/include/rpt_advanced/jitter/rptadv_jitter_adapter.h")
+        header_dir = stage / "usr/include/rpt_advanced/jitter"
+        header_dir.mkdir(parents=True)
+        (header_dir / "rptadv_jitter_adapter.h").symlink_to(
+            "../../rptadv-system-jitter/rptadv_jitter_adapter.h"
+        )
         (stage / library / "librptadv_jitter_adapter.so").symlink_to(JITTER)
         write(root, "build/sherpa-speech")
         for name in ("phondata", "phonindex", "phontab", "lang/test"):
@@ -1297,8 +1309,6 @@ def main() -> None:
             "rptadv_control_standalone_adapter",
             "rptadv_file_adapter",
             "rptadv_speech_adapter",
-            "rptadv_resolver_adapter",
-            "rptadv_jitter_adapter",
             "rptadv_gpiod_adapter",
             "rptadv_hwmon_adapter",
         ):

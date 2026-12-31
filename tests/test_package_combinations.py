@@ -333,7 +333,8 @@ def test_standalone_requires_the_shared_v1_english_pack() -> None:
 def test_jitter_runtime_and_development_manifests() -> None:
     stanzas = package_stanzas()
     runtime = stanzas["librptadv-jitter-adapter1"]
-    assert "${shlibs:depends}" in depends(runtime)
+    assert "librptadv-system-jitter1 (>= 0.1.1)" in depends(runtime)
+    assert "librptadv-system-jitter-dev" in depends(stanzas["librptadv-jitter-adapter-dev"])
     assert "librptadv-jitter-adapter1 (= ${binary:version})" in depends(
         stanzas["librptadv-jitter-adapter-dev"]
     )
@@ -353,6 +354,12 @@ def test_jitter_runtime_and_development_manifests() -> None:
 
 def test_resolver_runtime_and_development_manifests() -> None:
     stanzas = package_stanzas()
+    assert "librptadv-system-resolver1 (>= 0.1.0)" in depends(
+        stanzas["librptadv-resolver-adapter1"]
+    )
+    assert "librptadv-system-resolver-dev" in depends(
+        stanzas["librptadv-resolver-adapter-dev"]
+    )
     assert "librptadv-resolver-adapter1 (= ${binary:version})" in depends(
         stanzas["librptadv-resolver-adapter-dev"]
     )
