@@ -21,8 +21,8 @@ impl Fixture {
         Self(path)
     }
     fn provider(&self, name: &str, variant: &str) {
-        let header =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../{name}-adapter/include"));
+        let header = std::env::var_os("URP_PRODUCT_INCLUDE")
+            .map_or_else(|| PathBuf::from("/usr/include"), PathBuf::from);
         let safe_type = if name == "gpiod" {
             "uint32_t"
         } else {
@@ -30,7 +30,7 @@ impl Fixture {
         };
         let source = format!(
             r#"
-#include "rptadv_{name}_adapter.h"
+#include <rptadv-system-{name}/rptadv_{name}_adapter.h>
 static uint32_t opens;
 uint32_t fixture_open_count(void) {{ return opens; }}
 static int32_t open_endpoint(const rptadv_{name}_endpoint_v1 *e, void **c) {{ ++opens; (void)e; *c = 0; return 1; }}

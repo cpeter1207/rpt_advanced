@@ -7,6 +7,8 @@ Build-Depends: debhelper-compat (= 13), cargo (>= 1.88), rustc (>= 1.88), python
  librptadv-sip-adapter-dev (>= 0.1.0~alpha1-1) <!nocheck>,
  librptadvecholink1 (>= 0.1.0~alpha5-1) <!nocheck>,
  libclang-dev, libspeexdsp-dev, libgpiod-dev (>= 2.2), libsensors-dev, libssl-dev, libsystemd-dev, pkg-config,
+ librptadv-system-gpiod-dev (>= 0.1.1),
+ librptadv-system-hwmon-dev (>= 0.1.1),
  librptadv-system-jitter-dev (>= 0.1.1),
  librptadv-system-resolver-dev (>= 0.1.0),
  librate-adjusting-pcm-ring3-dev (>= 3.0.0~alpha9),
@@ -185,7 +187,7 @@ Description: development files for the rpt_advanced jitter adapter
 Package: librptadv-gpiod-adapter1
 Architecture: amd64 arm64
 Multi-Arch: same
-Depends: ${misc:Depends}, ${shlibs:Depends}
+Depends: ${misc:Depends}, librptadv-system-gpiod1 (>= 0.1.1)
 Description: Linux GPIO adapter for rpt_advanced site equipment
  Versioned Rust C-ABI adapter for configured digital inputs and outputs
  through libgpiod, outside the real-time audio path.
@@ -193,14 +195,14 @@ Description: Linux GPIO adapter for rpt_advanced site equipment
 Package: librptadv-gpiod-adapter-dev
 Architecture: amd64 arm64
 Multi-Arch: same
-Depends: ${misc:Depends}, librptadv-gpiod-adapter1 (= ${binary:Version})
+Depends: ${misc:Depends}, librptadv-gpiod-adapter1 (= ${binary:Version}), librptadv-system-gpiod-dev
 Description: development files for the rpt_advanced Linux GPIO adapter
  Public C header and unversioned linker name for the Linux GPIO adapter.
 
 Package: librptadv-hwmon-adapter1
 Architecture: amd64 arm64
 Multi-Arch: same
-Depends: ${misc:Depends}, ${shlibs:Depends}
+Depends: ${misc:Depends}, librptadv-system-hwmon1 (>= 0.1.1)
 Description: Linux sensor and PWM adapter for rpt_advanced site equipment
  Versioned Rust C-ABI adapter for configured hwmon measurements and hardware
  PWM outputs, outside the real-time audio path.
@@ -208,7 +210,7 @@ Description: Linux sensor and PWM adapter for rpt_advanced site equipment
 Package: librptadv-hwmon-adapter-dev
 Architecture: amd64 arm64
 Multi-Arch: same
-Depends: ${misc:Depends}, librptadv-hwmon-adapter1 (= ${binary:Version})
+Depends: ${misc:Depends}, librptadv-hwmon-adapter1 (= ${binary:Version}), librptadv-system-hwmon-dev
 Description: development files for the rpt_advanced Linux sensor adapter
  Public C header and unversioned linker name for the Linux sensor adapter.
 

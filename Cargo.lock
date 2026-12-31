@@ -1389,20 +1389,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rptadv-gpiod-adapter"
-version = "0.1.0-alpha1"
-dependencies = [
- "bindgen",
-]
-
-[[package]]
-name = "rptadv-hwmon-adapter"
-version = "0.1.0-alpha1"
-dependencies = [
- "bindgen",
-]
-
-[[package]]
 name = "rptadv-jitter-client"
 version = "0.1.0-alpha25"
 dependencies = [

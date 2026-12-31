@@ -414,7 +414,9 @@ def test_site_packages_are_optional_and_separately_installable() -> None:
     stanzas = package_stanzas()
     for name in ("gpiod", "hwmon"):
         runtime = f"librptadv-{name}-adapter1"
-        assert "${shlibs:depends}" in depends(stanzas[runtime])
+        assert f"librptadv-system-{name}1 (>= 0.1.1)" in depends(stanzas[runtime])
+        sdk = stanzas[f"librptadv-{name}-adapter-dev"]
+        assert f"librptadv-system-{name}-dev" in depends(sdk)
         assert f"{runtime} (= ${{binary:version}})" in depends(
             stanzas[f"librptadv-{name}-adapter-dev"]
         )
