@@ -68,6 +68,7 @@ METADATA = (
     "debian/nginx/oauth2-proxy.cfg.example", "debian/paired-transition",
     "debian/prepare-sherpa-assets.sh", "debian/rpt-advanced-cli.install",
     "debian/rpt-advanced-cli.postinst", "debian/rpt-advanced.install",
+    "debian/rpt-advanced.postrm",
     "debian/rpt-advanced.postinst", "debian/rpt-advanced.preinst", "debian/rpt-advanced.prerm",
     "debian/rpt-advanced.service", "debian/rpt-advanced.udev",
     "debian/rptadv_jitter_adapter.pc.in", "debian/service-stop", "debian/source/format",
