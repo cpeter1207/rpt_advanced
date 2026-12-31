@@ -447,8 +447,17 @@ def test_standalone_package_grants_service_user_cmedia_usb_access() -> None:
 
 
 def test_standalone_check_builds_the_product_before_loading_it() -> None:
+    multiarch = subprocess.check_output(
+        ["dpkg-architecture", "-qDEB_HOST_MULTIARCH"], text=True
+    ).strip()
+    providers = [
+        Path("/usr/lib") / multiarch / f"librptadv_{name}_adapter.so.1"
+        for name in ("resolver", "jitter")
+    ]
+    # Include the staging recipes even when the native gate has already run them.
+    changed = [arg for provider in providers for arg in ("-W", str(provider))]
     plan = subprocess.check_output(
-        ["make", "--no-print-directory", "-n", "standalone-check"],
+        ["make", "--no-print-directory", "-n", *changed, "standalone-check"],
         cwd=ROOT,
         text=True,
     )
@@ -466,9 +475,9 @@ def test_standalone_check_builds_the_product_before_loading_it() -> None:
     assert managed_test is not None, "standalone tests must use the managed suite"
     test = managed_test.start()
     assert 0 <= build < stage < test, "standalone tests need the current shared product"
-    assert "control_standalone resolver jitter" in plan[build:test], (
-        "resolver and jitter must be staged before provider loading"
-    )
+    for provider in providers:
+        copy = f'install -C -m 0755 "{provider}" "build/{provider.name}"'
+        assert copy in plan[:build]
     assert "librptadv_sip_adapter.so.2" not in plan[build:test]
 
 

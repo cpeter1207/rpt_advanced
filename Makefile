@@ -13,13 +13,16 @@ DESTDIR ?=
 VERSION ?= 0.1.0-alpha25
 DIST_NAME := rpt_advanced-$(VERSION)
 CFLAGS ?= -O2 -g
-HEADERS := rust/jitter-adapter/include/rptadv_jitter_adapter.h rust/resolver-adapter/include/rptadv_resolver_adapter.h rust/product/include/rptadv_product.h rust/control-abi/include/rptadv_control_adapter.h rust/control-standalone-adapter/include/rptadv_control_standalone_adapter.h rust/file-adapter/include/rptadv_file_adapter.h rust/speech-adapter/include/rptadv_speech_adapter.h rust/media-support/include/rptadv_media_types.h
+HEADERS := rust/product/include/rptadv_product.h rust/control-abi/include/rptadv_control_adapter.h rust/control-standalone-adapter/include/rptadv_control_standalone_adapter.h rust/file-adapter/include/rptadv_file_adapter.h rust/speech-adapter/include/rptadv_speech_adapter.h rust/media-support/include/rptadv_media_types.h
 CPPFLAGS += $(addprefix -I,$(dir $(HEADERS)))
+CPPFLAGS += -I/usr/include/rptadv-system-jitter -I/usr/include/rptadv-system-resolver
 CPPFLAGS += -I$(or $(RPTADV_CODEC_INCLUDE),/usr/include/rptadv-codec)
 HEADERS += rust/gpiod-adapter/include/rptadv_gpiod_adapter.h
 HEADERS += rust/hwmon-adapter/include/rptadv_hwmon_adapter.h
 MEDIA_ADAPTERS := file speech
-STANDALONE_ADAPTERS := control_standalone resolver jitter
+STANDALONE_ADAPTERS := control_standalone
+NETWORK_ADAPTERS := jitter resolver
+NETWORK_LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.1,$(NETWORK_ADAPTERS)))
 SITE_ADAPTERS := gpiod hwmon
 MEDIA_LIBRARIES := $(addprefix build/librptadv_,$(addsuffix _adapter.so.2,$(MEDIA_ADAPTERS)))
 LIBRARIES := $(MEDIA_LIBRARIES) build/librptadv_product.so.3
@@ -55,7 +58,13 @@ build:
 	mkdir -p $@
 
 # Cargo owns incremental dependency tracking; Make never enumerates Rust source files.
-rust-build: sherpa-build | build
+.PHONY: check-provider-stage
+check-provider-stage:
+$(NETWORK_LIBRARIES): build/%: /usr/lib/$(multiarch)/% check-provider-stage | build
+	@test ! -L "$@" || rm -f -- "$@"
+	install -C -m 0755 "$<" "$@"
+
+rust-build: sherpa-build $(NETWORK_LIBRARIES) | build
 	$(CARGO) build --locked --release $(RUST_BUILD_SELECTION)
 	@set -e; for name in $(STANDALONE_ADAPTERS) $(SITE_ADAPTERS); do \
 		install -p -m 0755 "$(RUST_OUTPUT)/librptadv_$${name}_adapter.so" "build/librptadv_$${name}_adapter.so.1"; \
@@ -236,7 +245,8 @@ coverage: rust-coverage
 install-jitter-development:
 	install -d $(DESTDIR)$(libdir) $(DESTDIR)$(prefix)/lib/$(multiarch)/pkgconfig
 	ln -sfn librptadv_jitter_adapter.so.1 $(DESTDIR)$(libdir)/librptadv_jitter_adapter.so
-	install -D -m 0644 rust/jitter-adapter/include/rptadv_jitter_adapter.h $(DESTDIR)$(prefix)/include/rpt_advanced/jitter/rptadv_jitter_adapter.h
+	install -d $(DESTDIR)$(prefix)/include/rpt_advanced/jitter
+	ln -sfn ../../rptadv-system-jitter/rptadv_jitter_adapter.h $(DESTDIR)$(prefix)/include/rpt_advanced/jitter/rptadv_jitter_adapter.h
 	sed -e 's|@prefix@|$(prefix)|g' -e 's|@libdir@|$(libdir)|g' -e 's|@version@|$(VERSION)|g' \
 		debian/rptadv_jitter_adapter.pc.in > $(DESTDIR)$(prefix)/lib/$(multiarch)/pkgconfig/rptadv_jitter_adapter.pc
 
@@ -257,8 +267,13 @@ standalone-install: standalone-build install-jitter-development install-site-dev
 	install -m 0755 build/librptadv_product.so.3 $(MEDIA_LIBRARIES) \
 		$(STANDALONE_LIBRARIES) $(SITE_LIBRARIES) \
 		$(DESTDIR)$(libdir)/
+	@set -e; for name in $(NETWORK_ADAPTERS); do \
+		soname="librptadv_$${name}_adapter.so.1"; \
+		ln -sfn "../$$soname" "$(DESTDIR)$(libdir)/$$soname"; \
+	done
 	ln -sfn librptadv_resolver_adapter.so.1 $(DESTDIR)$(libdir)/librptadv_resolver_adapter.so
-	install -D -m 0644 rust/resolver-adapter/include/rptadv_resolver_adapter.h $(DESTDIR)$(prefix)/include/rpt_advanced/resolver/rptadv_resolver_adapter.h
+	install -d $(DESTDIR)$(prefix)/include/rpt_advanced/resolver
+	ln -sfn ../../rptadv-system-resolver/rptadv_resolver_adapter.h $(DESTDIR)$(prefix)/include/rpt_advanced/resolver/rptadv_resolver_adapter.h
 	ln -sfn librptadv_product.so.3 $(DESTDIR)$(libdir)/librptadv_product.so
 	ln -sfn librptadv_file_adapter.so.2 $(DESTDIR)$(libdir)/librptadv_file_adapter.so
 	ln -sfn librptadv_speech_adapter.so.2 $(DESTDIR)$(libdir)/librptadv_speech_adapter.so

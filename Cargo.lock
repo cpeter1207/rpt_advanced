@@ -1403,13 +1403,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rptadv-jitter-adapter"
-version = "0.1.0-alpha25"
-dependencies = [
- "bindgen",
-]
-
-[[package]]
 name = "rptadv-jitter-client"
 version = "0.1.0-alpha25"
 dependencies = [
@@ -1535,13 +1528,6 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
-]
-
-[[package]]
-name = "rptadv-resolver-adapter"
-version = "0.1.0-alpha25"
-dependencies = [
- "bindgen",
 ]
 
 [[package]]

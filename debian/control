@@ -7,6 +7,8 @@ Build-Depends: debhelper-compat (= 13), cargo (>= 1.88), rustc (>= 1.88), python
  librptadv-sip-adapter-dev (>= 0.1.0~alpha1-1) <!nocheck>,
  librptadvecholink1 (>= 0.1.0~alpha5-1) <!nocheck>,
  libclang-dev, libspeexdsp-dev, libgpiod-dev (>= 2.2), libsensors-dev, libssl-dev, libsystemd-dev, pkg-config,
+ librptadv-system-jitter-dev (>= 0.1.1),
+ librptadv-system-resolver-dev (>= 0.1.0),
  librate-adjusting-pcm-ring3-dev (>= 3.0.0~alpha9),
  librptadv-samplerate-adapter-dev (>= 0.2.0~alpha3),
  librptadv-codec-dev (>= 0.1.0~alpha2),
@@ -152,7 +154,7 @@ Description: development files for the standalone control adapter
 Package: librptadv-resolver-adapter1
 Architecture: amd64 arm64
 Multi-Arch: same
-Depends: ${misc:Depends}, ${shlibs:Depends}
+Depends: ${misc:Depends}, librptadv-system-resolver1 (>= 0.1.0)
 Description: system DNS resolver adapter for rpt_advanced
  Versioned Rust C-ABI adapter for system address and SRV resolution on
  standalone control threads.
@@ -160,14 +162,14 @@ Description: system DNS resolver adapter for rpt_advanced
 Package: librptadv-resolver-adapter-dev
 Architecture: amd64 arm64
 Multi-Arch: same
-Depends: ${misc:Depends}, librptadv-resolver-adapter1 (= ${binary:Version})
+Depends: ${misc:Depends}, librptadv-resolver-adapter1 (= ${binary:Version}), librptadv-system-resolver-dev
 Description: development files for the rpt_advanced resolver adapter
  Public C header and unversioned linker name for the resolver adapter.
 
 Package: librptadv-jitter-adapter1
 Architecture: amd64 arm64
 Multi-Arch: same
-Depends: ${misc:Depends}, ${shlibs:Depends}
+Depends: ${misc:Depends}, librptadv-system-jitter1 (>= 0.1.1)
 Description: adaptive packet jitter adapter for rpt_advanced
  Versioned Rust C-ABI adapter for SpeexDSP packet ordering and playout timing
  outside the real-time audio path.
@@ -175,7 +177,7 @@ Description: adaptive packet jitter adapter for rpt_advanced
 Package: librptadv-jitter-adapter-dev
 Architecture: amd64 arm64
 Multi-Arch: same
-Depends: ${misc:Depends}, librptadv-jitter-adapter1 (= ${binary:Version})
+Depends: ${misc:Depends}, librptadv-jitter-adapter1 (= ${binary:Version}), librptadv-system-jitter-dev
 Description: development files for the rpt_advanced jitter adapter
  Public C header, pkg-config metadata and unversioned linker name for the
  adaptive packet jitter adapter.
