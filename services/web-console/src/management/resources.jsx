@@ -102,12 +102,13 @@ export function Packages(props) {
     async function load() {
       const rows = [];
       let url = all ? base : base + '?updates=true';
-      while (url && !signal.aborted) {
+      while (url) {
         const page = await api.get(url, { signal });
         rows.push(...page.body._embedded.item);
         [url] = api.links(page, 'next');
       }
-      if (!signal.aborted) setInventory({ rows });
+      signal.throwIfAborted();
+      setInventory({ rows });
     }
     setInventory({});
     void load().catch(error => {

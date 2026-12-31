@@ -97,6 +97,7 @@ async function management(page, options = {}) {
     const resource = records[path] ?? records[path.split('?updates')[0]];
     return resource ? send(resource) : send({}, 404);
   });
+
   return state;
 }
 async function open(page) {
@@ -420,6 +421,11 @@ test('an open tab reloads once when an upgrade replaces the entry bundle', async
   });
   await open(page);
   await expect(page.locator('script[src="/assets/old.js"]')).toHaveCount(1);
+  await page.evaluate(async () => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    await window.probeBundle();
+    delete document.hidden;
+  });
   for (version of ['offline', 'down', 'empty', 'old']) {
     await page.evaluate(() => window.probeBundle());
     expect(documents).toBe(1);
@@ -428,4 +434,89 @@ test('an open tab reloads once when an upgrade replaces the entry bundle', async
   await Promise.all([page.waitForEvent('load'), page.evaluate(() => window.dispatchEvent(new Event('vite:preloadError')))]);
   await expect(page.getByRole('heading', { name: 'System Management' })).toBeVisible();
   expect(documents).toBe(2);
+});
+
+test('log folders precede files, sorted by name within each type', async ({ page }) => {
+  await management(page, { records: { 'logs/': { entries: [
+    { name: 'z.log', directory: false, id: 'z', size: 20 },
+    { name: 'mail', directory: true, id: 'mail' },
+    { name: 'a.log', directory: false, id: 'a', size: 10 },
+    { name: 'apt', directory: true, id: 'apt' },
+  ] } } });
+  await open(page);
+  await button(page, 'Logs').click();
+  const files = page.locator('.log-files button');
+  await expect(files).toHaveCount(4);
+  await expect(files.locator('bdi')).toHaveText(['apt', 'mail', 'a.log', 'z.log']);
+});
+
+test('a conflicting management read is surfaced independently of package submission', async ({ page }) => {
+  await management(page, { faults: { 'logs/': 409 } });
+  await open(page);
+  await button(page, 'Logs').click();
+  await expect(page.getByRole('alert')).toContainText(/Another operation is already in progress/);
+});
+
+test('management search filters categories and package rows and Back clears the search', async ({ page }) => {
+  const state = await management(page);
+  state.receipts['operations/' + boot + '/' + backup + '/'] = {
+    configuration: { kind: 'local' }, receipt: { state: 'succeeded' },
+  };
+  await open(page);
+  const search = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await search.fill('missing category');
+  await expect(page.getByText('No matching packages.')).toBeVisible();
+  await button(page, 'Back').click();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('');
+  await search.fill('upgrade');
+  await button(page, 'Packages').click();
+  await search.fill('radio:arm64');
+  await expect(page.getByRole('rowheader', { name: 'radio:arm64' })).toBeVisible();
+  await expect(page.getByText('held:all')).toHaveCount(0);
+  await expect(page.getByText(/Backup destination/)).toBeVisible();
+});
+
+test('backup inventory and schedule errors leave the form available for a successful retry', async ({ page }) => {
+  const state = await management(page, { faults: { 'backups/': 422 }, reject: 412 });
+  await open(page);
+  await button(page, 'Backups').click();
+  await expect(page.getByText(/Check the entered values/)).toBeVisible();
+  await button(page, 'Save schedule').click();
+  await expect(page.getByText(/changed since/)).toBeVisible();
+  state.reject = null;
+  state.faults = {};
+  const scheduled = 'operations/' + boot + '/' + destination + '/';
+  state.receipts[scheduled] = { configuration: { action: command('create_backup') } };
+  await page.route('**/api/v1/management/backup-schedule/', async route => {
+    if (route.request().method() !== 'PUT') return route.fallback();
+    await route.fulfill({ status: 202, json: { _links: { 'rpt:switch': link(scheduled) } } });
+  });
+  await button(page, 'Save schedule').click();
+  await expect(page.getByText('Completed', { exact: true })).toBeVisible();
+});
+
+test('package access revocation retires management controls', async ({ page }) => {
+  await management(page, { faults: { 'packages/?updates=true': 403 } });
+  await open(page);
+  await button(page, 'Packages').click();
+  await expect(page.getByText(/requires system administrator/)).toBeVisible();
+});
+
+test('changing inventory filters cancels pending package reads', async ({ page }) => {
+  await management(page);
+  let release;
+  const barrier = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/v1/management/packages/?updates=true', async route => {
+    await barrier;
+    await route.fallback();
+  });
+  await open(page);
+  const pending = page.waitForRequest(req => req.url().endsWith('/packages/?updates=true'));
+  await button(page, 'Packages').click();
+  await pending;
+  await page.getByRole('combobox').selectOption('all');
+  release();
+  await expect(page.getByRole('rowheader', { name: 'last:arm64' })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });
