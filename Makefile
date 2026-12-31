@@ -58,8 +58,11 @@ build:
 	mkdir -p $@
 
 # Cargo owns incremental dependency tracking; Make never enumerates Rust source files.
-$(NETWORK_LIBRARIES): build/%: /usr/lib/$(multiarch)/% | build
-	ln -sfn "$<" "$@"
+.PHONY: check-provider-stage
+check-provider-stage:
+$(NETWORK_LIBRARIES): build/%: /usr/lib/$(multiarch)/% check-provider-stage | build
+	@test ! -L "$@" || rm -f -- "$@"
+	install -C -m 0755 "$<" "$@"
 
 rust-build: sherpa-build $(NETWORK_LIBRARIES) | build
 	$(CARGO) build --locked --release $(RUST_BUILD_SELECTION)
