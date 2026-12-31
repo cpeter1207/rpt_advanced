@@ -476,7 +476,8 @@ def test_standalone_check_builds_the_product_before_loading_it() -> None:
     test = managed_test.start()
     assert 0 <= build < stage < test, "standalone tests need the current shared product"
     for provider in providers:
-        assert f'install -C -m 0755 "{provider}" "build/{provider.name}"' in plan[:build]
+        copy = f'install -C -m 0755 "{provider}" "build/{provider.name}"'
+        assert copy in plan[:build]
     assert "librptadv_sip_adapter.so.2" not in plan[build:test]
 
 
