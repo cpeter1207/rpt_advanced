@@ -203,8 +203,8 @@ graphs are mono FFmpeg audio-filter chains; `anull` leaves audio unchanged.
 | `usb_serial` | empty | Optional exact CM119 USB serial number, up to 255 bytes. |
 | `input_device_channels` | `1` | Physical capture channel count; accepted values are 1 or 2. |
 | `output_device_channels` | `1` | Physical playback channel count; accepted values are 1 or 2. |
-| `input_extra_buffer_ms` | `0` | Additional capture buffering requested beyond PortAudio's low-latency default; 0–500 ms. |
-| `output_extra_buffer_ms` | `0` | Additional playback buffering requested beyond PortAudio's low-latency default; 0–500 ms. |
+| `input_extra_buffer_ms` | `60` | Additional capture buffering requested beyond PortAudio's low-latency default; 0–500 ms. |
+| `output_extra_buffer_ms` | `60` | Additional playback buffering requested beyond PortAudio's low-latency default; 0–500 ms. |
 | `hardware_input_gain_db` | unchanged | CM119 capture level applied when radio audio starts; -30 to +30 dB. |
 | `hardware_output_a_gain_db` | unchanged | CM119 output A level applied when radio audio starts; -30 to +30 dB. |
 | `hardware_output_b_gain_db` | unchanged | CM119 output B level applied when radio audio starts; -30 to +30 dB. |

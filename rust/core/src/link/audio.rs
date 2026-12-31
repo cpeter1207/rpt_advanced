@@ -178,6 +178,11 @@ pub trait PeerInput: Send {
     fn observe_station_mix(&mut self, _samples: &[f32], _admitted: bool) {}
     /// Render native F32, returning real samples (not concealment), or None on failure.
     fn render(&mut self, output: &mut [f32]) -> Option<usize>;
+    /// End of the provider's audible concealment in a zero-original block.
+    /// An ordinary filter tail is not evidence of network concealment.
+    fn concealment_frames(&self, _output: &[f32]) -> usize {
+        0
+    }
     /// Render only provable already-admitted originals after a sample lease
     /// expires. Adapters without a proof consume and authorize nothing here.
     fn render_admitted_tail(&mut self, _output: &mut [f32]) -> Option<usize> {
@@ -885,7 +890,13 @@ impl<P: PeerInput> LinkAudio<P> {
                                     .input
                                     .render(&mut peer.audio[..count])
                                     .map(|n| peer.input.native_real_count(n));
-                                peer.receive.rendered(real, count)
+                                let output = &mut peer.audio[..count];
+                                let concealment = if real == Some(0) {
+                                    peer.input.concealment_frames(output)
+                                } else {
+                                    0
+                                };
+                                peer.receive.finish_block(real, output, concealment)
                             }
                         }
                 }
