@@ -146,6 +146,7 @@ fn discovery_is_independent_and_requires_current_grants() {
     for resource in [
         "",
         "health/",
+        "logs/",
         "openapi.json",
         "packages/",
         "packages/example:arm64/",

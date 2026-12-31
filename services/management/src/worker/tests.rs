@@ -269,3 +269,16 @@ fn poll_during_boot_cannot_finalize_a_restore_awaiting_activation() {
     .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn log_inventory_bypasses_job_admission() {
+    let mut result = Value::Null;
+    handle(
+        Path::new("/"),
+        Call::Logs { path: String::new() },
+        |value| result = value.clone(),
+        |_, _| panic!("unexpected job"),
+    )
+    .unwrap();
+    assert!(result["entries"].is_array());
+}
