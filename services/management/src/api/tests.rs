@@ -34,6 +34,7 @@ impl Services for Fixture {
             Call::Destination => {
                 Ok(json!({"configuration":{"kind":"local"},"status":{"ready":true,"profiles":[]}}))
             }
+            Call::Logs { path } => Ok(json!({"path":path,"entries":[]})),
             Call::Backups => Ok(json!([])),
             Call::Packages => Ok(
                 json!([{"package_id":"example:arm64","eligible":true,"candidate_version":"1.0"}]),

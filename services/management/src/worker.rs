@@ -166,6 +166,10 @@ fn handle(
             reply(&system::inventory()?);
             return Ok(());
         }
+        Call::Logs { path } => {
+            reply(&crate::api::logs::read(Path::new("/var/log"), &path)?);
+            return Ok(());
+        }
         Call::Backups => return inventory::read(root, reply),
     };
     let path = root.join("job.json");

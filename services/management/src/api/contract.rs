@@ -6,6 +6,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("", "root", ""),
     ("health/", "health", ""),
     ("openapi.json", "describedby", ""),
+    ("logs/", "logs", ""),
     ("packages/", "packages", ""),
     ("packages/{package_id}/", "package", ""),
     ("backups/", "backups", ""),
@@ -76,6 +77,9 @@ pub(super) fn schema() -> Value {
                 json!({"name":key,"in":"path","required":true,"schema":{"type":"string"}})).collect::<Vec<_>>();
             let mut operation = json!({"operationId":format!("{method}-{rel}"),
                 "responses":{"200":{"description":"Current representation"},"default":{"description":"Structured error"}}});
+            if *path == "logs/" {
+                params.push(json!({"name":"path","in":"query","schema":{"type":"string"}}));
+            }
             if *path == "packages/" {
                 params.push(json!({"name":"page","in":"query","schema":{"type":"string"}}));
             }

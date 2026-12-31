@@ -6,6 +6,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 mod contract;
+pub(crate) mod logs;
 mod operations;
 #[cfg(test)]
 mod tests;
@@ -57,6 +58,7 @@ pub enum Call {
     Receipt { id: Uuid },
     Destination,
     Packages,
+    Logs { path: String },
     Backups,
 }
 
@@ -251,7 +253,7 @@ impl Ledger {
         let actor = host.authorize(identity)?;
         let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
         let route = contract::route(path, &req.method)?;
-        if !query.is_empty() && path != "packages/" {
+        if !query.is_empty() && !matches!(path, "packages/" | "logs/") {
             return Err("invalid");
         }
         let response = match route {
@@ -277,6 +279,7 @@ impl Ledger {
             "backup-destination/" => {
                 self.destination(req, identity, actor, host.query(Call::Destination)?)?
             }
+            "logs/" => Reply::hal(path, host.query(Call::Logs { path: logs::path(query)? })?),
             "packages/" | "packages/{package_id}/" => {
                 contract::collection(&req.path, host.query(Call::Packages)?, true)?
             }
