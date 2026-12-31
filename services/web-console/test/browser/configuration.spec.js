@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from './runner.js';
-import { homeHeading, accountMenu, chooseAccountAction, homeActionName, installFixture, openConfigurationTask, openHomePortActions, openNavigationPage, openPortConfiguration } from './fixture.js';
+import { homeHeading, accountMenu, chooseAccountAction, homeActionName, installFixture, openConfigurationTask, openHomePortActions, openNavigationPage, openPortConfiguration, selectPortSetting } from './fixture.js';
 
 const mount = '/api/v1';
 const sitePath = mount + '/configuration/site/';
@@ -2003,6 +2003,67 @@ test('create and remove a port through the advertised collection and member', as
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(homeHeading(page)).toBeFocused();
   expect(calls[1]).toMatchObject({ method: 'DELETE', pathname: portPath, etag: '"fixture-2"' });
+});
+
+test('the Ports sidebar preserves the return path for manual Add and nested port settings', async ({ page }) => {
+  const calls = await installAuthoring(page, { configuredPort: true, multiport: true });
+  await page.goto('/');
+  await openNavigationPage(page, 'Settings');
+  const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
+  const ports = categories.getByRole('button', { name: 'Ports', exact: true });
+  await ports.press('Enter');
+  const add = categories.getByRole('button', { name: 'Add Port', exact: true });
+  await add.press('Enter');
+  const manual = page.getByRole('dialog', { name: 'Add Port', exact: true });
+  await expect(manual.getByRole('textbox', { name: 'Key', exact: true })).toBeVisible();
+  await page.goBack();
+  await expect(manual).toHaveCount(0);
+  await expect(add).toBeFocused();
+
+  const entry = categories.getByRole('button', { name: 'Fixture port', exact: true });
+  await entry.press('Enter');
+  const main = page.getByRole('main');
+  const title = main.getByRole('heading', { level: 1 });
+  await expect(title).toHaveText('General Settings');
+  await selectPortSetting(page, 'Interface');
+  await expect(title).toHaveText('Radio · Interface');
+  const back = main.getByRole('button', { name: 'Back', exact: true });
+  await back.press('Enter');
+  await expect(title).toHaveText('General Settings');
+  await expect(categories.getByRole('button', { name: 'Interface', exact: true })).toBeFocused();
+  await back.press('Enter');
+  await expect(title).toHaveText('Application Settings');
+  await expect(entry).toBeFocused();
+  expect(calls).toEqual([]);
+});
+
+test('Back to Settings focuses the category disclosure when the invoking port was removed', async ({ page }) => {
+  const calls = await installAuthoring(page, { configuredPort: true, multiport: true });
+  await page.goto('/');
+  await openNavigationPage(page, 'Settings');
+  const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
+  await categories.getByRole('button', { name: 'Ports', exact: true }).press('Enter');
+  const entry = categories.getByRole('button', { name: 'Fixture port', exact: true });
+  await entry.press('Enter');
+  const back = page.getByRole('main').getByRole('button', { name: 'Back', exact: true });
+  await expect(page.getByRole('heading', { level: 1, name: 'General Settings' })).toBeVisible();
+  await back.press('Enter');
+  await expect(entry).toBeFocused();
+  await back.press('Enter');
+
+  const card = await openHomePortActions(page, 'Fixture port');
+  await card.getByRole('menuitem', { name: homeActionName('Fixture port', 'Remove') }).press('Enter');
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Remove resource', exact: true }).press('Enter');
+  await dialog.getByRole('button', { name: 'Confirm resource removal', exact: true }).press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(card).toHaveCount(0);
+  expect(calls.map(({ method, pathname }) => [method, pathname])).toEqual([['DELETE', portPath]]);
+
+  await page.goBack();
+  await expect(page.getByRole('heading', { level: 1, name: 'Application Settings' })).toBeVisible();
+  await expect(page.locator('summary').filter({ hasText: /^Settings categories$/ })).toBeFocused();
+  await expect(entry).toHaveCount(0);
 });
 
 test('an advertised commissioning collection without POST leaves manual port creation available', async ({ page }) => {

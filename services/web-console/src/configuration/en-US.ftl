@@ -922,6 +922,7 @@ config-rig-parallel = Parallel
 
 config-workspace-back = Back
 config-workspace-categories = Settings categories
+config-workspace-ports = Ports
 config-workspace-application = Application
 config-workspace-security = Security
 

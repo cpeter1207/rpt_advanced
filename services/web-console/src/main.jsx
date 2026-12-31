@@ -87,6 +87,7 @@ function Console() {
   const [media, setMedia] = useState(null);
   const [portStatus, setPortStatus] = useState(null);
   const [focusRevision, setFocusRevision] = useState(0);
+  const [returnControl, setReturnControl] = useState(null);
   const [connectedPort, setConnectedPort] = useState(null);
   const [homeRadioFailure, setHomeRadioFailure] = useState(null);
   const [settingsParts, setSettingsParts] = useState({});
@@ -152,11 +153,14 @@ function Console() {
       const requested = query.get("view");
       const legacyView = ["radio", "connections"].includes(requested)
         || (query.has("port") && (requested === "overview" || !requested));
+      if (history.state?.settingsAddPort) setPortAction({ action: "add", fromSettings: true });
+      else if (popstate) setPortAction(current => current?.fromSettings ? { ...current, closing: true } : current);
       if (!popstate && !legacyView) return;
       const next = readLocation(query);
       if (next.view === "overview" && next.scope === "site") setMinimized(true);
       if (legacyView) history.replaceState(history.state, "", locationFor(next) + location.hash);
       setRoute(next);
+      setReturnControl(history.state?.settingsControl ?? null);
       setPortUnavailable(false);
       setFocusRevision((revision) => revision + 1);
     };
@@ -166,11 +170,12 @@ function Console() {
     return () => window.removeEventListener("popstate", pop);
   }, []);
 
-  const move = useCallback((target, replace = false) => {
+  const move = useCallback((target, replace = false, state = null) => {
     const next = normalizeRoute(target);
     if (next.view === "overview" && next.scope === "site") setMinimized(true);
-    if (replace) history.replaceState(null, "", locationFor(next));
-    else history.pushState(null, "", locationFor(next));
+    if (replace) history.replaceState(state, "", locationFor(next));
+    else history.pushState(state, "", locationFor(next));
+    setReturnControl(null);
     setRoute(next);
     if (!replace) setPortUnavailable(false);
     setFocusRevision((revision) => revision + 1);
@@ -206,6 +211,8 @@ function Console() {
   }, [forgetPort, move]);
 
   const entry = resources?.entry;
+  const canManagePorts = accessCapability(entry, "port_management");
+  const canAddPort = canManagePorts && api.links(entry, "rpt:ports").length > 0;
   const isConfiguredPort = useCallback(async (id, signal) => {
     const roster = await api.follow(entry, "rpt:ports", { signal }).catch(() => undefined);
     const members = roster?.body?.configuration?.members;
@@ -285,8 +292,8 @@ function Console() {
   }, [pageTitle, portName, siteName]);
 
   useEffect(() => {
-    if (focusRevision > 0) heading.current?.focus();
-  }, [focusRevision]);
+    if (focusRevision > 0 && !returnControl) heading.current?.focus();
+  }, [focusRevision, returnControl]);
 
 
   const hasPort = Boolean(port);
@@ -410,10 +417,22 @@ function Console() {
     else setPortAction({ action, resource });
   }
 
-  function configurePort(target) {
+  function configurePort(target, state) {
     if (!pinned) setMinimized(false);
     setDiagnosticsOpen(false);
-    move(target);
+    move(target, false, state);
+  }
+
+  function addSettingsPort() {
+    history.replaceState({ ...history.state, settingsControl: "settings-port-add" }, "");
+    history.pushState({ settingsAddPort: true }, "");
+    setReturnControl(null);
+    setPortAction({ action: "add", fromSettings: true });
+  }
+
+  function closePortAction() {
+    if (history.state?.settingsAddPort) history.back();
+    setPortAction(null);
   }
 
   const workspaceScope = siteWorkspaceView || (singlePort && settings) ? "site" : settings?.scope;
@@ -511,7 +530,7 @@ function Console() {
           style={{ "--radio-size": radioSize + "%", "--diagnostics-size": diagnosticsSize + "%" }}>
         <div className="view-content workspace-page">
           {view === "overview" && <SiteOverview {...statusProps} portResources={resources.ports} radioPortId={pinned?.id}
-            onPortAction={homeAction} multiport={multiport} canManagePorts={accessCapability(entry, "port_management")} />}
+            onPortAction={homeAction} multiport={multiport} canManagePorts={canManagePorts} />}
           {view === "voice-messaging" && hasVoice && <Suspense fallback={<p>{t("console-loading")}</p>}>
             <VoiceInbox {...props} onInboxChanged={unreadMessages.refresh} />
           </Suspense>}
@@ -522,13 +541,22 @@ function Console() {
                 visible={configuring || siteWorkspaceView}
                 sections={siteSections} parts={settingsParts[workspaceScope] ?? {}}
                 task={siteWorkspaceView ? view : settings?.task} part={siteWorkspaceView ? undefined : settings?.part}
-                t={t} label={label} back={() => move({ view: "overview", scope: "site" })}
-                select={({ task, part, scope: targetScope = workspaceScope, view: targetView = "configuration" }) => {
+                t={t} label={label} ports={resources.ports} returnControl={portAction?.fromSettings ? null : returnControl}
+                hasPrevious={history.state?.fromPorts}
+                addPort={canAddPort ? addSettingsPort : undefined}
+                back={() => history.state?.fromPorts ? history.back() : move({ view: "overview", scope: "site" })}
+                select={({ task, part, scope: targetScope = workspaceScope, view: targetView = "configuration" }, control) => {
                   if (view === targetView && (siteWorkspaceView || settings?.scope === targetScope &&
                       settings?.task === task && settings?.part === part)) {
                     heading.current?.focus();
-                  } else if (targetView === "configuration") configurePort({ view: targetView, scope: targetScope, task, part });
-                  else move({ view: targetView, scope: "site" });
+                  } else {
+                    // Drill down through port settings using the browser's existing history.
+                    const nested = control?.startsWith("settings-port-") || history.state?.fromPorts;
+                    if (nested) history.replaceState({ ...history.state, settingsControl: control }, "");
+                    const state = nested ? { fromPorts: true } : null;
+                    if (targetView === "configuration") configurePort({ view: targetView, scope: targetScope, task, part }, state);
+                    else move({ view: targetView, scope: "site" }, false, state);
+                  }
                 }}>
                 {settings && <div hidden={!configuring}>{editor}</div>}
                 {view === "preferences" && <div ref={setPreferencesHost} />}
@@ -594,8 +622,9 @@ function Console() {
           </div>
         </div>
         </div>
-        {portAction && <Suspense fallback={null}><PortHomeAction {...props} action={portAction.action}
-          setup={!multiport} returnFocusFallback={heading} port={portAction.resource} onClose={() => setPortAction(null)}
+        {portAction && (!portAction.fromSettings || canAddPort) && <Suspense fallback={null}><PortHomeAction {...props} action={portAction.action}
+          setup={!multiport && !portAction.fromSettings} fromSettings={portAction.fromSettings} closing={portAction.closing}
+          returnFocusFallback={heading} port={portAction.resource} onClose={closePortAction}
           onMetadataReadback={updateMetadata} onPortsReadback={ports => {
             updatePorts(ports);
             if (portAction.action === "remove" && !ports.some(({ body }) => body.id === portAction.resource.body.id)) {
