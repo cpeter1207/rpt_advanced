@@ -36,7 +36,7 @@ Checked account projections carry stable configured identity only; encrypted
 payload adoption and actual runtime preparation are subsequent boundaries.
 The separate peer-audio binding does not require an AllStarLink instance.
 
-Product supplies the [authoring library](https://github.com/cpeter1207/librptadvcontrollerapi)
+Product supplies the [authoring library](../../services/api/components/librptadvcontrollerapi)
 with trusted route policy, a public prior where required and a separate
 borrowed HTTP body. This library applies RFC 6901 pointers and RFC 6902 operations
 to one disposable sparse authoring view. Exact decimal comparisons preserve
