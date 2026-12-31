@@ -178,7 +178,15 @@ mod tests {
         ] {
             assert_eq!(get(key), Err("missing"));
         }
-        for request in ["!", "_w", "YXB0L3Rlc3Q&at=invalid"] {
+        fs::remove_file(root.join("other")).unwrap();
+        let id = URL_SAFE_NO_PAD.encode(name);
+        let inode = file.metadata().unwrap().ino();
+        for cursor in ["invalid", "at=0-1", "at=0.bad-0", "at=0.0-bad"] {
+            assert_eq!(read(&root, &format!("{id}&{cursor}")), Err("invalid"));
+        }
+        assert_eq!(read(&root, &format!("{id}&at=0.0-0")), Err("stale"));
+        assert_eq!(read(&root, &format!("{id}&at={inode}.0-0")), Err("stale"));
+        for request in ["!", "_w"] {
             assert!(read(&root, request).is_err());
         }
         assert_eq!(path("other=test"), Err("invalid"));
