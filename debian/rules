@@ -37,5 +37,9 @@ override_dh_strip:
 override_dh_shlibdeps:
 	dh_shlibdeps -l$(PRIVATE_LIB_DIRS):$(CURDIR)/debian/librptadv-speech-adapter2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced/sherpa/sherpa-runtime
 
+# This is the vendored upstream manifest, tracked by the scheduler component.
+override_dh_clean:
+	dh_clean -Xcomponents/librptadvschedule/third_party/hron/Cargo.toml.orig
+
 override_dh_auto_clean:
 	$(MAKE) clean
