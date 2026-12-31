@@ -1,3 +1,10 @@
+rpt-advanced (0.1.0~alpha45-1) unstable; urgency=medium
+
+  * Refine receive voice gain over sustained speech and verify early release
+    when the measured level is in range.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 31 Dec 2026 14:53:00 +0000
+
 rpt-advanced (0.1.0~alpha43-1) unstable; urgency=medium
 
   * Default additional radio capture and playback buffering to 60 ms.

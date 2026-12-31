@@ -33,6 +33,24 @@ fn tone() -> [f32; BLOCK] {
     std::array::from_fn(|i| 0.1 * (std::f32::consts::TAU * (i % 48) as f32 / 48.0).sin())
 }
 
+#[test]
+fn commissioning_silence_after_a_loud_window_has_no_measured_loudness() {
+    let mut capture = SpeechCapture::new();
+    let tone = tone();
+    for _ in 0..SpeechCapture::WINDOW_FRAMES / BLOCK {
+        capture.observe(&tone);
+    }
+    assert!(capture.levels().unwrap().lufs.is_some());
+    capture.clear_window();
+    for _ in 0..10 {
+        capture.observe(&[0.0; BLOCK]);
+    }
+    let tail = capture.levels().unwrap();
+    assert!(tail.peak_dbfs.is_none());
+    assert!(tail.rms_dbfs.is_none());
+    assert!(tail.lufs.is_none());
+}
+
 fn feed(
     tap: &mut Tap,
     reader: &mut Reader,
