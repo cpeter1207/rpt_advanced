@@ -693,7 +693,7 @@ function TaskEditor({ task, api, t, onMembersReadback, active, part, onParts, ow
 }
 
 /** Reuse port authoring in the home screen's create and remove dialogs. */
-export function PortHomeAction({ action, port, api, entry, t, label, onPortsReadback, onMetadataReadback, onClose, setup, returnFocusFallback }) {
+export function PortHomeAction({ action, port, api, entry, t, label, onPortsReadback, onMetadataReadback, onClose, setup, fromSettings, closing, returnFocusFallback }) {
   const create = action === 'add';
   const [portRound, setPortRound] = useState(0);
   const result = useRead(async signal => ({ round: portRound, resource: create
@@ -721,11 +721,18 @@ export function PortHomeAction({ action, port, api, entry, t, label, onPortsRead
   const setupHeading = useRef(null);
   const closeWizard = useRef(null);
   const addTitle = setup ? 'console-setup-port' : 'config-task-add-port';
-  const title = t(create ? addTitle : 'config-remove-port');
+  const title = t(fromSettings ? 'console-add-port' : create ? addTitle : 'config-remove-port');
   const [readbackError, setReadbackError] = useState();
   const [receipt, setReceipt] = useState(null);
   const [servicePort, setServicePort] = useState(null);
   const [serviceBusy, setServiceBusy] = useState(false);
+  const dismiss = useCallback(() => {
+    if (closeWizard.current) void closeWizard.current();
+    else if (!serviceBusy) onClose();
+  }, [onClose, serviceBusy]);
+  useEffect(() => {
+    if (closing) dismiss();
+  }, [closing, dismiss]);
   const [commissionedMode, setCommissionedMode] = useState(null);
   const [commissioningComplete, setCommissioningComplete] = useState(false);
   const readSaved = async (accepted, multiple = commissionedMode) => {
@@ -772,10 +779,7 @@ export function PortHomeAction({ action, port, api, entry, t, label, onPortsRead
     setupHeading.current?.focus();
   };
   const anotherPort = (commissionedMode ?? !setup) ? addAnother : undefined;
-  return <SettingsModal title={title} t={t} onClose={() => {
-    if (closeWizard.current) void closeWizard.current();
-    else if (!serviceBusy) onClose();
-  }} returnFocusFallback={returnFocusFallback}
+  return <SettingsModal title={title} t={t} onClose={dismiss} returnFocusFallback={returnFocusFallback}
     headingRef={create ? setupHeading : undefined}>
     {servicePort ? <SetupServices {...{ api, entry, receipt, t, label, onClose }} port={servicePort}
       Editor={SettingsEditor} busy={serviceBusy} setBusy={setServiceBusy} onAnotherPort={anotherPort}
@@ -790,7 +794,7 @@ export function PortHomeAction({ action, port, api, entry, t, label, onPortsRead
     </> : resource && discovery && !networkHub ? <PortSetupWizard {...{ api, entry, t, onClose }} collection={discovery}
       existingPorts={resource.body.configuration?.members?.length ?? api.links(resource, 'item').length}
       onNetworkHub={canCreateNetworkHub.data ? () => setNetworkHub(true) : undefined}
-      closeRequest={closeWizard} onSaved={wizardSaved} />
+      backAtStart={fromSettings} closeRequest={closeWizard} onSaved={wizardSaved} />
       : commissionedMode !== null || waitingForDiscovery ? <p>{t('config-loading')}</p>
         : resource ? <SettingsEditor api={api} entry={entry} resource={resource}
       scope={create ? 'site' : port.body.id} task="ports" title={title}

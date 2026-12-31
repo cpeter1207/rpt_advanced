@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from './runner.js';
-import { enterPortSettings, homeHeading, homeActionName, installFixture, openHomePortActions, openNavigationPage } from './fixture.js';
+import { enterPortSettings, homeHeading, homeActionName, installFixture, openHomePortActions, openNavigationPage, port } from './fixture.js';
 import { installRadio } from './radio-fixture.js';
 
 test('the site header sticks while scrolling Home and hides in Settings', async ({ page }) => {
@@ -87,6 +87,42 @@ for (const multiport of [false, true]) {
     await expect(page).not.toHaveURL(/port=/);
   });
 }
+
+test('Ports in Settings starts collapsed and opens each configured port with a way back', async ({ page }) => {
+  const roster = '/api/v1/configuration/ports/';
+  const second = '39c2c1c3-ce02-4078-9c72-46c87f643d70';
+  await installFixture(page, { resources: {
+    '/api/v1/configuration/site/': { configuration: { name: 'River County Radio', multiport: true }, _links: {} },
+    [roster]: { _links: { item: [port, second].map(id => ({ href: roster + id + '/' })) } },
+    [roster + second + '/']: { id: second, key: 'uhf', configuration: { name: 'UHF link', enabled: false }, _links: {} },
+  } });
+  await page.goto('/?view=configuration');
+  const main = page.getByRole('main');
+  await expect(main.getByRole('heading', { level: 1, name: 'General Settings' })).toBeVisible();
+  const origin = page.url();
+  const categories = main.getByRole('navigation', { name: 'Settings categories', exact: true });
+  const heading = categories.getByRole('heading', { name: 'Ports', level: 2, exact: true });
+  const toggle = heading.getByRole('button', { name: 'Ports', exact: true });
+  const section = heading.locator('..');
+  const entries = [['2 m repeater', port], ['UHF link', second]];
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  for (const name of ['Add Port', ...entries.map(([name]) => name)]) {
+    await expect(section.getByRole('button', { name, exact: true })).toHaveCount(0);
+  }
+  await toggle.press('Enter');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(section.getByRole('button').nth(1)).toHaveAccessibleName('Add Port');
+  for (const [name, id] of entries) {
+    const entry = section.getByRole('button', { name, exact: true });
+    await entry.press('Enter');
+    await expect.poll(() => new URL(page.url()).searchParams.get('port')).toBe(id);
+    await expect(main.getByRole('heading', { level: 1, name: 'General Settings' })).toBeVisible();
+    await main.getByRole('button', { name: 'Back', exact: true }).press('Enter');
+    await expect(page).toHaveURL(origin);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(entry).toBeFocused();
+  }
+});
 
 test('site DTMF Credentials remain available after visiting port settings', async ({ page }) => {
   const { $defs } = JSON.parse(readFileSync(new URL('../../contracts/repeater-management.schema.json', import.meta.url), 'utf8'));
