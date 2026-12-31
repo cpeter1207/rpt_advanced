@@ -9,7 +9,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RPTADV_CODEC_INCLUDE");
     println!("cargo:rerun-if-env-changed=RPTADV_IAX2_INCLUDE");
     println!("cargo:rerun-if-changed=wrapper.h");
-    println!("cargo:rerun-if-changed=/usr/include/rptadv-system-resolver/rptadv_resolver_adapter.h");
+    println!(
+        "cargo:rerun-if-changed=/usr/include/rptadv-system-resolver/rptadv_resolver_adapter.h"
+    );
     println!("cargo:rerun-if-changed=/usr/include/rptadv-system-jitter/rptadv_jitter_adapter.h");
     println!("cargo:rerun-if-changed=../product/include/rptadv_product.h");
     println!("cargo:rerun-if-changed=../control-abi/include/rptadv_control_adapter.h");

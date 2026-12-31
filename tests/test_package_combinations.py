@@ -334,7 +334,9 @@ def test_jitter_runtime_and_development_manifests() -> None:
     stanzas = package_stanzas()
     runtime = stanzas["librptadv-jitter-adapter1"]
     assert "librptadv-system-jitter1 (>= 0.1.1)" in depends(runtime)
-    assert "librptadv-system-jitter-dev" in depends(stanzas["librptadv-jitter-adapter-dev"])
+    assert "librptadv-system-jitter-dev" in depends(
+        stanzas["librptadv-jitter-adapter-dev"]
+    )
     assert "librptadv-jitter-adapter1 (= ${binary:version})" in depends(
         stanzas["librptadv-jitter-adapter-dev"]
     )
