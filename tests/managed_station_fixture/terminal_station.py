@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import sysconfig
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -264,6 +265,15 @@ def terminal_station(stage, case_work, standalone, case_environment):
             ),
             "unexpected speech binary",
         )
+        # PID 1 creates the station separately from the reviewer. Give it the
+        # same private provider directory as its parent test when one is mounted.
+        multiarch = sysconfig.get_config_var("MULTIARCH")
+        private = Path("/usr/lib") / multiarch / "rpt_advanced"
+        provider_mount = []
+        if private.is_dir() and private.samefile(standalone.parent):
+            provider_mount.append(
+                f"--property=BindReadOnlyPaths={standalone.parent}:{private}"
+            )
         command(
             "systemd-run",
             "--quiet",
@@ -275,6 +285,7 @@ def terminal_station(stage, case_work, standalone, case_environment):
             "--property=NoNewPrivileges=yes",
             "--property=CapabilityBoundingSet=",
             "--property=PrivateDevices=yes",
+            *provider_mount,
             "--property=PrivateTmp=yes",
             "--property=ProtectHome=yes",
             "--property=ProtectSystem=strict",
@@ -286,6 +297,11 @@ def terminal_station(stage, case_work, standalone, case_environment):
         )
         cleanup.callback(command, "systemctl", "stop", STATION)
         pid, token = running(STATION)
+        if provider_mount:
+            station_private = Path(f"/proc/{pid}/root") / private.relative_to("/")
+            require(
+                station_private.samefile(standalone.parent), "wrong station providers"
+            )
         with (base / "terminal.json").open("x") as plan:
             os.fchmod(plan.fileno(), 0o640)
             os.fchown(plan.fileno(), 0, account.pw_gid)

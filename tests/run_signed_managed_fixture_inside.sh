@@ -138,8 +138,22 @@ echo MANAGED_STAGE_CASES
     if [[ $mode == coverage ]]; then
         export LLVM_PROFILE_FILE="$profiles/managed-%p-%m.profraw"
     fi
-    /fixture/api-entrypoint /usr/bin/python3 -B tests/managed_station_fixture/run_reviews.py \
-        "$workspace/build/rpt-advanced" --reviewer-binary "$reviewer"
+    review=(/fixture/api-entrypoint /usr/bin/python3 -B tests/managed_station_fixture/run_reviews.py
+            "$workspace/build/rpt-advanced" --reviewer-binary "$reviewer")
+    if [[ $mode == native ]]; then
+        # Release executables resolve private providers at their Debian paths.
+        # Give the reviewer the staged providers in its own mount namespace.
+        unshare --mount --propagation private -- /bin/bash -ec '
+            source_dir=$1 destination=$2
+            shift 2
+            mount --bind "$source_dir" "$destination"
+            mount -o remount,bind,ro "$destination"
+            [[ "$source_dir" -ef "$destination" ]]
+            exec "$@"
+        ' bash "$workspace/build" "$lib/rpt_advanced" "${review[@]}"
+    else
+        "${review[@]}"
+    fi
 )
 # Additional coverage-only cases use the same signed, isolated systemd guest.
 # The mandatory ordinary 41-case review above remains unchanged.
