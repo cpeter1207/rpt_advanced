@@ -119,6 +119,7 @@ pub struct ProcessedPeer<P> {
     input: P,
     native_ingress: Option<Box<NativeIngressWriter>>,
     observation_span: Option<Span>,
+    concealment_frames: usize,
     #[cfg(target_os = "linux")]
     processor: Option<peer_processor::Processor>,
 }
@@ -129,6 +130,7 @@ impl<P> ProcessedPeer<P> {
             input,
             native_ingress: None,
             observation_span: None,
+            concealment_frames: 0,
             #[cfg(target_os = "linux")]
             processor: None,
         }
@@ -143,6 +145,7 @@ impl<P> ProcessedPeer<P> {
             input,
             native_ingress: None,
             observation_span: None,
+            concealment_frames: 0,
             processor: Some(peer_processor::Processor {
                 graph,
                 samples: vec![0; maximum].into_boxed_slice(),
@@ -229,6 +232,9 @@ impl<P: rpt_advanced_core::link::PeerInput> rpt_advanced_core::link::PeerInput
     fn receive_audio_current(&self) -> bool {
         self.input.receive_audio_current()
     }
+    fn concealment_frames(&self, _output: &[f32]) -> usize {
+        self.concealment_frames
+    }
     fn native_real_count(&self, audible: usize) -> usize {
         self.input.native_real_count(audible)
     }
@@ -276,6 +282,11 @@ impl<P: rpt_advanced_core::link::PeerInput> rpt_advanced_core::link::PeerInput
     }
     fn render(&mut self, output: &mut [f32]) -> Option<usize> {
         let real = self.input.render(output);
+        self.concealment_frames = if real == Some(0) {
+            self.input.concealment_frames(output)
+        } else {
+            0
+        };
         self.process_rendered(output, real)
     }
     fn render_admitted_tail(&mut self, output: &mut [f32]) -> Option<usize> {

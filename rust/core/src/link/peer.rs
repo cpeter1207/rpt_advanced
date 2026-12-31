@@ -184,7 +184,12 @@ impl ReceiveState {
 
     /// Keep already rendered concealment through the grace boundary, including a
     /// partial final block. The next callback still observes the drained state.
-    pub(super) fn finish_block(&mut self, real_samples: Option<usize>, audio: &mut [f32]) -> bool {
+    pub(super) fn finish_block(
+        &mut self,
+        real_samples: Option<usize>,
+        audio: &mut [f32],
+        concealment: usize,
+    ) -> bool {
         let remaining = Self::CONCEALMENT_SAMPLES.saturating_sub(self.age_native_samples);
         if self.rendered(real_samples, audio.len()) {
             return true;
@@ -192,7 +197,7 @@ impl ReceiveState {
         if real_samples != Some(0) {
             return false;
         }
-        let allowed = audio.len().min(remaining as usize);
+        let allowed = audio.len().min(remaining as usize).min(concealment);
         let (tail, expired) = audio.split_at_mut(allowed);
         expired.fill(0.0);
         tail.iter().any(|&sample| sample != 0.0)

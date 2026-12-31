@@ -27,7 +27,7 @@ pub struct RingError;
 pub enum InboundPolicy {
     /// Decoded network PCM uses G.711 PLC and the peer playout target.
     Peer,
-    /// Phone 8–48kHz PCM retains 160ms pre-roll in this existing inbound owner.
+    /// Phone 8â€“48kHz PCM retains 160ms pre-roll in this existing inbound owner.
     Phone,
     /// EchoLink selected-talker PCM, with explicit finite-burst drainage.
     Echo,
@@ -786,6 +786,15 @@ impl PeerInput for InboundConsumer {
     }
     fn receive_audio_current(&self) -> bool {
         self.fresh()
+    }
+    fn concealment_frames(&self, output: &[f32]) -> usize {
+        match self.0.policy {
+            InboundPolicy::Peer | InboundPolicy::Phone | InboundPolicy::Echo => output
+                .iter()
+                .rposition(|&sample| sample != 0.0)
+                .map_or(0, |index| index + 1),
+            _ => 0,
+        }
     }
     fn native_real_count(&self, audible: usize) -> usize {
         if self.epoch() == 0 {

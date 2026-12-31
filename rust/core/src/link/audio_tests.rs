@@ -2199,7 +2199,7 @@ fn concealment_preserves_only_the_audible_prefix_at_the_existing_deadline() {
         while elapsed < 2880 {
             let mut block = vec![0.125; frames];
             assert!(state.should_render(1, 0, false, frames));
-            assert!(state.finish_block(Some(0), &mut block));
+            assert!(state.finish_block(Some(0), &mut block, frames));
             let allowed = frames.min(2880 - elapsed);
             assert!(block[..allowed].iter().all(|&sample| sample == 0.125));
             assert!(block[allowed..].iter().all(|&sample| sample == 0.0));
@@ -2208,8 +2208,14 @@ fn concealment_preserves_only_the_audible_prefix_at_the_existing_deadline() {
         assert!(!state.should_render(1, 0, false, frames));
     }
     let mut state = super::ReceiveState::new(48_000).unwrap();
-    assert!(!state.finish_block(None, &mut [0.125; 960]));
-    assert!(!state.finish_block(Some(0), &mut [0.0; 1920]));
+    assert!(state.rendered(Some(960), 960));
+    assert!(state.finish_block(Some(0), &mut [0.125; 1920], 1920));
+    let mut last = [0.125; 960];
+    assert!(state.finish_block(Some(0), &mut last, 173));
+    assert!(last[..173].iter().all(|&sample| sample == 0.125));
+    assert!(last[173..].iter().all(|&sample| sample == 0.0));
+    assert!(!state.finish_block(None, &mut [0.125; 960], 960));
+    assert!(!state.finish_block(Some(0), &mut [0.0; 1920], 1920));
 }
 
 #[test]
