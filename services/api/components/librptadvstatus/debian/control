@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
 Build-Depends: cargo (>= 1.88) | cargo-web (>= 1.88), debhelper-compat (= 13), pkg-config, rustc (>= 1.88) | rustc-web (>= 1.88)
 Standards-Version: 4.7.2
-Homepage: https://github.com/cpeter1207/librptadvstatus
+Homepage: https://github.com/cpeter1207/rpt_advanced/tree/main/services/api/components/librptadvstatus
 Rules-Requires-Root: no
 
 Package: librptadvstatus1

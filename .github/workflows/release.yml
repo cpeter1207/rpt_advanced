@@ -3,13 +3,14 @@ on:
   push:
     tags: ['v*']
 permissions:
+  actions: read
   contents: write
   checks: read
   pull-requests: read
   packages: write
 jobs:
   release:
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-release.yml@6a25fe3f15eafae61a7deba6fe32a102e0d826ce
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-release.yml@812055897cb7019737977d947664dfaa50ca1eff
     secrets:
       APT_INDEX_DISPATCH_TOKEN: ${{ secrets.APT_INDEX_DISPATCH_TOKEN }}
       # This source/package release intentionally does not dispatch an SD image build.

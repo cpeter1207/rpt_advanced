@@ -5,11 +5,13 @@ on:
     paths:
       - 'services/api/**'
       - '!services/api/components/**'
+      - 'services/api/components/librptadvcontrollerapi/src/contract/**'
       - '.github/workflows/api-quality.yml'
   pull_request:
     paths:
       - 'services/api/**'
       - '!services/api/components/**'
+      - 'services/api/components/librptadvcontrollerapi/src/contract/**'
       - '.github/workflows/api-quality.yml'
   workflow_dispatch:
 permissions:

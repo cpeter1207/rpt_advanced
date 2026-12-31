@@ -1,5 +1,6 @@
 [workspace]
-members = ["rust/core", "rust/json", "rust/station-ipc", "rust/api-client", "rust/product", "rust/file-adapter", "rust/speech-adapter", "rust/control-standalone-adapter", "rust/standalone", "rust/resolver-adapter", "rust/jitter-adapter", "rust/jitter-client", "rust/crosspoint-client", "rust/gpiod-adapter", "rust/hwmon-adapter", "rust/peer-support", "rust/private-phone-host", "rust/cli", "rust/third_party/turn-client-rustls"]
+members = ["rust/core", "rust/json", "rust/station-ipc", "rust/api-client", "rust/product", "rust/file-adapter", "rust/speech-adapter", "rust/control-standalone-adapter", "rust/standalone", "rust/jitter-client", "rust/crosspoint-client", "rust/gpiod-adapter", "rust/hwmon-adapter", "rust/peer-support", "rust/private-phone-host", "rust/cli", "rust/third_party/turn-client-rustls"]
+exclude = ["services"]
 resolver = "3"
 
 [workspace.package]

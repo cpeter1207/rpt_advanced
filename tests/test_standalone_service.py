@@ -5,6 +5,7 @@
 import json
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -170,11 +171,11 @@ def test_package_transition_preserves_service_ownership() -> None:
     assert "--define PAIRED_TRANSITION=@debian/paired-transition" in rules
     assert "dh_installsystemd -Xrpt-advanced.service" in rules
     assert "--no-start --no-stop-on-upgrade rpt-advanced.service" in rules
-    for phase in ("preinst", "prerm", "postinst"):
+    for phase in ("preinst", "prerm", "postinst", "postrm"):
         hook = (debian / f"rpt-advanced.{phase}").read_text()
         assert hook.count("#PAIRED_TRANSITION#") == hook.count("#DEBHELPER#") == 1
         assert (hook.index("#DEBHELPER#") < hook.index("#PAIRED_TRANSITION#")) == (
-            phase == "postinst"
+            phase in ("postinst", "postrm")
         )
 
     # As with the reboot guard, replace both service tools before running the shell.
@@ -262,7 +263,6 @@ invoke() { echo "$*" >&3; }
             "empty-error",
             "loaded-error",
             "masked-error",
-            "running",
             "crashed",
             "recovering",
             "queued",
@@ -273,7 +273,6 @@ invoke() { echo "$*" >&3; }
         ):
             observed = {"unit_under_test": unit, "state": state, "fails": True}
             assert not step("preinst", "upgrade", **observed)
-            assert not step("prerm", "upgrade", **observed)
             assert not step("prerm", "remove", **observed)
             assert not step("prerm", "deconfigure", **observed)
     assert not step("prerm", "failed-upgrade", fails=True)
@@ -281,6 +280,119 @@ invoke() { echo "$*" >&3; }
     assert not step("postinst", "abort-remove")
     assert not step("postinst", "configure", "", DPKG_ROOT="/image")
     assert step("postinst", "configure", "") == f"start {station}"
+
+
+def test_running_upgrade() -> None:
+    """Drive the dpkg handoff, keeping state across separate shell invocations."""
+    fake = r"""
+set -e
+exec 3>&1
+ctl() {
+    case "$1" in
+        show)
+            if [ -f "$4" ]; then
+                printf '%s\n' ActiveState=active MainPID=45
+            else
+                printf '%s\n' ActiveState=inactive MainPID=0
+            fi
+            printf '%s\n' LoadState=loaded ControlPID=0 Job= Result=success
+            ;;
+        start|stop)
+            action=$1; shift
+            echo "$action $*" >&3
+            [ "$action" != "$fail" ] || return 7
+            for name do
+                if [ "$action" = stop ]; then
+                    [ "$ignore_stop" = 1 ] || rm -f "$name"
+                else
+                    [ "$ignore_start" = 1 ] || : >"$name"
+                fi
+            done
+            ;;
+        *) exit 75 ;;
+    esac
+}
+invoke() { ctl "$@"; }
+"""
+    script = (ROOT / "debian/paired-transition").read_text()
+    script = script.replace("/run/systemd/system", ".")
+    script = script.replace("/run/rpt-advanced.upgrade", "./resume")
+    script = script.replace("systemctl --system", "ctl")
+    script = script.replace("deb-systemd-invoke", "invoke")
+    script = script.replace("/usr/sbin/policy-rc.d", "./policy")
+    script = script.replace("command -v systemctl", "command -v ctl")
+
+    with tempfile.TemporaryDirectory() as folder:
+
+        def phase(name, action, prior="0.1.0~alpha39-1", *, fails=False, **env):
+            result = subprocess.run(
+                [
+                    "/bin/sh",
+                    "-c",
+                    fake + script,
+                    name,
+                    action,
+                    prior,
+                    "0.1.0~alpha40-1",
+                ],
+                cwd=folder,
+                env={"PATH": "/usr/bin:/bin", "DPKG_MAINTSCRIPT_NAME": name} | env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert (result.returncode != 0) == fails, (name, action, result.stderr)
+            return result.stdout.strip()
+
+        station = "rpt-advanced.service"
+        speech = "rpt-advanced-speech.service"
+        media = "rpt-advanced-media.service"
+        for unit in station, speech, media:
+            (Path(folder) / unit).touch()
+        for old in ("0.1.0~alpha37-1", "0.1.0~alpha38-1", "0.1.0~alpha39-1"):
+            assert not phase("prerm", "failed-upgrade", old)
+        assert not phase("prerm", "failed-upgrade", "0.1.0~alpha40-1", fails=True)
+        assert not phase("prerm", "remove", fails=True)
+        assert not phase("prerm", "deconfigure", fails=True)
+        assert not phase("prerm", "upgrade")
+        all_units = f"{station} {speech} {media}"
+        assert phase("preinst", "upgrade") == f"stop {all_units}"
+        assert not phase("preinst", "upgrade")
+        assert phase("postinst", "configure") == f"start {all_units}"
+        assert not phase("postinst", "configure")
+        assert not (Path(folder) / "resume").exists()
+        (Path(folder) / station).unlink()
+        (Path(folder) / media).unlink()
+        assert phase("preinst", "upgrade", fails=True, ignore_stop="1") == (
+            f"stop {speech}\nstart {speech}"
+        )
+        assert phase("preinst", "upgrade") == f"stop {speech}"
+        assert (
+            phase("postinst", "configure", fails=True, fail="start")
+            == f"start {speech}"
+        )
+        assert (
+            phase("postinst", "configure", fails=True, ignore_start="1")
+            == f"start {speech}"
+        )
+        assert phase("postinst", "configure") == f"start {speech}"
+        assert not (Path(folder) / station).exists()
+        assert not (Path(folder) / media).exists()
+        assert not phase("preinst", "upgrade", DPKG_ROOT="/image")
+        policy = Path(folder) / "policy"
+        policy.write_text('#!/bin/sh\n[ "$2" != start ] || exit 101\n')
+        policy.chmod(0o755)
+        assert not phase("preinst", "upgrade", fails=True)
+        assert not (Path(folder) / "resume").exists()
+        policy.unlink()
+        assert phase("preinst", "upgrade") == f"stop {speech}"
+        assert phase("postinst", "abort-upgrade") == f"start {speech}"
+        assert not phase("postinst", "abort-upgrade")
+        assert phase("preinst", "upgrade") == f"stop {speech}"
+        assert phase("postrm", "abort-upgrade", fail="start") == f"start {speech}"
+        assert (Path(folder) / "resume" / speech).is_file()
+        assert phase("postrm", "abort-upgrade") == f"start {speech}"
+        assert not phase("postrm", "abort-upgrade")
 
 
 def test_debian_install_manifests_are_not_executable_scripts() -> None:
@@ -335,8 +447,17 @@ def test_standalone_package_grants_service_user_cmedia_usb_access() -> None:
 
 
 def test_standalone_check_builds_the_product_before_loading_it() -> None:
+    multiarch = subprocess.check_output(
+        ["dpkg-architecture", "-qDEB_HOST_MULTIARCH"], text=True
+    ).strip()
+    providers = [
+        Path("/usr/lib") / multiarch / f"librptadv_{name}_adapter.so.1"
+        for name in ("resolver", "jitter")
+    ]
+    # Include the staging recipes even when the native gate has already run them.
+    changed = [arg for provider in providers for arg in ("-W", str(provider))]
     plan = subprocess.check_output(
-        ["make", "--no-print-directory", "-n", "standalone-check"],
+        ["make", "--no-print-directory", "-n", *changed, "standalone-check"],
         cwd=ROOT,
         text=True,
     )
@@ -354,9 +475,9 @@ def test_standalone_check_builds_the_product_before_loading_it() -> None:
     assert managed_test is not None, "standalone tests must use the managed suite"
     test = managed_test.start()
     assert 0 <= build < stage < test, "standalone tests need the current shared product"
-    assert "control_standalone resolver jitter" in plan[build:test], (
-        "resolver and jitter must be staged before provider loading"
-    )
+    for provider in providers:
+        copy = f'install -C -m 0755 "{provider}" "build/{provider.name}"'
+        assert copy in plan[:build]
     assert "librptadv_sip_adapter.so.2" not in plan[build:test]
 
 
@@ -386,6 +507,7 @@ if __name__ == "__main__":
         test_standalone_service_runs_as_dedicated_unprivileged_user,
         test_only_confirmed_reboot_exit_queues_power_action,
         test_package_transition_preserves_service_ownership,
+        test_running_upgrade,
         test_standalone_package_ships_service_example_for_explicit_provisioning,
         test_debian_install_manifests_are_not_executable_scripts,
         test_standalone_package_does_not_depend_on_asterisk,

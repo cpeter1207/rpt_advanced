@@ -67,6 +67,14 @@ class CoverageDecisionTests(unittest.TestCase):
             path.write_text(json.dumps(value), encoding="utf-8")
             coverage(path)
 
+    def test_owned_sources_must_all_have_instrumentation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "coverage.json"
+            path.write_text(json.dumps(report(1, 1, 1)), encoding="utf-8")
+            coverage(path, {Path("/source.rs")})
+            with self.assertRaisesRegex(AssertionError, "missing API sources"):
+                coverage(path, {Path("/source.rs"), Path("/unmeasured.rs")})
+
     def test_cfg_function_generic_return_keeps_the_next_production_line_measured(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "mixed.rs"

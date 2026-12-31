@@ -1,39 +1,44 @@
 name: Required quality
 on:
   push:
-    paths-ignore:
-      - 'components/**'
-      - 'services/**'
-      - '.github/workflows/api-quality.yml'
-      - '.github/workflows/controllerapi-quality.yml'
-      - '.github/workflows/status-quality.yml'
-      - '.github/workflows/pcm-quality.yml'
-      - '.github/workflows/schedule-quality.yml'
-      - '.github/workflows/template-quality.yml'
-      - '.github/workflows/management-quality.yml'
-      - '.github/workflows/defaults-quality.yml'
-      - '.github/workflows/documentation-data-quality.yml'
-      - '.github/workflows/web-console-quality.yml'
-      - '.github/workflows/watchdog-quality.yml'
-      - '.github/workflows/library-service-release.yml'
-      - '.github/workflows/specialized-package-release.yml'
+    branches: ['**']
+    paths:
+      - '**'
+      - '!components/**'
+      - '!services/**'
+      - 'services/api/components/librptadvcontrollerapi/src/contract/**'
+      - '!.github/workflows/api-quality.yml'
+      - '!.github/workflows/controllerapi-quality.yml'
+      - '!.github/workflows/status-quality.yml'
+      - '!.github/workflows/pcm-quality.yml'
+      - '!.github/workflows/schedule-quality.yml'
+      - '!.github/workflows/template-quality.yml'
+      - '!.github/workflows/management-quality.yml'
+      - '!.github/workflows/defaults-quality.yml'
+      - '!.github/workflows/documentation-data-quality.yml'
+      - '!.github/workflows/web-console-quality.yml'
+      - '!.github/workflows/watchdog-quality.yml'
+      - '!.github/workflows/library-service-release.yml'
+      - '!.github/workflows/specialized-package-release.yml'
   pull_request:
-    paths-ignore:
-      - 'components/**'
-      - 'services/**'
-      - '.github/workflows/api-quality.yml'
-      - '.github/workflows/controllerapi-quality.yml'
-      - '.github/workflows/status-quality.yml'
-      - '.github/workflows/pcm-quality.yml'
-      - '.github/workflows/schedule-quality.yml'
-      - '.github/workflows/template-quality.yml'
-      - '.github/workflows/management-quality.yml'
-      - '.github/workflows/defaults-quality.yml'
-      - '.github/workflows/documentation-data-quality.yml'
-      - '.github/workflows/web-console-quality.yml'
-      - '.github/workflows/watchdog-quality.yml'
-      - '.github/workflows/library-service-release.yml'
-      - '.github/workflows/specialized-package-release.yml'
+    paths:
+      - '**'
+      - '!components/**'
+      - '!services/**'
+      - 'services/api/components/librptadvcontrollerapi/src/contract/**'
+      - '!.github/workflows/api-quality.yml'
+      - '!.github/workflows/controllerapi-quality.yml'
+      - '!.github/workflows/status-quality.yml'
+      - '!.github/workflows/pcm-quality.yml'
+      - '!.github/workflows/schedule-quality.yml'
+      - '!.github/workflows/template-quality.yml'
+      - '!.github/workflows/management-quality.yml'
+      - '!.github/workflows/defaults-quality.yml'
+      - '!.github/workflows/documentation-data-quality.yml'
+      - '!.github/workflows/web-console-quality.yml'
+      - '!.github/workflows/watchdog-quality.yml'
+      - '!.github/workflows/library-service-release.yml'
+      - '!.github/workflows/specialized-package-release.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -43,4 +48,4 @@ jobs:
     uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-preflight.yml@6a25fe3f15eafae61a7deba6fe32a102e0d826ce
   quality:
     if: github.event_name != 'push'
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-product-quality.yml@6a25fe3f15eafae61a7deba6fe32a102e0d826ce
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/controller-product-quality.yml@812055897cb7019737977d947664dfaa50ca1eff

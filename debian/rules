@@ -8,7 +8,7 @@ PRIVATE_LIB_DIRS := $(CURDIR)/debian/librptadv-jitter-adapter1/usr/lib/$(DEB_HOS
 	dh $@
 
 override_dh_installsystemd:
-	# Keep the account and Dex hooks. The maintenance owner restores station state.
+	# Keep the account and Dex hooks. The paired hooks restore the prior running units.
 	dh_installsystemd -Xrpt-advanced.service
 	dh_installsystemd -prpt-advanced --no-start --no-stop-on-upgrade rpt-advanced.service
 
@@ -36,6 +36,10 @@ override_dh_strip:
 
 override_dh_shlibdeps:
 	dh_shlibdeps -l$(PRIVATE_LIB_DIRS):$(CURDIR)/debian/librptadv-speech-adapter2/usr/lib/$(DEB_HOST_MULTIARCH)/rpt_advanced/sherpa/sherpa-runtime
+
+# This is the vendored upstream manifest, tracked by the scheduler component.
+override_dh_clean:
+	dh_clean -Xcomponents/librptadvschedule/third_party/hron/Cargo.toml.orig
 
 override_dh_auto_clean:
 	$(MAKE) clean

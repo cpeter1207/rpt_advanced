@@ -13,7 +13,7 @@ fn main() {
             ))
             .allowlist_type("rptadv_iax2_.*")
             .allowlist_var("RPTADV_IAX2_SERVICE_ONLY")
-            .header("../jitter-adapter/include/rptadv_jitter_adapter.h")
+            .header("/usr/include/rptadv-system-jitter/rptadv_jitter_adapter.h")
     } else {
         builder
     };

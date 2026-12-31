@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "GPL-2.0-or-later"
 description = "Lock-free rate-adjusting canonical-F32 PCM ring for rpt_advanced"
-repository = "https://github.com/cpeter1207/rate_adjusting_pcm_ring"
+repository = "https://github.com/cpeter1207/rpt_advanced"
 publish = false
 
 [lib]

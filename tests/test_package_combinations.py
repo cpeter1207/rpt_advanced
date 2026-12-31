@@ -2,6 +2,7 @@
 """Check Standalone dependencies, ownership and upgrade safety."""
 
 import os
+import re
 import subprocess
 from email import message_from_string
 from pathlib import Path
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def package_stanzas() -> dict[str, str]:
-    paragraphs = (ROOT / "debian/control").read_text().split("\n\n")
+    paragraphs = re.split(r"\n{2,}", (ROOT / "debian/control").read_text())
     return {
         paragraph.splitlines()[0].removeprefix("Package: "): paragraph
         for paragraph in paragraphs
@@ -333,7 +334,10 @@ def test_standalone_requires_the_shared_v1_english_pack() -> None:
 def test_jitter_runtime_and_development_manifests() -> None:
     stanzas = package_stanzas()
     runtime = stanzas["librptadv-jitter-adapter1"]
-    assert "${shlibs:depends}" in depends(runtime)
+    assert "librptadv-system-jitter1 (>= 0.1.1)" in depends(runtime)
+    assert "librptadv-system-jitter-dev" in depends(
+        stanzas["librptadv-jitter-adapter-dev"]
+    )
     assert "librptadv-jitter-adapter1 (= ${binary:version})" in depends(
         stanzas["librptadv-jitter-adapter-dev"]
     )
@@ -353,6 +357,12 @@ def test_jitter_runtime_and_development_manifests() -> None:
 
 def test_resolver_runtime_and_development_manifests() -> None:
     stanzas = package_stanzas()
+    assert "librptadv-system-resolver1 (>= 0.1.0)" in depends(
+        stanzas["librptadv-resolver-adapter1"]
+    )
+    assert "librptadv-system-resolver-dev" in depends(
+        stanzas["librptadv-resolver-adapter-dev"]
+    )
     assert "librptadv-resolver-adapter1 (= ${binary:version})" in depends(
         stanzas["librptadv-resolver-adapter-dev"]
     )
