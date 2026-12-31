@@ -132,13 +132,16 @@ test: all
 	$(MAKE) $(C_INTEGRATION_BINARY)
 	LD_LIBRARY_PATH="$(CURDIR)/build:$(SAMPLERATE_ADAPTER_LIBDIR):$$LD_LIBRARY_PATH" ./$(C_INTEGRATION_BINARY)
 
-$(C_INTEGRATION_BINARY): $(C_INTEGRATION_SOURCE) $(C_ALLOCATION_GUARD) $(HEADER) $(LIBRARY_LINK) | build
-	$(CC) $(C_WARNINGS) -Iinclude $(C_INTEGRATION_SOURCE) $(C_ALLOCATION_GUARD) -Lbuild -L$(SAMPLERATE_ADAPTER_LIBDIR) \
+build/%.o: tests/%.c $(HEADER) | build
+	$(CC) $(C_WARNINGS) -Iinclude -c $< -o $@
+
+$(C_INTEGRATION_BINARY): build/plc_integration.o build/allocation_guard.o $(LIBRARY_LINK) | build
+	$(CC) build/plc_integration.o build/allocation_guard.o -Lbuild -L$(SAMPLERATE_ADAPTER_LIBDIR) \
 		-l$(CRATE) -Wl,-rpath,'$$ORIGIN' \
 		-Wl,-rpath-link,$(SAMPLERATE_ADAPTER_LIBDIR) -o $@
 
-$(C_SMOKE_BINARY): $(C_SMOKE_SOURCE) $(HEADER) $(LIBRARY_LINK) | build
-	$(CC) $(C_WARNINGS) -Iinclude $< -Lbuild -L$(SAMPLERATE_ADAPTER_LIBDIR) \
+$(C_SMOKE_BINARY): build/descriptor_smoke.o $(LIBRARY_LINK) | build
+	$(CC) $< -Lbuild -L$(SAMPLERATE_ADAPTER_LIBDIR) \
 		-l$(CRATE) -Wl,-rpath,'$$ORIGIN' \
 		-Wl,-rpath-link,$(SAMPLERATE_ADAPTER_LIBDIR) -o $@
 

@@ -25,7 +25,7 @@ jobs:
     with:
       workflow: pcm-quality.yml
   quality:
-    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-quality.yml@5feeb98729a5c1a144741e5f9aa20e888ff102d2
+    uses: cpeter1207/rptadv-shared-library-workflows/.github/workflows/pcm-quality.yml@9f3a9a3d097a910f2cad76ee5bb734198d62910e
     with:
       reuse-debian-library: true
       source-directory: components/rate_adjusting_pcm_ring
