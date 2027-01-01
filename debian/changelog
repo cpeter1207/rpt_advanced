@@ -1,6 +1,6 @@
 rpt-advanced (0.1.0~alpha47-1) unstable; urgency=medium
 
-  * Recognize and save shared voice and signaling on DAC B during radio setup.
+  * Recognize and save shared voice and signaling on Output B during radio setup.
 
  -- Codex <codex@users.noreply.github.com>  Fri, 01 Jan 2027 15:01:44 +0000
 

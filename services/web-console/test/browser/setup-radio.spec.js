@@ -1140,7 +1140,7 @@ test('commissioning toggles the reference, updates gain while keyed, and gives s
   });
   await dialog.getByRole('button', { name: 'Test interface', exact: true }).click();
   const transmit = dialog.getByRole('button', { name: 'Test transmit', exact: true });
-  const gain = dialog.getByRole('slider', { name: 'Interface output gain (A)', exact: true });
+  const gain = dialog.getByRole('slider', { name: 'Output A gain', exact: true });
   await expect(transmit).toHaveAttribute('aria-pressed', 'false');
   await expect(dialog.getByRole('button', { name: 'Test push-to-talk', exact: true })).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: 'Stop test', exact: true })).toHaveCount(0);
@@ -1242,15 +1242,31 @@ for (const [name, unsupported, measure] of [['hardware carrier', 'dsp_squelch', 
   });
 }
 
-test('commissioning stages separate tone wiring and tests the other voice DAC', async ({ page }) => {
+test('commissioning sends shared voice and signaling to Output B before a reference test', async ({ page }) => {
+  const { dialog, writes } = await installCommissioning(page, { settings: { tx_a_gain: 425, tx_b_gain: 540 } });
+  await dialog.getByRole('button', { name: 'Test interface', exact: true }).click();
+  const wiring = dialog.getByRole('combobox', { name: 'Transmit audio wiring', exact: true });
+  await expect(wiring).toHaveValue('shared');
+  await wiring.selectOption({ label: 'Shared voice and signaling on Output B' });
+  await expect(dialog.getByRole('slider', { name: /^Output B gain/ })).toHaveValue('540');
+  await expect(dialog.getByRole('slider', { name: /^Output A gain/ })).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Test transmit', exact: true }).click();
+  await expect.poll(() => writes.some(({ body }) => body?.signal === 'reference')).toBe(true);
+  const staged = writes.findIndex(({ body }) => body?.settings?.tone_output === 'shared_b');
+  expect(staged).toBeGreaterThan(-1);
+  expect(writes.findIndex(({ body }) => body?.signal === 'reference')).toBeGreaterThan(staged);
+  await expect(wiring).toHaveValue('shared_b');
+});
+
+test('commissioning stages separate tone wiring and tests the other voice output', async ({ page }) => {
   const { dialog, writes } = await installCommissioning(page);
   await dialog.getByRole('button', { name: 'Test interface', exact: true }).click();
   const wiring = dialog.getByRole('combobox', { name: 'Transmit audio wiring', exact: true });
   await expect(wiring).toHaveValue('shared');
-  await expect(dialog.getByText(/adjust Interface output gain until a service monitor reads 3 kHz deviation/)).toBeVisible();
+  await expect(dialog.getByText(/adjust the selected output gain until a service monitor reads 3 kHz deviation/)).toBeVisible();
   await wiring.selectOption('a');
-  await expect(dialog.getByRole('slider', { name: /^Interface output gain \(B\)/ })).toBeVisible();
-  await expect(dialog.getByRole('slider', { name: /^Interface output gain \(A\)/ })).toHaveCount(0);
+  await expect(dialog.getByRole('slider', { name: /^Output B gain/ })).toBeVisible();
+  await expect(dialog.getByRole('slider', { name: /^Output A gain/ })).toHaveCount(0);
   await dialog.getByRole('button', { name: 'Test transmit', exact: true }).click();
   await expect.poll(() => writes.some(({ body }) => body?.signal === 'reference')).toBe(true);
   expect(writes.findIndex(({ body }) => body?.settings?.tone_output === 'a')).toBeGreaterThan(-1);
@@ -1309,8 +1325,8 @@ test('commissioning calibrates independent CTCSS and recovers the exact saved po
   await dialog.getByRole('button', { name: 'Test interface', exact: true }).click();
   await expect(dialog.getByLabel('Apply receive de-emphasis')).toBeChecked();
   await dialog.getByRole('combobox', { name: 'Transmit audio wiring', exact: true }).selectOption('b');
-  await expect(dialog.getByRole('slider', { name: /^Interface output gain \(A\)/ })).toBeVisible();
-  await expect(dialog.getByRole('slider', { name: /^Interface output gain \(B\)/ })).toHaveCount(0);
+  await expect(dialog.getByRole('slider', { name: /^Output A gain/ })).toBeVisible();
+  await expect(dialog.getByRole('slider', { name: /^Output B gain/ })).toHaveCount(0);
   await next.click();
   const squelch = dialog.getByRole('combobox', { name: 'Squelch type', exact: true });
   await expect(squelch.getByRole('option')).toHaveText(['Carrier', 'CTCSS', 'DCS']);
@@ -1356,8 +1372,8 @@ test('commissioning calibrates independent CTCSS and recovers the exact saved po
   await expect(ctcssGuidance).toContainText('3.0 kHz reference plus 0.6 kHz CTCSS');
   await expect(ctcssGuidance).toContainText('reliably decodes CTCSS over several key-ups');
   await expect(dialog.getByRole('slider', { name: /^Encoder output level/ })).toHaveValue('-24.5');
-  await expect(dialog.getByRole('slider', { name: /^Interface output gain \(B\)/ })).toBeVisible();
-  await expect(dialog.getByRole('slider', { name: /^Interface output gain \(A\)/ })).toHaveCount(0);
+  await expect(dialog.getByRole('slider', { name: /^Output B gain/ })).toBeVisible();
+  await expect(dialog.getByRole('slider', { name: /^Output A gain/ })).toHaveCount(0);
   await expect(dialog.getByRole('spinbutton')).toHaveCount(0);
   await expect(dialog.getByRole('button', { name: 'Apply levels', exact: true })).toHaveCount(0);
   const signaling = dialog.getByRole('button', { name: 'Test transmit signaling', exact: true });
@@ -1395,31 +1411,34 @@ test('commissioning calibrates independent CTCSS and recovers the exact saved po
   expect(writes.some(({ body }) => body?.settings?.tx_signaling_level_dbfs != null)).toBe(false);
 });
 
-test('commissioning preserves the controller-provided CTCSS level while explaining the shared preview limit', async ({ page }) => {
-  const { dialog, writes } = await installCommissioning(page, { settings: { tx_signaling_level_dbfs: -2 } });
-  const next = dialog.getByRole('button', { name: 'Next', exact: true });
-  await dialog.getByRole('button', { name: 'Test interface', exact: true }).click();
-  await next.click();
-  await dialog.getByRole('combobox', { name: 'Squelch type', exact: true }).selectOption('ctcss');
-  const transmit = dialog.getByRole('group', { name: 'Transmit signaling', exact: true });
-  await transmit.getByRole('checkbox', { name: 'Send signaling on transmit' }).check();
-  await transmit.getByRole('combobox', { name: 'CTCSS frequency (Hz)', exact: true }).selectOption('100');
-  await next.click();
-  await next.click();
-  await next.click();
-  await expect(dialog.getByRole('heading', { name: 'Set transmit signaling level' })).toBeFocused();
-  const encoder = dialog.getByRole('slider', { name: /^Encoder output level/ });
-  const limit = dialog.getByRole('status').filter({ hasText: 'limits the CTCSS tone to −3.1 dBFS' });
-  const signaling = dialog.getByRole('button', { name: 'Test transmit signaling', exact: true });
-  await expect(encoder).toHaveValue('-2');
-  await expect(limit).toHaveCount(0);
-  await signaling.click();
-  await expect(limit).toBeVisible();
-  await expect(encoder).toHaveValue('-2');
-  await signaling.click();
-  await expect(limit).toHaveCount(0);
-  expect(writes.some(({ body }) => body?.settings?.tx_signaling_level_dbfs != null)).toBe(false);
-});
+for (const output of ['shared', 'shared_b']) {
+  test('commissioning preserves CTCSS level and explains the preview limit on ' + output, async ({ page }) => {
+    const { dialog, writes } = await installCommissioning(page, { settings: { tone_output: output, tx_signaling_level_dbfs: -2 } });
+    const next = dialog.getByRole('button', { name: 'Next', exact: true });
+    await dialog.getByRole('button', { name: 'Test interface', exact: true }).click();
+    await next.click();
+    await dialog.getByRole('combobox', { name: 'Squelch type', exact: true }).selectOption('ctcss');
+    const transmit = dialog.getByRole('group', { name: 'Transmit signaling', exact: true });
+    await transmit.getByRole('checkbox', { name: 'Send signaling on transmit' }).check();
+    await transmit.getByRole('combobox', { name: 'CTCSS frequency (Hz)', exact: true }).selectOption('100');
+    await next.click();
+    await next.click();
+    await next.click();
+    await expect(dialog.getByRole('heading', { name: 'Set transmit signaling level' })).toBeFocused();
+    const encoder = dialog.getByRole('slider', { name: /^Encoder output level/ });
+    await expect(dialog.getByRole('slider', { name: /^Output [AB] gain/ })).toHaveCount(0);
+    const limit = dialog.getByRole('status').filter({ hasText: 'limits the CTCSS tone to −3.1 dBFS' });
+    const signaling = dialog.getByRole('button', { name: 'Test transmit signaling', exact: true });
+    await expect(encoder).toHaveValue('-2');
+    await expect(limit).toHaveCount(0);
+    await signaling.click();
+    await expect(limit).toBeVisible();
+    await expect(encoder).toHaveValue('-2');
+    await signaling.click();
+    await expect(limit).toHaveCount(0);
+    expect(writes.some(({ body }) => body?.settings?.tx_signaling_level_dbfs != null)).toBe(false);
+  });
+}
 
 test('commissioning stays on the current screen until physical PTT is released', async ({ page }) => {
   let held = true;
@@ -2079,7 +2098,7 @@ test('commissioning tests transmit-only DCS from the keyboard with live signalin
   await expect(dialog.getByText(/configured tone or code with program audio muted/)).toBeVisible();
   await expect(dialog.getByText(/combined peak deviation/)).toHaveCount(0);
   await expect(encoder).toHaveValue('-20');
-  const splitGain = dialog.getByRole('slider', { name: /^Interface output gain \(A\)/ });
+  const splitGain = dialog.getByRole('slider', { name: /^Output A gain/ });
   const firstTestWrite = writes.length;
   const relevantWrites = () => writes.slice(firstTestWrite);
   await expect(dialog.getByRole('button', { name: 'Stop test', exact: true })).toHaveCount(0);
