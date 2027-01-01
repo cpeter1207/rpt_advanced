@@ -1818,6 +1818,9 @@ test('commissioning offers full-keypad verification with the complete DTMF promp
   const keypadCheck = dialog.getByRole('button', { name: 'Verify full keypad', exact: true });
   await keypadCheck.click();
   await expect(dialog.getByRole('status').filter({ hasText: 'Send every key on the keypad with a pause between keys.' })).toBeVisible();
+  keypad = { state: 'needs_verification', prompt: null, received: ['1', '2'] };
+  await expect(dialog.getByText(/Decoded keys.*1 2/)).toBeVisible();
+  await expect(dialog.getByText(/did not verify all four tones/)).toHaveCount(0);
   keypad = { state: 'passed', prompt: null, received: ['1', '2', '3', 'A', '4', '5', '6', 'B', '7', '8', '9', 'C', '*', '0', '#', 'D'] };
   await expect(keypadCheck).toBeDisabled();
   await expect(dialog.getByText(/Decoded keys.*7 8 9 C \* 0 # D/)).toBeVisible();
