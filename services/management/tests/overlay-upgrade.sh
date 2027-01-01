@@ -5,7 +5,7 @@ set -eu
 postinst=$1
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-export DPKG_ROOT=$work/card
+export DPKG_ROOT="$work/card"
 mkdir -p "$DPKG_ROOT"/etc/apt/sources.list.d "$DPKG_ROOT"/etc/ssh "$DPKG_ROOT"/var/lib/dpkg \
     "$DPKG_ROOT"/usr/local/share/doc/rpt-advanced-image "$DPKG_ROOT"/usr/local/libexec/rpt-advanced-image
 touch "$DPKG_ROOT/usr/local/libexec/rpt-advanced-image/provision.py"
