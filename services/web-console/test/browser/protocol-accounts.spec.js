@@ -299,7 +299,7 @@ test('site Settings omits port accounts when multiple ports are available', asyn
   });
   await page.goto('/');
   await expect(page.getByRole('group', { name: 'Hilltop', exact: true })).toBeVisible();
-  await openNavigationPage(page, 'Settings');
+  await openNavigationPage(page, 'Controller Settings');
   const categories = page.getByRole('navigation', { name: 'Settings categories' });
   await expect(categories.getByRole('heading', { name: 'Station', exact: true })).toBeVisible();
   await expect(categories.getByRole('heading', { name: 'Links and Phone Patch', exact: true })).toHaveCount(0);
@@ -316,7 +316,7 @@ test('keyboard navigation reaches compact site Settings without exposing port ac
   await page.setViewportSize({ width: 360, height: 720 });
   await page.goto('/');
   const nav = page.getByRole('banner').getByRole('navigation');
-  const settings = nav.getByRole('button', { name: 'Settings', exact: true });
+  const settings = nav.getByRole('button', { name: 'Controller Settings', exact: true });
   await settings.press('Enter');
   const categories = page.getByRole('navigation', { name: 'Settings categories' });
   await expect(categories.getByRole('heading', { name: 'Station', exact: true })).toBeVisible();

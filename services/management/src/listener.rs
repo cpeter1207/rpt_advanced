@@ -37,7 +37,9 @@ const POLICY_READ: Duration = Duration::from_secs(30);
 static PACKAGE_SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn read_budget(call: &Call) -> Duration {
-    if matches!(call, Call::Packages) {
+    if matches!(call, Call::Network { .. }) {
+        Duration::from_secs(45)
+    } else if matches!(call, Call::Packages) {
         POLICY_READ
     } else {
         DEFAULT_IO

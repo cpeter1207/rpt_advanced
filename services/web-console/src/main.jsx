@@ -261,7 +261,8 @@ function Console() {
     }
   }, [view, scope, visibleScope, requestedTask, resolvedTask, route.part, activePart]);
   const configuring = view === "configuration";
-  const siteWorkspaceView = ["preferences", "accounts", "roles", "user-groups"].includes(view);
+  const securityPage = ["accounts", "roles", "user-groups"].includes(view);
+  const siteWorkspaceView = view === "preferences" || securityPage;
   const messagesPage = !signedOut && view === "voice-messaging";
   const managementPage = !signedOut && view === "management";
   const helpPage = !signedOut && view === "help";
@@ -450,11 +451,12 @@ function Console() {
   const linkSection = workspaceSections.find(({ family }) => family === "accounts");
   const siteCodecSettings = linkSection?.choices.find(({ key }) => key === "allstarlink-codecs");
   const siteLinks = siteCodecSettings ? { ...linkSection, choices: [siteCodecSettings] } : null;
-  const siteSections = workspaceScope === "site" ? [
+  const siteSections = securityPage ? [
+    { family: "security", title: t("config-workspace-security"), choices: accessViews.map(item => siteChoice(item)) },
+  ] : workspaceScope === "site" ? [
     { family: "application", title: t("config-workspace-application"), choices: [siteChoice("preferences", [
       "radio-change-shortcut", "radio-toggle-ptt", "radio-device-input", "radio-device-output", "radio-volume", "radio-transmit-volume",
     ])] },
-    ...(accessViews.length ? [{ family: "security", title: t("config-workspace-security"), choices: accessViews.map(view => siteChoice(view)) }] : []),
     ...workspaceSections.filter(({ family }) => ["general", "automation", "equipment"].includes(family))
       .map(section => section.family === "general"
         ? { ...section, choices: section.choices.filter(choice => choice.key === "metadata") } : section),
@@ -494,8 +496,8 @@ function Console() {
         {home ? <h1 className="site-name" tabIndex={-1} ref={heading}><bdi>{siteName ?? pageTitle}</bdi></h1>
           : siteName && <p className="site-name"><bdi>{siteName}</bdi></p>}
         <SectionNavigation key={visibleScope} home={home} t={t} view={view} scope={visibleScope}
-          sessionAction={sessionAction} hasManagement={Boolean(management)} busy={!signedOut && discovery === "loading"}
-          settingsActive={siteWorkspaceView || configuring && scope === "site"} hasVoice={hasVoice} messageUnreadCount={unreadMessages.count} move={choosePage} />
+          sessionAction={sessionAction} hasManagement={Boolean(management || accessViews.length)} managementTarget={management ? "management" : accessViews[0]} busy={!signedOut && discovery === "loading"}
+          settingsActive={view === "preferences" || configuring && scope === "site"} hasVoice={hasVoice} messageUnreadCount={unreadMessages.count} move={choosePage} />
       </div>
     </header>
     <main className="console-frame console-main" id="main-content" tabIndex={-1}>
@@ -512,6 +514,7 @@ function Console() {
         <Help t={t} back={() => move({ view: "overview", scope: "site" })} />
       </Suspense> : managementPage ? management ? <Suspense fallback={<p>{t("management-loading")}</p>}>
         <Management back={() => move({ view: "overview", scope: "site" })} api={api} entry={management} t={t} locale={statusLocale}
+          accessViews={accessViews} selectAccess={name => move({ view: name, scope: "site" }, false, { fromSecurity: true })}
           receipt={receipt} setReceipt={setReceipt} onDenied={denyManagement} />
       </Suspense> : management === undefined ? <p>{t("management-loading")}</p> :
         <div>
@@ -549,7 +552,7 @@ function Console() {
                 t={t} label={label} ports={resources.ports} returnControl={portAction?.fromSettings ? null : returnControl}
                 hasPrevious={history.state?.fromPorts}
                 addPort={canAddPort ? addSettingsPort : undefined}
-                back={() => history.state?.fromPorts ? history.back() : move({ view: "overview", scope: "site" })}
+                back={() => history.state?.fromPorts || history.state?.fromSecurity ? history.back() : move({ view: "overview", scope: "site" })}
                 select={({ task, part, scope: targetScope = workspaceScope, view: targetView = "configuration" }, control) => {
                   if (view === targetView && (siteWorkspaceView || settings?.scope === targetScope &&
                       settings?.task === task && settings?.part === part)) {

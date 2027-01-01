@@ -289,3 +289,99 @@ fn log_inventory_bypasses_job_admission() {
     .unwrap();
     assert!(result["entries"].is_array());
 }
+
+#[test]
+fn service_inventory_and_actions_use_the_same_authenticated_worker() {
+    use crate::api::{Identity, Ledger, Request, Services};
+
+    struct Host(std::path::PathBuf);
+    impl Services for Host {
+        fn authorize(&self, user: &Identity) -> Result<Uuid> {
+            if user.principal == "operator" {
+                return Ok(Uuid::nil());
+            }
+            Err("forbidden")
+        }
+
+        fn query(&self, call: Call) -> Result<Value> {
+            let mut response = Value::Null;
+            handle(&self.0, call, |body| response = body.clone(), execute)?;
+            Ok(response)
+        }
+    }
+
+    let host = Host(system::services::tests::fixture());
+    let mut ledger = Ledger::new();
+    let request = Request::get("services/");
+    let mut user = Identity {
+        issuer: "https://example.invalid".into(),
+        subject: "user".into(),
+        principal: "guest".into(),
+    };
+    assert_eq!(
+        ledger.handle(&host, &user, &request, 0).unwrap_err(),
+        "forbidden"
+    );
+    user.principal = "operator".into();
+    let inventory = ledger.handle(&host, &user, &request, 0).unwrap();
+    assert_eq!(inventory.body["items"][3]["unit"], "nginx.service");
+    let boot = ledger
+        .handle(&host, &user, &Request::get("operations/"), 0)
+        .unwrap()
+        .body["boot_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let target = format!("operations/{boot}/{}/", Uuid::new_v4());
+    let restart = |unit: &str| Request {
+        method: "PUT".into(),
+        path: target.clone(),
+        body: json!({"configuration":{"submitted":true,"action":{"action":"service","unit":unit,"operation":"restart"}}}),
+        create: true,
+        etag: None,
+    };
+    assert_eq!(
+        ledger
+            .handle(&host, &user, &restart("*.service"), 1)
+            .unwrap_err(),
+        "invalid"
+    );
+    assert_eq!(
+        ledger
+            .handle(&host, &user, &restart("nginx.service"), 1)
+            .unwrap()
+            .status,
+        202
+    );
+    ledger.dispatch(&host).unwrap();
+    ledger.dispatch(&host).unwrap();
+    let job = ledger
+        .handle(&host, &user, &Request::get(&target), 2)
+        .unwrap();
+    assert_eq!(job.body["receipt"]["state"], "succeeded");
+    assert_eq!(job.body["receipt"]["result"]["unit"], "nginx.service");
+    assert_eq!(job.body["receipt"]["result"]["operation"], "restart");
+}
+
+#[test]
+fn host_settings_worker_dispatches_only_to_fixture_tools() {
+    system::clock::tests::fixture();
+    system::network::tests::mock();
+    let mut answer = Value::Null;
+    for query in [
+        Call::Clock,
+        Call::Network {
+            request: Value::Null,
+        },
+    ] {
+        handle(Path::new("/"), query, |row| answer = row.clone(), execute).unwrap();
+    }
+    assert!(answer["devices"].is_array());
+    let edit = Action::ConfigureClock {
+        timezone: "Etc/UTC".to_owned(),
+        pool: "".to_owned(),
+        ntp: true,
+        local_time: None,
+    };
+    execute(Uuid::new_v4(), &Task::Manual(edit)).unwrap();
+}

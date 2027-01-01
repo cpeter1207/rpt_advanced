@@ -13,6 +13,10 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod clock;
+pub(crate) mod network;
+pub(crate) mod services;
+pub(crate) use clock::{clock_status, configure_clock, validate_clock};
 mod packages;
 mod probe;
 mod recovery;

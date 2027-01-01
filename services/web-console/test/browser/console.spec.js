@@ -37,7 +37,7 @@ test("station header follows window resize when browser viewport and locale deta
   await expect(header).not.toHaveAttribute("data-sticky", "");
 
   // Moving focus twice in one frame must not scroll the reader back to Settings.
-  const settings = header.getByRole("button", { name: "Settings", exact: true });
+  const settings = header.getByRole("button", { name: "Controller Settings", exact: true });
   await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   await expect(settings).not.toBeInViewport();
   await settings.evaluate(async button => {
@@ -84,7 +84,7 @@ test("mobile Home has an idle footer and Connect keeps the site route", async ({
   await expect(home).toBeVisible();
   expect(new URL(page.url()).search).toBe("");
 
-  await expect(header.getByRole("button", { name: "Settings", exact: true })).toBeVisible();
+  await expect(header.getByRole("button", { name: "Controller Settings", exact: true })).toBeVisible();
   await expect(header.getByRole("button", { name: /^(Home|Overview|Diagnostics)$/ })).toHaveCount(0);
 
   await openPortTask(page, name, "Station", "General Settings");
@@ -173,7 +173,7 @@ test("site and port Settings open distinct scopes", async ({ page }) => {
   await expect(nav.getByRole("button", { name: /^(Station|Radio|Links and Phone Patch|Overview)$/ })).toHaveCount(0);
   await expect(page.getByRole("main").getByRole("button", { name: "Station", exact: true })).toHaveCount(0);
 
-  await openNavigationPage(page, "Settings", "General Settings");
+  await openNavigationPage(page, "Controller Settings", "General Settings");
   await expect(page).toHaveTitle("General Settings | River County Radio");
   await openPortConfiguration(page);
   await expect(page).toHaveTitle("General Settings | 2 m repeater | River County Radio");
@@ -207,7 +207,7 @@ test("the shared header announces the site name without a scope selector", async
   }
 });
 
-test("Settings contains Application Settings and conditionally exposes Users and API Keys", async ({ page }) => {
+test("Controller Settings excludes access controls and System Settings exposes authorized user accounts", async ({ page }) => {
   let allowAccounts = false;
   await page.route("**/api/v1/", route => allowAccounts ? route.fulfill({ json: { _links: {
     "rpt:site": { href: "/api/v1/configuration/site/" },
@@ -217,7 +217,7 @@ test("Settings contains Application Settings and conditionally exposes Users and
   await page.route(/\/api\/v1\/access\/(users|api-keys)\/$/, route => route.fulfill({ json: { _links: { item: [] } } }));
   await page.setViewportSize({ width: 320, height: 800 });
   await page.goto("/");
-  await openNavigationPage(page, "Settings");
+  await openNavigationPage(page, "Controller Settings");
   const side = page.getByRole("navigation", { name: "Settings categories", exact: true });
   await expect(page.getByRole("heading", { name: "Application Settings", level: 1 })).toBeFocused();
   await expect(page).toHaveURL(/view=preferences$/);
@@ -226,7 +226,7 @@ test("Settings contains Application Settings and conditionally exposes Users and
 
   allowAccounts = true;
   await page.goto("/");
-  await openNavigationPage(page, "Settings", "Users and API Keys");
+  await openNavigationPage(page, "System Settings", "Users and API Keys");
   await expect(page.getByRole("heading", { name: "Users and API Keys", level: 1 })).toBeFocused();
   await expect(page).toHaveURL(/view=accounts$/);
   await expect(side).toHaveCount(0);
@@ -337,7 +337,7 @@ test("compact authorization recovery focuses the Station bar Sign in button", as
   await page.keyboard.press("Shift+Tab");
   await expect(station.getByRole("button", { name: "Help", exact: true })).toBeFocused();
   await page.keyboard.press("Shift+Tab");
-  await expect(station.getByRole("button", { name: "Settings", exact: true })).toBeFocused();
+  await expect(station.getByRole("button", { name: "Controller Settings", exact: true })).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(station.getByRole("button", { name: "Help", exact: true })).toBeFocused();
   await page.keyboard.press("Tab");
@@ -349,7 +349,7 @@ test("signed-out Settings activation focuses the current heading without adding 
   await page.goto("/?view=preferences");
   const station = page.getByRole("banner");
   await expect(station.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
-  const settings = station.getByRole("button", { name: "Settings", exact: true });
+  const settings = station.getByRole("button", { name: "Controller Settings", exact: true });
   await expect(settings).toHaveAttribute("aria-current", "page");
   const historyLength = await page.evaluate(() => history.length);
   const currentUrl = page.url();
@@ -364,8 +364,9 @@ test("signed-out Settings activation can move from Accounts to Application Setti
   await page.goto("/?view=accounts");
   const station = page.getByRole("banner");
   await expect(station.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
-  const settings = station.getByRole("button", { name: "Settings", exact: true });
-  await expect(settings).toHaveAttribute("aria-current", "page");
+  const settings = station.getByRole("button", { name: "Controller Settings", exact: true });
+  await expect(station.getByRole("button", { name: "System Settings", exact: true })).toHaveCount(0);
+  await expect(settings).not.toHaveAttribute("aria-current", "page");
   await settings.press("Enter");
   await expect(page).toHaveURL(/\?view=preferences$/);
   await expect(page.getByRole("main").getByRole("heading", { name: "Application Settings", exact: true })).toBeFocused();
@@ -478,7 +479,7 @@ test("enlarged text reflows with visible and reachable navigation", async ({ pag
   await expect(skip).toBeFocused();
   await page.keyboard.press("Tab");
   const stationActions = page.getByRole("banner").getByRole("navigation").getByRole("button");
-  await expect(stationActions).toHaveText(["Settings", "Help", "Sign out"]);
+  await expect(stationActions).toHaveText(["Controller Settings", "Help", "Sign out"]);
   await expect(stationActions.first()).toBeFocused();
   const style = await stationActions.first().evaluate((element) => {
     const { outlineColor, outlineWidth } = getComputedStyle(element);
@@ -621,7 +622,7 @@ test("right-to-left reflow keeps a long skip control fully visible with enlarged
   const skip = page.locator(".skip-control");
   await skip.evaluate((link) => { link.textContent = "انتقالإلىالمحتوىالرئيسي".repeat(3); });
   const stationActions = page.getByRole("banner").getByRole("navigation").getByRole("button");
-  await expect(stationActions).toHaveText(["Settings", "Help", "Sign out"]);
+  await expect(stationActions).toHaveText(["Controller Settings", "Help", "Sign out"]);
 
   for (const viewport of [{ width: 320, height: 640 }, { width: 640, height: 320 }]) {
     await page.setViewportSize(viewport);
@@ -665,7 +666,7 @@ test.describe("mixed-script controller names", () => {
     const html = page.locator("html");
     const header = page.getByRole("banner");
     const site = header.getByText(siteName, { exact: true });
-    const settings = header.getByRole("button", { name: "Settings", exact: true });
+    const settings = header.getByRole("button", { name: "Controller Settings", exact: true });
     await expect(site).toHaveCSS("direction", "rtl");
     await expect(html).toHaveAttribute("lang", "en-US");
     await expect(html).toHaveAttribute("dir", "ltr");
@@ -711,7 +712,7 @@ test("forced colors keep the focused station controls distinguishable", async ({
   await expect(page.getByText("River County Radio")).toBeVisible();
   test.skip(!(await page.evaluate(() => matchMedia("(forced-colors: active)").matches)),
     "This browser does not emulate forced colors");
-  const menu = page.getByRole("button", { name: "Settings", exact: true });
+  const menu = page.getByRole("button", { name: "Controller Settings", exact: true });
   await menu.focus();
   await expect(menu).toBeInViewport({ ratio: 1 });
   const outline = await menu.evaluate((element) => {

@@ -59,7 +59,7 @@ async function checkSettingsSearch(page, singlePort) {
   });
   await page.setViewportSize({ width: 1440, height: 800 });
   await page.goto('/');
-  if (singlePort) await openNavigationPage(page, 'Settings');
+  if (singlePort) await openNavigationPage(page, 'Controller Settings');
   else await enterPortSettings(page);
   const sidebar = page.getByRole('navigation', { name: 'Settings categories' });
   await expect(sidebar.getByRole('heading', { level: 2 }).first()).toHaveText('Station');
@@ -163,7 +163,7 @@ test('settings search keeps working when account discovery and one radio schema 
 test('Application Settings remain searchable when the controller advertises no settings resources', async ({ page }) => {
   await installFixture(page, { resources: { '/api/v1/': { _links: {} } } });
   await page.goto('/');
-  await openNavigationPage(page, 'Settings');
+  await openNavigationPage(page, 'Controller Settings');
   const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
   await expect(categories.getByRole('heading', { level: 2 })).toHaveText(['Application']);
   await expect(categories.getByRole('button', { name: 'Application Settings', exact: true })).toHaveAttribute('aria-current', 'page');

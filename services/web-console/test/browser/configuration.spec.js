@@ -595,7 +595,7 @@ test('switching settings scope cancels a pending site voice catalog and returnin
     release.resolve();
   }
 
-  await openNavigationPage(page, 'Settings', 'General Settings');
+  await openNavigationPage(page, 'Controller Settings', 'General Settings');
   const main = page.getByRole('main');
   const provider = main.getByRole('combobox', { name: 'Text-to-speech provider', exact: true });
   await expect(provider.locator('option:checked')).toHaveText('Sherpa');
@@ -946,7 +946,7 @@ test('browser Back cancels a pending speech upload when moving to port settings'
 
   await page.goto('/?view=configuration&port=' + portId);
   await expect(page.getByRole('heading', { name: 'Port settings', exact: true })).toBeVisible();
-  await openNavigationPage(page, 'Settings', 'General Settings');
+  await openNavigationPage(page, 'Controller Settings', 'General Settings');
   await page.getByRole('button', { name: 'Manage speech models', exact: true }).press('Enter');
   const dialog = page.getByRole('dialog', { name: 'Manage speech models', exact: true });
   await dialog.getByLabel('Model (.onnx)', { exact: true })
@@ -1092,7 +1092,7 @@ test('backing out of single-port confirmation closes it and leaves the draft uns
   const calls = await installAuthoring(page, { configuredPort: true, multiport: true });
   await exposePortStation(page, [['command', 'command/', { configuration: { terminator: 'A' } }]]);
   await page.goto('/');
-  await openNavigationPage(page, 'Settings', 'General Settings');
+  await openNavigationPage(page, 'Controller Settings', 'General Settings');
   const multiport = page.getByRole('checkbox', { name: 'Multiport', exact: true });
   const save = page.getByRole('button', { name: 'Save', exact: true });
   const dialog = page.getByRole('dialog', { name: 'Switch to single-port mode' });
@@ -1115,7 +1115,7 @@ test('backing out while checking port settings cancels a pending single-port sav
   const calls = await installAuthoring(page, { configuredPort: true, multiport: true });
   await exposePortStation(page, [['command', 'command/', { configuration: { terminator: 'A' } }]]);
   await page.goto('/');
-  await openNavigationPage(page, 'Settings', 'General Settings');
+  await openNavigationPage(page, 'Controller Settings', 'General Settings');
   const multiport = page.getByRole('checkbox', { name: 'Multiport', exact: true });
   const save = page.getByRole('button', { name: 'Save', exact: true });
   const dialog = page.getByRole('dialog', { name: 'Switch to single-port mode' });
@@ -2008,7 +2008,7 @@ test('create and remove a port through the advertised collection and member', as
 test('the Ports sidebar preserves the return path for manual Add and nested port settings', async ({ page }) => {
   const calls = await installAuthoring(page, { configuredPort: true, multiport: true });
   await page.goto('/');
-  await openNavigationPage(page, 'Settings');
+  await openNavigationPage(page, 'Controller Settings');
   const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
   const ports = categories.getByRole('button', { name: 'Ports', exact: true });
   await ports.press('Enter');
@@ -2040,7 +2040,7 @@ test('the Ports sidebar preserves the return path for manual Add and nested port
 test('Back to Settings focuses the category disclosure when the invoking port was removed', async ({ page }) => {
   const calls = await installAuthoring(page, { configuredPort: true, multiport: true });
   await page.goto('/');
-  await openNavigationPage(page, 'Settings');
+  await openNavigationPage(page, 'Controller Settings');
   const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
   await categories.getByRole('button', { name: 'Ports', exact: true }).press('Enter');
   const entry = categories.getByRole('button', { name: 'Fixture port', exact: true });

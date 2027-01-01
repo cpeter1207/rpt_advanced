@@ -302,3 +302,13 @@ fn startup_waits_for_the_dispatch_lease_before_rotating_the_ledger() {
     assert!(root.join("ledger.json").is_file());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn wifi_scans_use_the_worker_network_deadline() {
+    assert_eq!(
+        read_budget(&Call::Network {
+            request: Value::Null
+        }),
+        Duration::from_secs(45)
+    );
+}

@@ -10,9 +10,9 @@ const destination = '596dd6b0-6b6b-41db-af84-ec4dbae417ff';
 const csrf = 'ab9eeb6c36f2497f98ec81fe67e60ca2';
 const link = path => ({ href: root + path });
 const command = name => ({ action: name });
-const entry = { _links: Object.fromEntries(['health', 'logs', 'operations', 'packages', 'backup-schedule', 'backups', 'backup-destination']
+const entry = { _links: Object.fromEntries(['health', 'clock', 'services', 'network', 'logs', 'operations', 'packages', 'backup-schedule', 'backups', 'backup-destination']
   .map(name => ['rpt:' + name, link(name + '/')]).concat([['describedby', link('openapi.json')]])) };
-const api = { paths: Object.fromEntries(['operations/{boot_id}/{request_id}/', 'backup-schedule/', 'backup-destination/']
+const api = { paths: Object.fromEntries(['operations/{boot_id}/{request_id}/', 'backup-schedule/', 'backup-destination/', 'network/']
   .map(path => [root + path, { put: {
     parameters: ['If-Match', 'If-None-Match'].map(name => ({ in: 'header', name })),
     requestBody: { content: { 'application/hal+json': {} } },
@@ -75,6 +75,11 @@ async function management(page, options = {}) {
         expect(configuration.submitted).toBe(true);
         const response = { configuration, receipt: { state: 'queued' } };
         state.receipts[path] = response;
+        const action = configuration.action;
+        if (action.action === 'service') {
+          const service = records['services/'].items.find(row => row.unit === action.unit);
+          service.description = 'Updated inventory ' + state.writes.length;
+        }
         if (state.lost) return route.abort();
         return send(response, 202);
       }
@@ -102,8 +107,8 @@ async function management(page, options = {}) {
 }
 async function open(page) {
   await page.goto('/');
-  await button(page, 'System Management').click();
-  await expect(page.getByRole('heading', { level: 1, name: 'System Management' })).toBeFocused();
+  await button(page, 'System Settings').click();
+  await expect(page.getByRole('heading', { level: 1, name: 'System Settings' })).toBeFocused();
 }
 async function confirm(page, name) {
   await button(page, name).click();
@@ -125,7 +130,7 @@ test('independent discovery and a single boot-scoped operation across controller
   state.unavailable = path;
   await expect(page.getByText(/Checking the same receipt/)).toBeVisible({ timeout: 8000 });
   await button(page, 'Back').click();
-  await button(page, 'System Management').click();
+  await button(page, 'System Settings').click();
   state.unavailable = null;
   state.outcome = { state: 'succeeded' };
   await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
@@ -140,7 +145,7 @@ test('ordinary users and pre-management installations keep the existing home pag
     await page.goto('/');
     await response;
     await expect(homeHeading(page)).toHaveText('River County Radio');
-    await expect(button(page, 'System Management')).toHaveCount(0);
+    await expect(button(page, 'System Settings')).toHaveCount(0);
   }
 });
 
@@ -178,7 +183,7 @@ test('inventory pages, observed versions and disruption prompts are visible on a
   await page.locator('.port-settings-disclosure > summary').click();
   await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
   await button(page, 'System').click();
-  await confirm(page, 'Reboot appliance');
+  await confirm(page, 'Reboot System');
   await expect.poll(() => state.writes[2]?.configuration.action).toEqual(command('reboot_host'));
   await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
   await expect(button(page, 'Backup destination')).toHaveCount(0);
@@ -234,7 +239,7 @@ test('incomplete discovery is recoverable and withdrawn access removes active co
   await button(page, 'Try again').click();
   await expect(page.getByText(/Check the entered values/)).toBeVisible();
   await expect(page.getByText(/Could not verify/)).toBeVisible();
-  await expect(button(page, 'Reboot appliance')).toBeDisabled();
+  await expect(button(page, 'Reboot System')).toBeDisabled();
   state.faults = { 'packages/?updates=true': 412 };
   await button(page, 'Refresh').click();
   await button(page, 'Packages').click();
@@ -242,7 +247,7 @@ test('incomplete discovery is recoverable and withdrawn access removes active co
   state.faults = { 'backups/': 403 };
   await button(page, 'Backups').click();
   await expect(page.getByText(/requires system administrator/)).toBeVisible();
-  await expect(button(page, 'System Management')).toHaveCount(0);
+  await expect(button(page, 'System Settings')).toHaveCount(0);
 });
 
 test('a pending switch, detached storage and the latest scheduled receipt are independent', async ({ page }) => {
@@ -293,7 +298,7 @@ test('expired operations do not silently resubmit and an absent receipt remains 
 test('account revocation at dispatch removes an authorized page', async ({ page }) => {
   await management(page, { reject: 403 });
   await open(page);
-  await confirm(page, 'Reboot appliance');
+  await confirm(page, 'Reboot System');
   await expect(page.getByText(/requires system administrator/)).toBeVisible();
 });
 
@@ -312,7 +317,7 @@ test('navigating away cancels a receipt read, never the accepted action', async 
   await button(page, 'Back').click();
   unblock();
   await expect(homeHeading(page)).toHaveText('River County Radio');
-  await button(page, 'System Management').click();
+  await button(page, 'System Settings').click();
   await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
   expect(state.writes).toHaveLength(1);
 });
@@ -337,6 +342,26 @@ test('a log dialog searches the opened snapshot and downloads identical bytes', 
   const text = dialog.getByRole('textbox', { name: 'debug.log' });
   await expect(text).toBeFocused();
   await expect(text).toHaveJSProperty('readOnly', true);
+  const caret = () => text.evaluate(area => area.selectionStart);
+  await text.press('Control+Home');
+  await text.press('ArrowUp');
+  expect(await caret()).toBe(0);
+  await text.press("ArrowLeft");
+  expect(await caret()).toBe(0);
+  await text.press('ArrowRight');
+  await text.press('ArrowDown');
+  expect(await caret()).toBe(7);
+  await text.press('ArrowUp');
+  expect(await caret()).toBe(1);
+  await text.press('Control+End');
+  await text.press("ArrowRight");
+  await text.press("ArrowLeft");
+  expect(await caret()).toBe(11);
+  await text.press("ArrowRight");
+  await text.press('ArrowDown');
+  expect(await caret()).toBe(12);
+  await text.press('ArrowUp');
+  expect(await caret()).toBe(6);
   await expect(text).toHaveValue('First\nOther\n');
   const find = dialog.getByRole('searchbox');
   await find.fill('FIRST');
@@ -448,7 +473,7 @@ test('an open tab reloads once when an upgrade replaces the entry bundle', async
   }
   version = 'new';
   await Promise.all([page.waitForEvent('load'), page.evaluate(() => window.dispatchEvent(new Event('vite:preloadError')))]);
-  await expect(page.getByRole('heading', { name: 'System Management' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'System Settings' })).toBeVisible();
   expect(documents).toBe(2);
 });
 
@@ -536,4 +561,284 @@ test('changing inventory filters cancels pending package reads', async ({ page }
   release();
   await expect(page.getByRole('rowheader', { name: 'last:arm64' })).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('Date and Time applies the chosen zone and NTP servers without a stale wall time', async ({ page }) => {
+  const state = await management(page, { records: {
+    'clock/': { status: {
+      now: '2026-12-31T09:02:01', timezone: 'Europe/Paris', ntp: true,
+      zones: ['America/Chicago', 'Europe/Paris'], pool: 'time.example.org',
+    } },
+  } });
+  await open(page);
+  await button(page, 'Date and Time').click();
+  await expect(page.getByText('2026-12-31 09:02:01')).toBeVisible();
+  const timezone = page.getByRole('combobox', { name: 'Time zone', exact: true });
+  await expect(timezone).toHaveValue('Europe/Paris');
+  await timezone.selectOption('America/Chicago');
+  const sync = page.getByRole('checkbox', { name: /automatically using NTP/ });
+  const wall = page.getByLabel('Date and time in the selected time zone', { exact: true });
+  await expect(sync).toBeChecked();
+  await expect(wall).toHaveCount(0);
+  const servers = page.getByLabel('NTP server pool', { exact: true });
+  await expect(servers).toHaveValue('time.example.org');
+  await servers.fill('time1.example.org time2.example.org');
+  await sync.uncheck();
+  await wall.fill('2026-12-31T10:15');
+  await sync.check();
+  const save = button(page, 'Save date and time');
+  await save.click();
+  await expect.poll(() => state.writes[0]?.configuration.action).toEqual({
+    action: 'configure_clock', timezone: 'America/Chicago', ntp: true,
+    pool: 'time1.example.org time2.example.org', local_time: null,
+  });
+  await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
+  await expect(save).toBeEnabled();
+  await sync.uncheck();
+  await wall.fill('2026-12-31T12:30');
+  await save.click();
+  await expect.poll(() => state.writes[1]?.configuration.action).toEqual({
+    action: 'configure_clock', timezone: 'Europe/Paris', ntp: false,
+    pool: 'time.example.org', local_time: '2026-12-31T12:30',
+  });
+  await expect(page.getByText('Completed', { exact: true })).toHaveCount(2);
+  const audit = await new AxeBuilder({ page }).analyze();
+  expect(audit.violations).toEqual([]);
+});
+
+test('an unavailable clock can be read again after Refresh', async ({ page }) => {
+  let proceed;
+  const barrier = new Promise(resolve => { proceed = resolve; });
+  const state = await management(page, { faults: { 'clock/': 422 }, records: {
+    'clock/': { status: { now: '2026-12-31T09:02:01', timezone: 'Etc/UTC', zones: ['Etc/UTC'], ntp: false, pool: '' } },
+  } });
+  await page.route('**/api/v1/management/clock/', async route => {
+    await barrier;
+    await route.fallback();
+  }, { times: 1 });
+  await open(page);
+  await button(page, 'Date and Time').click();
+  await expect(page.getByRole('status').filter({ hasText: 'Loading system date and time' })).toBeVisible();
+  proceed();
+  await expect(page.getByRole('alert')).toBeVisible();
+  state.faults = {};
+  await button(page, 'Refresh').click();
+  await expect(page.getByLabel('Date and time in the selected time zone', { exact: true })).toBeVisible();
+});
+
+test('the Services table exposes each service action through a keyboard menu and confirms the selected unit', async ({ page }) => {
+  const unit = 'nginx.service';
+  const state = await management(page, { records: { 'services/': { items: [
+    { unit, description: 'Web server', state: 'running', enabled: 'enabled' },
+    { unit: 'serial@ttyS0.service', description: '', state: 'inactive', enabled: 'disabled' },
+    { unit: 'monitor.service', description: 'Monitor', state: 'failed', enabled: 'static' },
+  ] } } });
+  await open(page);
+  await button(page, 'Services').click();
+  const menu = page.getByRole('button', { name: /Actions for .*nginx\.service/ });
+  await expect(menu).toHaveAttribute('aria-haspopup', 'menu');
+  await expect(page.getByRole('rowheader', { name: /serial@ttyS0/ })).toHaveCount(0);
+  await menu.press('ArrowDown');
+  const choice = name => page.getByRole('menuitem', { name, exact: true });
+  await expect(choice('Start')).toHaveAttribute('aria-disabled', 'true');
+  await choice('Start').press('Enter');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(choice('Enable')).toHaveAttribute('aria-disabled', 'true');
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeFocused();
+  const audit = await new AxeBuilder({ page }).analyze();
+  expect(audit.violations).toEqual([]);
+  const filter = page.getByRole('combobox', { name: 'Show services' });
+  await filter.selectOption('all');
+  await expect(page.getByRole('rowheader', { name: /serial@ttyS0/ })).toBeVisible();
+  for (const [label, target] of [
+    ['Stop', unit], ['Restart', unit], ['Disable', unit],
+    ['Start', 'serial@ttyS0.service'], ['Enable', 'serial@ttyS0.service'],
+  ]) {
+    const trigger = page.getByRole('row', { name: new RegExp(target) }).getByRole('button');
+    await expect(trigger).toBeEnabled();
+    await trigger.press('ArrowDown');
+    await choice(label).press('Enter');
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText(target);
+    const before = state.writes.length;
+    await button(dialog, 'Confirm').click();
+    await expect.poll(() => state.writes[before]?.configuration.action)
+      .toEqual({ action: 'service', unit: target, operation: label.toLowerCase() });
+    await expect(page.getByText('Completed', { exact: true })).toHaveCount(before + 1);
+    await expect(page.getByText('Updated inventory ' + (before + 1))).toBeVisible();
+  }
+  await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('monitor');
+  await expect(page.getByRole('rowheader', { name: /monitor\.service/ })).toBeVisible();
+  await expect(menu).toHaveCount(0);
+  await filter.selectOption('running');
+  await expect(page.getByText('No matching services.')).toBeVisible();
+});
+
+test('a service inventory failure keeps job status accessible', async ({ page }) => {
+  await management(page, { faults: { 'services/': 503 } });
+  await open(page);
+  await button(page, 'Services').click();
+  await expect(page.getByRole('alert')).toContainText(/Could not verify/);
+  await expect(page.getByRole('heading', { name: 'Job Status' })).toBeVisible();
+});
+
+const devices = [
+  { name: 'eth0', type: 'ethernet', state: 'connected', connection: 'Office' },
+  { name: 'wlan0', type: 'wifi', state: 'disconnected', connection: '' },
+];
+const profiles = [
+  { id: 'wired', type: 'ethernet', device: 'eth0', label: 'Office', method: 'auto',
+    address: '', gateway: '', dns: '192.0.2.53,192.0.2.54', autojoin: true, priority: 1 },
+  { id: 'home', type: 'wifi', device: '', label: 'Home', method: 'manual',
+    address: '192.0.2.55/24', gateway: '192.0.2.1', dns: '', autojoin: false, priority: 3 },
+];
+const nearby = ['WPA2', 'WPA3', '--', '802.1X', 'WEP', ''].map((security, index) =>
+  ({ device: 'wlan0', ssid: 'Station ' + index, security, signal: 87 }));
+
+async function openNetworkPanel(page, data = { devices, profiles }) {
+  const state = await management(page, { records: { 'network/': data } });
+  state.nearby = nearby;
+  state.changes = [];
+  await page.route('**/api/v1/management/network/**', route => {
+    const request = route.request();
+    if (request.method() === 'GET' && !request.url().endsWith('?scan=true')) return route.fallback();
+    if (request.method() === 'PUT') {
+      expect(request.headers()['if-match']).toBe('"observed"');
+      state.changes.push(request.postDataJSON().configuration);
+    }
+    return route.fulfill({ status: state.code || 200, json: { ...data, networks: state.nearby } });
+  });
+  await open(page);
+  await button(page, 'Network').click();
+  return state;
+}
+
+async function networkAction(page, name, item) {
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled();
+  const row = page.getByRole('row').filter({ has: page.getByRole('rowheader', { name, exact: true }) });
+  await row.getByRole('button').press('ArrowDown');
+  await page.getByRole('menuitem', { name: item, exact: true }).press('Enter');
+  return page.getByRole('dialog');
+}
+
+test('settings use the advertised profile ID, IPv4 and network fallback order', async ({ page }) => {
+  const state = await openNetworkPanel(page);
+  const edit = 'Edit connection';
+  const dialog = await networkAction(page, 'Office', edit);
+  const audit = await new AxeBuilder({ page }).analyze();
+  expect(audit.violations).toEqual([]);
+  await dialog.getByLabel('Address assignment').selectOption('manual');
+  await dialog.getByLabel(/IPv4 address and prefix/).fill('192.0.2.23/24');
+  await dialog.getByLabel('Default gateway').fill('192.0.2.1');
+  await dialog.getByLabel('Auto-join priority').fill('15');
+  await button(dialog, edit).click();
+  await expect.poll(() => state.changes[0]).toEqual({
+    action: 'configure', id: 'wired', method: 'manual', address: '192.0.2.23/24',
+    gateway: '192.0.2.1', dns: '192.0.2.53 192.0.2.54', autojoin: true, priority: 15,
+  });
+  await expect(page.getByText('Network settings applied.')).toBeVisible();
+  await networkAction(page, 'Home', edit);
+  await dialog.getByLabel('Address assignment').selectOption('auto');
+  await dialog.getByLabel('Join automatically').check();
+  await button(dialog, edit).click();
+  await expect.poll(() => state.changes[1]).toEqual({ action: 'configure', id: 'home', method: 'auto',
+    address: '', gateway: '', dns: '', autojoin: true, priority: 3 });
+  await expect(page.getByText('Network settings applied.')).toBeVisible();
+  await networkAction(page, 'Home', 'Connect');
+  await expect(dialog.getByLabel('Interface')).toHaveValue('wlan0');
+  await button(dialog, 'Connect').click();
+  await expect.poll(() => state.changes[2]).toEqual({ action: 'connect', id: 'home', device: 'wlan0' });
+  await expect(page.getByText('Network settings applied.')).toBeVisible();
+  await networkAction(page, 'Home', 'Forget network');
+  await button(dialog, 'Forget network').click();
+  await expect.poll(() => state.changes[3]).toEqual({ action: 'forget', id: 'home' });
+});
+
+test('Wi-Fi scan, protected and open connections and managed network errors', async ({ page }) => {
+  const state = await openNetworkPanel(page);
+  const scan = button(page, 'Scan for Wi-Fi');
+  await scan.click();
+  const name = 'Connect and save';
+  const dialog = await networkAction(page, 'Station 0', name);
+  await dialog.getByLabel('Wi-Fi password').fill('fixture-only');
+  await dialog.getByLabel('Auto-join priority').fill('40');
+  state.code = 422;
+  await button(dialog, name).click();
+  await expect(dialog.getByRole('alert')).toContainText(/Check the entered values/);
+  expect(state.changes[0]).toEqual({ action: 'join', ssid: 'Station 0', device: 'wlan0', security: 'wpa-psk',
+    password: 'fixture-only', priority: 40 });
+  await button(dialog, 'Cancel').click();
+  await networkAction(page, 'Station 2', name);
+  await expect(dialog.getByLabel('Wi-Fi password')).toHaveCount(0);
+  state.code = 0;
+  await button(dialog, name).click();
+  await expect.poll(() => state.changes[1]).toEqual({ action: 'join', ssid: 'Station 2', device: 'wlan0',
+    security: 'open', password: '', priority: 0 });
+  await expect(scan).toBeEnabled();
+  await networkAction(page, 'Station 1', name);
+  await expect(dialog.getByLabel('Wi-Fi password')).toHaveValue('');
+  await page.keyboard.press('Escape');
+  state.nearby = [];
+  await scan.click();
+  await expect(page.getByText('No Wi-Fi networks detected.')).toBeVisible();
+  state.code = 503;
+  await scan.click();
+  await expect(page.getByRole('alert')).toContainText('Could not complete the network operation');
+  state.code = 403;
+  await scan.click();
+  await expect(page.getByText(/requires system administrator/)).toBeVisible();
+});
+
+test('network discovery shows service failures and hides radio controls without Wi-Fi', async ({ page }) => {
+  const state = await openNetworkPanel(page, { devices: [devices[0]], profiles: [profiles[0]] });
+  const scan = button(page, 'Scan for Wi-Fi');
+  await expect(page.getByRole('rowheader', { name: 'Office' })).toBeVisible();
+  await expect(scan).toHaveCount(0);
+  state.faults = { 'network/': 503 };
+  await button(page, 'Refresh').click();
+  await expect(page.getByRole('alert')).toBeVisible();
+});
+
+test('log arrows follow blank lines, scrolling and a final line without a newline', async ({ page }) => {
+  const value = '\n' + 'line\n'.repeat(48) + 'end';
+  await management(page, { records: {
+    'logs/': { entries: [{ name: 'long.log', id: 'long', size: value.length, directory: false }] },
+    'logs/?path=long': { data: btoa(value) },
+  } });
+  await open(page);
+  await button(page, 'Logs').click();
+  await page.getByRole('button', { name: /long\.log/ }).click();
+  const area = page.getByRole('textbox', { name: 'long.log' });
+  await expect(area).toBeFocused();
+  await area.press('Control+Home');
+  await area.press('ArrowDown');
+  await area.press('ArrowUp');
+  await expect(area).toHaveJSProperty('selectionStart', 0);
+  for (let i = 0; i < 49; i++) await area.press('ArrowDown');
+  await expect(area).toHaveJSProperty('selectionStart', value.length - 3);
+  const offset = () => area.evaluate(field => field.scrollTop);
+  expect(await offset()).toBeGreaterThan(0);
+  for (let i = 0; i < 49; i++) await area.press('ArrowUp');
+  await expect(area).toHaveJSProperty('selectionStart', 0);
+  expect(await offset()).toBe(0);
+});
+
+test('System Settings offers only the advertised Security pages and returns to the category list', async ({ page }) => {
+  await management(page);
+  await page.route('**/api/v1/', route => route.fulfill({ json: { _links: {
+    'rpt:site': { href: '/api/v1/configuration/site/' },
+    'rpt:access-users': { href: '/api/v1/access/users/' },
+    'rpt:api-keys': { href: '/api/v1/access/api-keys/' },
+  } } }));
+  await page.route(/\/api\/v1\/access\/(users|api-keys)\/$/, route => route.fulfill({ json: { _links: { item: [] } } }));
+  await open(page);
+  const search = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await search.fill('security');
+  await expect(page.getByRole('heading', { name: 'Security', exact: true })).toBeVisible();
+  await button(page, 'Users and API Keys').click();
+  await expect(page.getByRole('heading', { name: 'Users and API Keys', level: 1 })).toBeFocused();
+  await button(page, 'Back').click();
+  await expect(page.getByRole('heading', { name: 'System Settings', level: 1 })).toBeFocused();
 });

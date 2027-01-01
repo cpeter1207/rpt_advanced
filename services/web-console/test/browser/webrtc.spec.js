@@ -10,7 +10,7 @@ const radioButton = (page, name) => page.getByRole("region", { name: "Radio conn
 async function openRadioPreferences(page) {
   await openNavigationPage(page, "Home")
   await radioButton(page, "Expand radio").press("Enter")
-  await openNavigationPage(page, "Settings", "Application Settings")
+  await openNavigationPage(page, "Controller Settings", "Application Settings")
 }
 
 async function playWhenBlocked(page) {
@@ -1184,7 +1184,7 @@ test("Radio uses Automatic while a saved microphone is unplugged and restores it
   const microphone = page.getByRole("combobox", { name: "Microphone input", exact: true })
   const requestedDevices = () => page.evaluate(() => window.radioFixture.state().captureOptions
     .map(({ audio }) => audio.deviceId?.exact ?? ""))
-  await openNavigationPage(page, "Settings", "Application Settings")
+  await openNavigationPage(page, "Controller Settings", "Application Settings")
   await expect(microphone.locator("option:checked")).toHaveText("Automatic")
   expect(await requestedDevices()).toEqual([saved, ""])
 
@@ -1622,7 +1622,7 @@ test("optional toggle permits click-only activation and releases when Push to Ta
   await radio.getByRole("button", { name: "Disconnect", exact: true }).press("Enter")
   await expect(talk).toBeDisabled()
   await expect(talk).toHaveAccessibleDescription("")
-  await openNavigationPage(page, "Settings", "Application Settings")
+  await openNavigationPage(page, "Controller Settings", "Application Settings")
   await expect(toggle).toBeChecked()
 })
 

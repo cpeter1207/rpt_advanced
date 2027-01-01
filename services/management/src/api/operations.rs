@@ -179,6 +179,18 @@ impl Ledger {
         {
             system::validate(package_id, candidate_version)?;
         }
+        if let Some(Action::Service { unit, operation }) = &draft.action {
+            system::services::validate(unit, operation)?;
+        }
+        if let Some(Action::ConfigureClock {
+            timezone,
+            pool,
+            ntp,
+            local_time,
+        }) = &draft.action
+        {
+            system::validate_clock(timezone, pool, *ntp, local_time.as_deref())?;
+        }
         if created {
             self.room(false)?;
         }

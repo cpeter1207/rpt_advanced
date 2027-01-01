@@ -77,7 +77,7 @@ test('user, role, and role-group editors use names and preserve untouched creden
   }
 
   await page.goto('/');
-  const panel = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const panel = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   const userEditor = await profileAction(page, panel, 'operator', true);
   await expect(userEditor.getByLabel('New password')).toHaveAttribute('type', 'password');
   await expect(userEditor.getByLabel('New password')).toHaveValue('');
@@ -106,7 +106,7 @@ test('user, role, and role-group editors use names and preserve untouched creden
     await expect(panel.getByRole('table', { name, exact: true })).toHaveCount(0);
   }
 
-  const rolesPanel = await openNavigationPage(page, 'Settings', 'Roles');
+  const rolesPanel = await openNavigationPage(page, 'System Settings', 'Roles');
   await expect(rolesPanel.getByRole('table', { name: 'Roles', exact: true })).toBeVisible();
   for (const name of ['Linux users', 'User groups']) {
     await expect(rolesPanel.getByRole('table', { name, exact: true })).toHaveCount(0);
@@ -122,7 +122,7 @@ test('user, role, and role-group editors use names and preserve untouched creden
     { op: 'add', path: '/grants', value: [{ permission: 'radio_listen', port }, { permission: 'radio_ptt', port }] },
   ] });
 
-  const groupsPanel = await openNavigationPage(page, 'Settings', 'User Groups');
+  const groupsPanel = await openNavigationPage(page, 'System Settings', 'User Groups');
   await expect(groupsPanel.getByRole('table', { name: 'User groups', exact: true })).toBeVisible();
   for (const name of ['Linux users', 'Roles']) {
     await expect(groupsPanel.getByRole('table', { name, exact: true })).toHaveCount(0);
@@ -179,7 +179,7 @@ test('protected and last accounts can be edited and duplicate usernames have act
   });
 
   await page.goto('/');
-  const panel = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const panel = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   const roster = panel.getByRole('table', { name: 'Linux users', exact: true });
   await expect(roster.getByRole('cell', { name: 'Alex', exact: true })).toBeVisible();
   const edit = roster.getByRole('button', { name: /Edit.*owner/ });
@@ -276,7 +276,7 @@ test('Cancel closes the account dialog and aborts an outstanding fallback read',
   }, href);
 
   await page.goto('/');
-  const panel = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const panel = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   const edit = panel.getByRole('button', { name: /Edit.*owner/ });
   await edit.press('Enter');
   const dialog = page.getByRole('dialog', { name: 'Edit', exact: true });
@@ -347,7 +347,7 @@ test('user groups edit several roles and users, and users can join several group
   });
 
   await page.goto('/');
-  const groupsPanel = await openNavigationPage(page, 'Settings', 'User Groups');
+  const groupsPanel = await openNavigationPage(page, 'System Settings', 'User Groups');
   await expect(groupsPanel.getByRole('table', { name: 'User groups', exact: true })).toBeVisible();
 
   const editGroup = await profileAction(page, groupsPanel, 'Evening crew');
@@ -363,7 +363,7 @@ test('user groups edit several roles and users, and users can join several group
     { op: 'add', path: '/users', value: users.map(user => user.account_id) },
   ] });
 
-  const usersPanel = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const usersPanel = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   const editUser = await profileAction(page, usersPanel, 'riley');
   const memberships = editUser.getByRole('group', { name: 'User groups', exact: true });
   await expect(memberships.getByRole('checkbox', { name: 'Evening crew', exact: true })).toBeChecked();
@@ -372,7 +372,7 @@ test('user groups edit several roles and users, and users can join several group
   await expect(editUser).toHaveCount(0);
   expect(writes[1].body).toContainEqual({ op: 'add', path: '/role_groups', value: groups.map(group => group.id) });
 
-  await openNavigationPage(page, 'Settings', 'User Groups');
+  await openNavigationPage(page, 'System Settings', 'User Groups');
   await groupsPanel.getByRole('button', { name: 'Add user group', exact: true }).press('Enter');
   const addGroup = page.getByRole('dialog', { name: 'Add user group', exact: true });
   await addGroup.getByLabel('Name', { exact: true }).fill('Temporary crew');
@@ -1186,12 +1186,12 @@ test('limited administrators can edit users without account or port lifecycle co
   await card.getByRole('button', { name: /Actions for/ }).press('Enter');
   await expect(card.getByRole('menuitem', { name: /Remove/ })).toHaveCount(0);
   await card.getByRole('button', { name: /Actions for/ }).press('Escape');
-  await openNavigationPage(page, 'Settings');
+  await openNavigationPage(page, 'Controller Settings');
   const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
   await categories.getByRole('button', { name: 'Ports', exact: true }).press('Enter');
   await expect(categories.getByRole('button', { name: '2 m repeater', exact: true })).toBeVisible();
   await expect(categories.getByRole('button', { name: 'Add Port', exact: true })).toHaveCount(0);
-  const panel = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const panel = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   await expect(panel.getByRole('rowheader', { name: 'operator', exact: true })).toBeVisible();
   await expect(panel.getByRole('button', { name: 'Add user', exact: true })).toHaveCount(0);
   await expect(panel.getByRole('button', { name: 'Create API key', exact: true })).toHaveCount(0);
@@ -1222,7 +1222,7 @@ test('removing a managed login confirms its identity and preserves the last acco
     return route.fulfill({ status: 204 });
   });
   await page.goto('/');
-  const panel = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const panel = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   await expect(panel.getByRole('rowheader', { name: 'missing-member-link' })).toHaveCount(0);
   const actions = panel.getByRole('button', { name: /Actions for.*netoperator/ });
   const confirm = page.getByRole('dialog', { name: 'Remove', exact: true });
@@ -1257,7 +1257,7 @@ test('editing a role preserves system grants the signed-in administrator cannot 
     return route.fulfill({ json: role });
   });
   await page.goto('/');
-  const panel = await openNavigationPage(page, 'Settings', 'Roles');
+  const panel = await openNavigationPage(page, 'System Settings', 'Roles');
   const editor = await profileAction(page, panel, 'Technical lead');
   for (const name of ['Full sudo access', 'Manage the appliance and delegate system administration']) {
     const grant = editor.getByRole('checkbox', { name, exact: true });
@@ -1308,7 +1308,7 @@ test('removing a mailbox keeps role assignments and waits for its conditional sa
   });
 
   await page.goto('/');
-  const panel = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const panel = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   const opener = panel.getByRole('button', { name: /Edit.*operator/ });
   const editor = await profileAction(page, panel, 'operator', true);
   await page.keyboard.press('Escape');
@@ -1360,14 +1360,14 @@ test('a failed role roster can be reopened and a new role grants only the select
   });
 
   await page.goto('/');
-  const panel = await openNavigationPage(page, 'Settings', 'Roles');
+  const panel = await openNavigationPage(page, 'System Settings');
   const notice = panel.getByRole('alert').getByText('The controller request failed.', { exact: true });
   await expect(notice).toBeFocused();
   await expect(panel.getByRole('button', { name: 'Add role', exact: true })).toHaveCount(0);
   expect(writes).toEqual([]);
   await openNavigationPage(page, 'Home');
   available = true;
-  await openNavigationPage(page, 'Settings', 'Roles');
+  await openNavigationPage(page, 'System Settings');
   await panel.getByRole('button', { name: 'Add role', exact: true }).press('Enter');
   const editor = page.getByRole('dialog', { name: 'Add role', exact: true });
   await editor.getByLabel('Name', { exact: true }).fill('Local listener');

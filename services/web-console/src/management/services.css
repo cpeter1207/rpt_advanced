@@ -1,0 +1,15 @@
+.service-inventory th[scope="row"] { overflow-wrap: anywhere; min-inline-size: 10rem; }
+.service-inventory th p { color: var(--muted); font-size: .9rem; font-weight: normal; }
+.service-inventory :is(th, td):last-child { inline-size: 1%; text-align: end; }
+.service-inventory tbody tr:is(:hover, :focus-within) { background: var(--surface-tint); }
+.service-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-radius: 1rem;
+  background: var(--surface-container);
+  color: var(--ink);
+}
+.service-state[data-state="running"] { background: var(--primary-container); color: var(--on-primary-container); }
+.service-state[data-state="failed"] { color: var(--danger); background: var(--surface); }

@@ -49,7 +49,7 @@ async function stationFixture(page, multiport) {
 test('single-port Settings hides port Station editors from navigation, search and direct URLs', async ({ page }) => {
   const requested = await stationFixture(page, false);
   await page.goto('/');
-  await openNavigationPage(page, 'Settings');
+  await openNavigationPage(page, 'Controller Settings');
   const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
   await expect(categories.getByRole('heading', { name: 'Station', exact: true })).toBeVisible();
   await expect(categories.getByRole('heading', { name: 'Port Station Settings', exact: true })).toHaveCount(0);

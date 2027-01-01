@@ -17,7 +17,7 @@ Depends: ${misc:Depends}, ${shlibs:Depends},
  rpt-advanced-cli (>= 0.1.0~alpha29-1),
  librptadv-product3 (>= 0.1.0~alpha29-1),
  librptadvschedule1 (>= 0.1.0~alpha3-1),
- apt, systemd, nfs-common, cifs-utils, fuse3, rclone
+ apt, systemd, systemd-timesyncd, network-manager, nfs-common, cifs-utils, fuse3, rclone
 Breaks: rpt-advanced (<< 0.1.0~alpha30-1)
 Replaces: rpt-advanced (<< 0.1.0~alpha30-1)
 Suggests: nginx

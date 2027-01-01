@@ -34,6 +34,8 @@ impl Services for Fixture {
             Call::Destination => {
                 Ok(json!({"configuration":{"kind":"local"},"status":{"ready":true,"profiles":[]}}))
             }
+            Call::Clock | Call::Services => Ok(json!({})),
+            Call::Network { request } => Ok(json!({"action":request["action"]})),
             Call::Logs { path } if path == "Z29uZQ" => Err("missing"),
             Call::Logs { path } => Ok(json!({"path":path,"entries":[]})),
             Call::Backups => Ok(json!([])),
@@ -226,6 +228,9 @@ fn discovery_is_independent_and_requires_current_grants() {
         "",
         "health/",
         "logs/",
+        "network/",
+        "clock/",
+        "services/",
         "openapi.json",
         "packages/",
         "packages/example:arm64/",
@@ -565,4 +570,63 @@ fn log_lookup_preserves_missing_files_and_rejects_unrecognized_queries() {
         read(&mut ledger, "logs/?other=test").unwrap_err(),
         "invalid"
     );
+}
+
+#[test]
+fn network_changes_require_current_state_and_never_enter_job_history() {
+    let host = Fixture::default();
+    let mut ledger = Ledger::new();
+    let scan = Request::get("network/?scan=true");
+    let found = ledger.handle(&host, &identity(), &scan, 0).unwrap();
+    assert_eq!(found.body["action"], "scan");
+    let rejected = Request::get("network/?scan=maybe");
+    assert_eq!(
+        ledger.handle(&host, &identity(), &rejected, 0).unwrap_err(),
+        "invalid"
+    );
+    let operation = json!({"action":"connect","id":Uuid::new_v4(),"device":"wlan0"});
+    let mut stale = put("network/", operation.clone());
+    stale.etag = Some("stale".into());
+    assert_eq!(
+        ledger.handle(&host, &identity(), &stale, 0).unwrap_err(),
+        "stale"
+    );
+    assert_eq!(
+        write(&mut ledger, &host, "network/", json!({"action":"scan"})).unwrap_err(),
+        "invalid"
+    );
+    assert_eq!(
+        write(&mut ledger, &host, "network/", operation)
+            .unwrap()
+            .body["action"],
+        "connect"
+    );
+    assert!(ledger.entries.is_empty());
+}
+
+#[test]
+fn time_changes_validate_before_admission() {
+    let host = Fixture::default();
+    let mut ledger = Ledger::new();
+    let mut action =
+        json!({"action":"configure_clock","ntp":true,"pool":"pool.ntp.org","timezone":"UTC"});
+    let path = job(&ledger);
+    let mut admit = |action| {
+        ledger.handle(
+            &host,
+            &identity(),
+            &put(&path, json!({"submitted":true,"action":action})),
+            0,
+        )
+    };
+    assert_eq!(admit(action.clone()).unwrap().status, 202);
+    action["timezone"] = json!("--help");
+    let mut blank = Ledger::new();
+    let path = job(&blank);
+    let submitted = put(&path, json!({"submitted":true,"action":action}));
+    assert_eq!(
+        blank.handle(&host, &identity(), &submitted, 0).unwrap_err(),
+        "invalid_clock"
+    );
+    assert!(blank.entries.is_empty());
 }

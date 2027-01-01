@@ -32,8 +32,9 @@
   font-size: 1rem;
   color: var(--ink);
   background: var(--surface);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  line-height: 1.55;
+  white-space: pre;
+  overflow-wrap: normal;
   overflow: auto;
   max-block-size: 48dvh;
   border: 1px solid var(--divider);

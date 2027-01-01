@@ -23,7 +23,7 @@ pub struct Identity {
     pub principal: String,
 }
 
-/// Closed set of allowed manual operations. Never accept an executable or unit.
+/// Closed set of allowed operations. Service names are validated before dispatch.
 #[derive(Serialize, Deserialize, ToSchema, Clone, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -41,6 +41,16 @@ pub enum Action {
     RestoreBackup {
         backup_id: Uuid,
         destination_id: Uuid,
+    },
+    ConfigureClock {
+        timezone: String,
+        pool: String,
+        ntp: bool,
+        local_time: Option<String>,
+    },
+    Service {
+        unit: String,
+        operation: String,
     },
     RestartController {},
     RebootHost {},
@@ -63,6 +73,9 @@ pub enum Call {
     Receipt { id: Uuid },
     Destination,
     Packages,
+    Clock,
+    Services,
+    Network { request: Value },
     Logs { path: String },
     Backups,
 }
@@ -159,7 +172,11 @@ impl Reply {
             "stale" => 412,
             "precondition_required" => 428,
             "busy" | "frozen" => 409,
-            "invalid" | "invalid_schedule" | "invalid_destination" | "invalid_package" => 422,
+            "invalid"
+            | "invalid_clock"
+            | "invalid_schedule"
+            | "invalid_destination"
+            | "invalid_package" => 422,
             "media" => 415,
             "bad_request" => 400,
             "too_large" => 413,
@@ -261,7 +278,7 @@ impl Ledger {
         let actor = host.authorize(identity)?;
         let (path, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
         let route = contract::route(path, &req.method)?;
-        if !query.is_empty() && !matches!(path, "packages/" | "logs/") {
+        if !query.is_empty() && !matches!(path, "packages/" | "logs/" | "network/") {
             return Err("invalid");
         }
         let response = match route {
@@ -284,6 +301,29 @@ impl Ledger {
             }
             "operations/{boot_id}/{request_id}/" => self.operation(req, identity, actor)?,
             "backup-schedule/" => self.edit_schedule(req, now)?,
+            "clock/" => Reply::hal(path, json!({"status":host.query(Call::Clock)?})),
+            "services/" => Reply::hal(path, host.query(Call::Services)?),
+            "network/" => {
+                let request = match (req.method.as_str(), query) {
+                    ("GET", "") => Value::Null,
+                    ("GET", "scan=true") => json!({"action":"scan"}),
+                    ("PUT", "") => {
+                        let current = host.query(Call::Network {
+                            request: Value::Null,
+                        })?;
+                        let change = req.edit(&Reply::hal(path, current))?;
+                        if !matches!(
+                            change["action"].as_str(),
+                            Some("configure" | "connect" | "join" | "forget")
+                        ) {
+                            return Err("invalid");
+                        }
+                        change
+                    }
+                    _ => return Err("invalid"),
+                };
+                Reply::hal(path, host.query(Call::Network { request })?)
+            }
             "backup-destination/" => {
                 self.destination(req, identity, actor, host.query(Call::Destination)?)?
             }
