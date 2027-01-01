@@ -658,7 +658,7 @@ test('the Services table exposes each service action through a keyboard menu and
     const trigger = page.getByRole('row', { name: new RegExp(target) }).getByRole('button');
     await expect(trigger).toBeEnabled();
     await trigger.press('ArrowDown');
-    await choice(label).click();
+    await choice(label).press('Enter');
     const dialog = page.getByRole('dialog');
     await expect(dialog).toContainText(target);
     const before = state.writes.length;
@@ -715,9 +715,11 @@ async function openNetworkPanel(page, data = { devices, profiles }) {
 }
 
 async function networkAction(page, name, item) {
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled();
   const row = page.getByRole('row').filter({ has: page.getByRole('rowheader', { name, exact: true }) });
   await row.getByRole('button').press('ArrowDown');
-  await page.getByRole('menuitem', { name: item, exact: true }).click();
+  await page.getByRole('menuitem', { name: item, exact: true }).press('Enter');
   return page.getByRole('dialog');
 }
 
@@ -743,10 +745,12 @@ test('settings use the advertised profile ID, IPv4 and network fallback order', 
   await button(dialog, edit).click();
   await expect.poll(() => state.changes[1]).toEqual({ action: 'configure', id: 'home', method: 'auto',
     address: '', gateway: '', dns: '', autojoin: true, priority: 3 });
+  await expect(page.getByText('Network settings applied.')).toBeVisible();
   await networkAction(page, 'Home', 'Connect');
   await expect(dialog.getByLabel('Interface')).toHaveValue('wlan0');
   await button(dialog, 'Connect').click();
   await expect.poll(() => state.changes[2]).toEqual({ action: 'connect', id: 'home', device: 'wlan0' });
+  await expect(page.getByText('Network settings applied.')).toBeVisible();
   await networkAction(page, 'Home', 'Forget network');
   await button(dialog, 'Forget network').click();
   await expect.poll(() => state.changes[3]).toEqual({ action: 'forget', id: 'home' });
@@ -795,4 +799,46 @@ test('network discovery shows service failures and hides radio controls without 
   state.faults = { 'network/': 503 };
   await button(page, 'Refresh').click();
   await expect(page.getByRole('alert')).toBeVisible();
+});
+
+test('log arrows follow blank lines, scrolling and a final line without a newline', async ({ page }) => {
+  const value = '\n' + 'line\n'.repeat(48) + 'end';
+  await management(page, { records: {
+    'logs/': { entries: [{ name: 'long.log', id: 'long', size: value.length, directory: false }] },
+    'logs/?path=long': { data: btoa(value) },
+  } });
+  await open(page);
+  await button(page, 'Logs').click();
+  await page.getByRole('button', { name: /long\.log/ }).click();
+  const area = page.getByRole('textbox', { name: 'long.log' });
+  await expect(area).toBeFocused();
+  await area.press('Control+Home');
+  await area.press('ArrowDown');
+  await area.press('ArrowUp');
+  await expect(area).toHaveJSProperty('selectionStart', 0);
+  for (let i = 0; i < 49; i++) await area.press('ArrowDown');
+  await expect(area).toHaveJSProperty('selectionStart', value.length - 3);
+  const offset = () => area.evaluate(field => field.scrollTop);
+  expect(await offset()).toBeGreaterThan(0);
+  for (let i = 0; i < 49; i++) await area.press('ArrowUp');
+  await expect(area).toHaveJSProperty('selectionStart', 0);
+  expect(await offset()).toBe(0);
+});
+
+test('System Settings offers only the advertised Security pages and returns to the category list', async ({ page }) => {
+  await management(page);
+  await page.route('**/api/v1/', route => route.fulfill({ json: { _links: {
+    'rpt:site': { href: '/api/v1/configuration/site/' },
+    'rpt:access-users': { href: '/api/v1/access/users/' },
+    'rpt:api-keys': { href: '/api/v1/access/api-keys/' },
+  } } }));
+  await page.route(/\/api\/v1\/access\/(users|api-keys)\/$/, route => route.fulfill({ json: { _links: { item: [] } } }));
+  await open(page);
+  const search = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await search.fill('security');
+  await expect(page.getByRole('heading', { name: 'Security', exact: true })).toBeVisible();
+  await button(page, 'Users and API Keys').click();
+  await expect(page.getByRole('heading', { name: 'Users and API Keys', level: 1 })).toBeFocused();
+  await button(page, 'Back').click();
+  await expect(page.getByRole('heading', { name: 'System Settings', level: 1 })).toBeFocused();
 });

@@ -365,7 +365,8 @@ test("signed-out Settings activation can move from Accounts to Application Setti
   const station = page.getByRole("banner");
   await expect(station.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
   const settings = station.getByRole("button", { name: "Controller Settings", exact: true });
-  await expect(settings).toHaveAttribute("aria-current", "page");
+  await expect(station.getByRole("button", { name: "System Settings", exact: true })).toHaveCount(0);
+  await expect(settings).not.toHaveAttribute("aria-current", "page");
   await settings.press("Enter");
   await expect(page).toHaveURL(/\?view=preferences$/);
   await expect(page.getByRole("main").getByRole("heading", { name: "Application Settings", exact: true })).toBeFocused();

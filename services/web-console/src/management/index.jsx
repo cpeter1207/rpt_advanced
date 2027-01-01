@@ -11,7 +11,7 @@ import { useDocument, message } from './service.js';
 import { Backups, Packages } from './resources.jsx';
 import './management.css';
 
-function Receipt({ api, target, t, onDenied, onActive, onComplete }) {
+function Receipt({ api, target, t, onDenied, onActive, onComplete, current }) {
   const [document, setDocument] = useState(null);
   const [offline, setOffline] = useState(false);
   useEffect(() => {
@@ -27,7 +27,7 @@ function Receipt({ api, target, t, onDenied, onActive, onComplete }) {
         const running = ['running', 'queued'].includes(body.receipt.state);
         onActive(running);
         if (!running) {
-          if (pending || ['configure_clock', 'service'].includes(body.configuration?.action?.action)) onComplete();
+          if (pending || current && ['configure_clock', 'service'].includes(body.configuration?.action?.action)) onComplete();
           if (body.receipt.state === 'succeeded' && body.configuration?.action?.action?.startsWith('upgrade_')) void checkConsoleUpdate();
           return;
         }
@@ -50,7 +50,7 @@ function Receipt({ api, target, t, onDenied, onActive, onComplete }) {
       request.abort();
       clearTimeout(timer);
     };
-  }, [api, target, onActive, onComplete, onDenied]);
+  }, [api, target, onActive, onComplete, onDenied, current]);
   const { configuration, receipt } = document ?? {};
   const result = receipt?.result;
   return <div role="status">
@@ -112,7 +112,7 @@ export default function Management({ back, accessViews, selectAccess, api, entry
     setReceipt(target);
     try {
       await api.write(entry, target, 'PUT', { create: true, body: { configuration: { action, submitted: true } } });
-      refresh();
+      if (!['configure_clock', 'service'].includes(action.action)) refresh();
     } catch (error) {
       if (error.status === 403) onDenied();
       else if (error.status < 500) {
@@ -169,7 +169,7 @@ export default function Management({ back, accessViews, selectAccess, api, entry
         <h2><ControlIcon name="diagnostics" />{t('management-history')}</h2>
         {saving ? <p role="status">{t('management-submitting')}</p> : jobs.length ?
           <ul className="management-list">{jobs.map(target => <li key={target}>
-            <Receipt {...props} target={target} onActive={target === selected ? setActive : ignoreActivity} onComplete={refresh} />
+            <Receipt {...props} target={target} current={target === selected} onActive={target === selected ? setActive : ignoreActivity} onComplete={refresh} />
           </li>)}</ul> : <p>{t('management-no-receipts')}</p>}
       </section>
     {confirmation && <SettingsModal t={t} title={t('management-' + confirmation.action)} onClose={() => ask(null)} showClose={false}>

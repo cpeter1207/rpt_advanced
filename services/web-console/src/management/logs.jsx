@@ -46,11 +46,11 @@ function readLine(event) {
   const start = caret === 0 ? 0 : value.lastIndexOf('\n', caret - 1) + 1;
   const end = value.indexOf('\n', caret);
   const down = event.key === 'ArrowDown';
+  event.preventDefault();
   if (down ? end === -1 : start === 0) return;
   const next = down ? end + 1 : start === 1 ? 0 : value.lastIndexOf('\n', start - 2) + 1;
   const limit = down ? value.indexOf('\n', next) : start - 1;
   const position = Math.min(next + caret - start, limit === -1 ? value.length : limit);
-  event.preventDefault();
   area.setSelectionRange(position, position);
   const height = parseFloat(getComputedStyle(area).lineHeight);
   const y = value.slice(0, next).split('\n').length * height;
