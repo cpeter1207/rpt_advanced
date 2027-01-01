@@ -1360,14 +1360,14 @@ test('a failed role roster can be reopened and a new role grants only the select
   });
 
   await page.goto('/');
-  const panel = await openNavigationPage(page, 'System Settings', 'Roles');
+  const panel = await openNavigationPage(page, 'System Settings');
   const notice = panel.getByRole('alert').getByText('The controller request failed.', { exact: true });
   await expect(notice).toBeFocused();
   await expect(panel.getByRole('button', { name: 'Add role', exact: true })).toHaveCount(0);
   expect(writes).toEqual([]);
   await openNavigationPage(page, 'Home');
   available = true;
-  await openNavigationPage(page, 'System Settings', 'Roles');
+  await openNavigationPage(page, 'System Settings');
   await panel.getByRole('button', { name: 'Add role', exact: true }).press('Enter');
   const editor = page.getByRole('dialog', { name: 'Add role', exact: true });
   await editor.getByLabel('Name', { exact: true }).fill('Local listener');
