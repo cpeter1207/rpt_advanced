@@ -1854,12 +1854,13 @@ fn pad_test_queues_one_local_stream_after_unkey() {
             .process_audio(true, false, &[], &mut audio);
         assert!(audio.iter().all(|sample| *sample == 0.0));
     }
-    for _ in 0..14 {
-        generation
-            .transmit()
-            .controller
-            .process_audio(false, false, &[], &mut audio);
+    // 640 ms of courtesy delay at 20 ms per callback. No speech during the wait.
+    let controller = &mut generation.transmit().controller;
+    for _ in 0..32 {
+        controller.process_audio(false, false, &[], &mut audio);
+        assert!(audio.iter().all(|sample| *sample == 0.0));
     }
+    controller.process_audio(false, false, &[], &mut audio);
     assert!(audio.iter().any(|sample| *sample != 0.0));
     drop(generation);
     assert!(runtime.stop(0));
@@ -5761,7 +5762,10 @@ fn terminal_link_dial_feedback_is_local_and_expires_on_new_peer_audio() {
             if interrupted {
                 controller.process_audio(false, true, &[], &mut [0.0; 48]);
             }
-            let mut audio = vec![0.0; 12_016];
+            let mut wait = vec![0.0; 640 * 48];
+            controller.process_audio(false, false, &[], &mut wait);
+            assert!(wait.iter().all(|sample| *sample == 0.0));
+            let mut audio = [0.0; 16];
             controller.process_audio(false, false, &[], &mut audio);
             let heard = audio.iter().filter(|&&sample| sample != 0.0).count();
             assert_eq!(heard, if local == PORT && !interrupted { 4 } else { 0 });
