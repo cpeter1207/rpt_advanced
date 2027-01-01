@@ -153,6 +153,15 @@ impl MappedCollector {
             consumed: Arc::new(false.into()),
         }))
     }
+    /// Submit an exact receiver pad binding through the normal grant and dispatch path
+    /// before the first test symbol arrives. Never displace an expired command.
+    pub(super) fn feed_receiver(&mut self, event: DigitEvent, grant: bool) -> Option<DigitOutcome> {
+        let completed = self.feed(event, grant);
+        if completed.is_none() && self.profile.language.starts_pad_test(&self.buffer, grant) {
+            return self.finish(grant);
+        }
+        completed
+    }
     pub fn feed(&mut self, event: DigitEvent, grant: bool) -> Option<DigitOutcome> {
         match event {
             DigitEvent::Lost => {
@@ -196,19 +205,57 @@ mod tests {
     use super::*;
     use crate::{config::resources::PortKey, link::PeerSignals};
 
+    fn test_profile(language: Arc<CommandLanguage>) -> Arc<CommandProfile> {
+        Arc::new(CommandProfile {
+            owner: ResourceScope::Port("00000000-0000-4000-8000-000000000001".parse().unwrap()),
+            public_key: PortKey::new("repeater"),
+            network_node: None,
+            echo_stations: 0,
+            route_generation: None,
+            language,
+        })
+    }
+
+    #[test]
+    fn only_an_authorized_unambiguous_receiver_pad_code_completes_early() {
+        use serde_json::json;
+
+        let language = |mappings| {
+            let site = json!({"mappings": mappings});
+            test_profile(Arc::new(
+                CommandLanguage::resolve(&site, &json!({})).unwrap(),
+            ))
+        };
+        let pad = language(json!({"pad_test": {"protected": true}}));
+        let mut local = MappedCollector::new(pad.clone(), 1);
+        let mut peer = MappedCollector::new(pad, 1);
+        let digit = |digit| DigitEvent::Digit { digit, now_ms: 1 };
+        for key in "*82".chars() {
+            assert!(local.feed_receiver(digit(key), false).is_none());
+            assert!(peer.feed(digit(key), true).is_none());
+        }
+        assert!(local.active());
+        let release = DigitEvent::Unkey { now_ms: 2 };
+        assert!(local.feed_receiver(release, false).is_none());
+        assert!(peer.active());
+
+        let overlap = language(json!({"longer": {
+            "command": "*821", "protected": true, "action": "start_pad_test"
+        }}));
+        let mut local = MappedCollector::new(overlap, 1);
+        for key in "*82".chars() {
+            assert!(local.feed_receiver(digit(key), true).is_none());
+        }
+        let Some(DigitOutcome::Mapped(input)) = local.feed_receiver(digit('1'), true) else {
+            panic!("the longer binding should complete");
+        };
+        assert_eq!(input.symbols.as_str(), "*821");
+    }
+
     #[test]
     fn mapped_receipts_distinguish_the_owner_generation_source_and_digits() {
         let language = Arc::new(CommandLanguage::standard());
-        let profile = || {
-            Arc::new(CommandProfile {
-                owner: ResourceScope::Port("00000000-0000-4000-8000-000000000001".parse().unwrap()),
-                public_key: PortKey::new("repeater"),
-                network_node: None,
-                echo_stations: 0,
-                route_generation: None,
-                language: Arc::clone(&language),
-            })
-        };
+        let profile = || test_profile(Arc::clone(&language));
         let collect = |profile, generation, digits: &str| {
             let mut collector = MappedCollector::new(profile, generation);
             for digit in digits.chars() {
@@ -254,14 +301,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let profile = Arc::new(CommandProfile {
-            owner: ResourceScope::Port("00000000-0000-4000-8000-000000000001".parse().unwrap()),
-            public_key: PortKey::new("repeater"),
-            network_node: None,
-            echo_stations: 0,
-            route_generation: None,
-            language: Arc::new(CommandLanguage::standard()),
-        });
+        let profile = test_profile(Arc::new(CommandLanguage::standard()));
         let collect = |reply| {
             let mut collector =
                 MappedCollector::new(Arc::clone(&profile), 1).with_phone(Some(reply));

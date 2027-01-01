@@ -1164,6 +1164,13 @@ impl TelemetryPlanner {
         }
         // No commit: cancelled envelopes remain owned until normal control-side retirement.
     }
+    /// Local operator replies follow the port's courtesy delay after RF unkey.
+    pub(super) fn command_response(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|media| !matches!(media.10, CommandCue::None))
+    }
+
     /// Whether the head occurrence may start its expired Morse despite receive activity.
     pub fn status_morse(&self) -> bool {
         self.status.as_ref().is_some_and(PreparedMedia::force_morse)

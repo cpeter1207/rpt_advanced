@@ -96,10 +96,11 @@ or service monitor to observe transmitted audio and transmitter release.
    and reload to verify speech; use an unavailable model to verify Morse.
    Restore the known-good media after each test. Do not change the legal station
    ID to an unrelated callsign.
-4. Assert carrier during file and speech IDs. Confirm immediate replacement by
-   Morse and no resumption of the interrupted recording after carrier ends.
-   Hold carrier before an ID is due: full duplex must use Morse; half duplex
-   must wait until reception ends before transmitting its ID.
+4. During a spoken ID in full duplex, key briefly up to the kerchunk limit
+   and release. Confirm speech continues. Key again past the limit and verify
+   the complete Morse replacement with no resumption of the interrupted ID.
+   A zero kerchunk limit retains immediate replacement. In half duplex the
+   transmitter must still wait until reception ends.
 5. Configure two distinguishable priorities with the same interval. Verify the
    higher-priority ID satisfies the lower one. Verify activity-based IDs stop
    during prolonged inactivity and unconditional IDs continue. For a

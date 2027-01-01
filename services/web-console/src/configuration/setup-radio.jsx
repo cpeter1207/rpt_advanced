@@ -122,16 +122,11 @@ export function PortSetupWizard({ api, entry, collection, existingPorts, existin
   }, [session, stage, receipt, checkSave]);
   const checkKind = result?.kind;
   const checkState = result?.state;
-  const dtmfDeemphasisChanged = observations?.dtmf_deemphasis_changed === true;
   useEffect(() => {
     if (checkKind && checkState) setChecks(current => ({ ...current, [checkKind]: checkState,
       ...(checkKind === 'dtmf_full' && (current.dtmf !== 'passed' || checkState === 'passed') && { dtmf: checkState }),
-      ...(checkKind === 'dtmf' && checkState === 'passed' && dtmfDeemphasisChanged && {
-        ...(current.voice === 'passed' && { voice: 'needs_verification' }),
-        ...(current.dtmf_full === 'passed' && { dtmf_full: 'needs_verification' }),
-      }),
     }));
-  }, [checkKind, checkState, dtmfDeemphasisChanged]);
+  }, [checkKind, checkState]);
   useEffect(() => {
     if (busy || closing || interfaceAction || !transmitTestStep || !transmitRequested || document.hidden || !Object.keys(liveGains).length) return;
     void run(async signal => {

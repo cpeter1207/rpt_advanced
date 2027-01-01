@@ -32,7 +32,7 @@ async function installCommissioning(page, { interfaces = () => [radio], multipor
   isActive = () => true, refuseStop = () => false, noiseState = () => 'passed', conflict, progress = () => undefined,
   transmitFailure = () => false, feedback = () => true, settings = {}, clearMeasurementOnStop = false,
   sa818Devices, sa818Readback, beforeSa818Program, beforeTransmitGain, beforeReference, beforeSignaling, beforeKeepalive, beforeMeasure,
-  leaseSeconds = 60, onSessionRead, talkButton, dtmfDeemphasis, ctcssPeak = () => 2400, portIdentity = {}, portModes,
+  leaseSeconds = 60, onSessionRead, talkButton, dtmfObservations, ctcssPeak = () => 2400, portIdentity = {}, portModes,
   independentReceiverChecks = false, existing, commissioningResponse, omitPresetCatalog = false,
   publishPort = () => true, phoneWritable = true, linksOnlyRoster = false, advertiseSite = true,
   omitSelectedPreset = false } = {}) {
@@ -125,8 +125,8 @@ async function installCommissioning(page, { interfaces = () => [radio], multipor
         }
       }
       if (talkButton) state.observations = { ...state.observations, cos: talkButton() !== Boolean(state.settings.cos_inverted) };
-      if (dtmfDeemphasis && ['dtmf', 'dtmf_full'].includes(state.result?.kind)) {
-        state.observations = { ...state.observations, ...dtmfDeemphasis() };
+      if (dtmfObservations && ['dtmf', 'dtmf_full'].includes(state.result?.kind)) {
+        state.observations = { ...state.observations, ...dtmfObservations() };
       }
       if (state.result?.kind === 'ctcss') {
         const peak = ctcssPeak();
@@ -293,7 +293,7 @@ test('a saved port opens the first setup option, releases a cancelled session an
   await panel.getByRole('button', { name: 'Save port', exact: true }).click();
   const rerun = panel.getByRole('button', { name: 'Run the setup wizard again', exact: true });
   await expect(rerun).toBeFocused();
-  await expect(rerun).toHaveAccessibleDescription('Port settings are active.');
+  await expect(rerun).toHaveAccessibleDescription('Port settings are active. Choose Home to monitor the port or select another category in Controller Settings to keep configuring it.');
   await rerun.click();
   await expect(callsign).toHaveValue('N0FIX');
   expect(writes.filter(({ body }) => body?.action === 'save')).toHaveLength(1);
@@ -1274,11 +1274,12 @@ test('commissioning stages separate tone wiring and tests the other voice output
     .toBeGreaterThan(writes.findIndex(({ body }) => body?.settings?.tone_output === 'a'));
 });
 
-test('commissioning reports the controller’s de-emphasis decision only during DTMF calibration', async ({ page }) => {
-  let decision;
-  let changed = false;
+test('commissioning explains DTMF retries and preserves verified voice calibration', async ({ page }) => {
+  let clipped = false;
+  let probe = { state: 'needs_verification', received: [] };
   const { dialog, writes } = await installCommissioning(page, {
-    dtmfDeemphasis: () => ({ dtmf_deemphasis: decision, dtmf_deemphasis_changed: changed }),
+    progress: kind => kind === 'dtmf' ? probe : undefined,
+    dtmfObservations: () => ({ adc_clipped: clipped }),
   });
   const next = dialog.getByRole('button', { name: 'Next', exact: true });
   await dialog.getByRole('button', { name: 'Test interface', exact: true }).click();
@@ -1290,24 +1291,18 @@ test('commissioning reports the controller’s de-emphasis decision only during 
   await next.click();
   await expect(dialog.getByRole('heading', { name: 'DTMF calibration', exact: true })).toBeFocused();
   await dialog.getByRole('button', { name: 'Start check', exact: true }).click();
+  await expect(dialog.getByText(/No keys decoded/)).toBeVisible();
+  probe = { state: 'needs_verification', received: ['1', 'A'] };
+  await expect(dialog.getByText(/Decoded keys.*1 A/)).toBeVisible();
+  await expect(dialog.getByText(/recording did not verify all four tones/)).toBeVisible();
+  clipped = true;
+  await expect(dialog.getByText(/Receive audio is clipping/)).toBeVisible();
+  clipped = false;
+  probe = { state: 'passed', received: ['1', 'A', 'D', '*'] };
+  await expect(dialog.getByText(/recording did not verify all four tones/)).toHaveCount(0);
   await expect(dialog.getByText(/Decoded keys.*1 A D \*/)).toBeVisible();
-  const receipt = dialog.getByRole('status').filter({ hasText: /de-emphasis|de-emphasized/ });
-  await expect(receipt).toHaveCount(0);
-  for (const [reported, displayed] of [
-    ['enabled', 'Receive de-emphasis enabled.'],
-    ['already_deemphasized', 'Receiver audio is already de-emphasized.'],
-    ['inconclusive', 'Receive de-emphasis needs verification.'],
-  ]) {
-    decision = reported;
-    await expect(receipt).toHaveText(displayed);
-  }
-  decision = 'enabled';
-  changed = true;
-  await expect(dialog.getByText(/Go back to repeat the voice check/)).toBeVisible();
   await next.click();
-  await expect(dialog.getByRole('heading', { name: 'Review and save the port' })).toBeFocused();
-  await expect(receipt).toHaveCount(0);
-  await expect(dialog.getByRole('listitem').filter({ hasText: 'Voice calibration' })).toContainText('Needs verification');
+  await expect(dialog.getByRole('listitem').filter({ hasText: 'Voice calibration' })).toContainText('Verified');
   expect(writes.filter(({ body }) => body?.action === 'measure' && body?.kind === 'dtmf')).toHaveLength(1);
 });
 
@@ -1810,7 +1805,6 @@ test('commissioning offers full-keypad verification with the complete DTMF promp
     commissioningResponse: ({ method, path, state }) => {
       if (updatedDecoder && method === 'GET' && path === session && state.result?.kind === 'dtmf_full') {
         state.result = { kind: 'dtmf', state: 'passed' };
-        state.observations.dtmf_deemphasis_changed = true;
       }
     } });
   const next = dialog.getByRole('button', { name: 'Next', exact: true });
@@ -1828,7 +1822,7 @@ test('commissioning offers full-keypad verification with the complete DTMF promp
   await expect(keypadCheck).toBeDisabled();
   await expect(dialog.getByText(/Decoded keys.*7 8 9 C \* 0 # D/)).toBeVisible();
   updatedDecoder = true;
-  await expect(keypadCheck).toBeEnabled();
+  await expect(keypadCheck).toBeDisabled();
   await next.click();
   await expect(dialog.getByRole('listitem').filter({ hasText: 'DTMF decoder' })).toContainText('Verified');
   expect(writes.filter(({ body }) => body?.kind === 'dtmf_full')).toHaveLength(1);

@@ -1,3 +1,10 @@
+rpt-advanced-console (0.1.0~alpha18) unstable; urgency=medium
+
+  * Guide operators through DTMF retries without changing receive de-emphasis.
+  * Announce where to go after saving an existing port in Controller Settings.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 01 Jan 2027 23:08:25 +0000
+
 rpt-advanced-console (0.1.0~alpha17) unstable; urgency=medium
 
   * Guide operators through sustained receive and idle calibration checks.

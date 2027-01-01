@@ -947,7 +947,7 @@ function ExistingPortSetup({ api, entry, owner, href, t, onSaved, onReadback }) 
     return { collection, identity: { callsign: fields?.callsign ?? '', name: fields?.name ?? '', mode } };
   }, [api, owner, href, round]);
   if (complete) return <>
-    <p id={completion} role="status">{t('config-radio-setup-saved-active')}</p>
+    <p id={completion} role="status">{t('config-radio-setup-saved-next')}</p>
     <button type="button" ref={rerun} aria-describedby={completion} onClick={() => { setRound(value => value + 1); setComplete(false); }}>
       {t('config-radio-setup-rerun')}
     </button>

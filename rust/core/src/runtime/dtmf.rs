@@ -803,7 +803,12 @@ impl DtmfCommands {
                 DigitEvent::Digit { now_ms, .. } | DigitEvent::Unkey { now_ms } => now_ms,
                 DigitEvent::Lost => 0,
             });
-            return self.mapped.as_mut()?.feed(event, grant);
+            let collector = self.mapped.as_mut()?;
+            return if self.peer_source {
+                collector.feed(event, grant)
+            } else {
+                collector.feed_receiver(event, grant)
+            };
         }
         if matches!(event, DigitEvent::Lost | DigitEvent::Digit { digit: '0'..='9' | 'A'..='D' | '*' | '#', .. })
         {

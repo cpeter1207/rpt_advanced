@@ -877,13 +877,14 @@ impl MessageCatalog {
             .chain(digits.chars().map(|symbol| Message::DtmfSymbol { symbol }));
         for message in fragments {
             let fragment = self.format(&message)?;
-            for (target, part) in [
-                (&mut forms.text, fragment.text),
-                (&mut forms.tts, fragment.tts),
-                (&mut forms.morse, fragment.morse),
+            // Separate spoken keys with a breath so a number is never read as a quantity.
+            for (target, part, separator) in [
+                (&mut forms.text, fragment.text, " "),
+                (&mut forms.tts, fragment.tts, ", "),
+                (&mut forms.morse, fragment.morse, " "),
             ] {
                 if !target.is_empty() {
-                    target.push(' ');
+                    target.push_str(separator);
                 }
                 target.push_str(&part);
             }

@@ -2992,6 +2992,30 @@ fn duplex_hang_and_partition_invariance() {
 }
 
 #[test]
+fn operator_reply_waits_exactly_the_configured_courtesy_delay_after_unkey() {
+    for delay in [0, 75, 640] {
+        let (mut node, mut control) = NodeController::new(
+            ControllerSettings {
+                courtesy_delay_ms: delay,
+                telemetry_duck_db: 0,
+                ..ControllerSettings::default()
+            },
+            vec![],
+            vec![],
+            CourtesySettings::default(),
+        )
+        .unwrap();
+        node.process_audio(true, false, &[], &mut [0.0; 48]);
+        assert!(control.queue_prepared_status(media(0.25, 1).with_command_response()));
+        let wait = samples(delay) as usize;
+        let mut output = vec![0.0; wait + 1];
+        node.process_audio(false, false, &[], &mut output);
+        assert!(output[..wait].iter().all(|sample| *sample == 0.0));
+        assert_eq!(output[wait], 0.25);
+    }
+}
+
+#[test]
 fn status_waits_for_every_receive_source_without_a_deadline() {
     for (local, linked, activity) in [
         (true, false, true),
@@ -3048,7 +3072,7 @@ fn unqualified_non_fm_local_receive_does_not_block_a_reply_but_peers_still_do() 
         .unwrap();
         node.set_remote_non_fm(non_fm);
         node.set_remote_unqualified_open(open);
-        node.set_nonlocal_source_activity(peer);
+        node.set_nonlocal_source_activity(peer, peer.then_some(0));
         node.now = 12_000;
         assert!(control.queue_prepared_status(media(0.75, 4)));
         let mut heard = false;
@@ -3062,7 +3086,7 @@ fn unqualified_non_fm_local_receive_does_not_block_a_reply_but_peers_still_do() 
 }
 
 #[test]
-fn started_status_switches_to_morse_when_receive_begins() {
+fn started_status_switches_to_morse_only_after_the_kerchunk_limit() {
     for (local, linked, activity) in [
         (true, false, true),
         (false, true, true),
@@ -3073,6 +3097,7 @@ fn started_status_switches_to_morse_when_receive_begins() {
                 full_duplex: true,
                 hang_ms: 0,
                 telemetry_duck_db: 0,
+                kerchunk_max_ms: 1,
                 ..ControllerSettings::default()
             },
             vec![],
@@ -3081,12 +3106,19 @@ fn started_status_switches_to_morse_when_receive_begins() {
         )
         .unwrap();
         node.now = 12_000;
-        assert!(control.queue_prepared_status(media(0.75, 4)));
+        assert!(control.queue_prepared_status(media(0.75, 160)));
         let mut first = [0.0];
         node.process_audio(false, false, &[], &mut first);
         assert_eq!(first, [0.75]);
-        let mut busy = [0.0; 96];
+        let mut burst = [0.0; 48];
+        node.process_audio_outputs(local, linked, activity, &[], &mut burst, None);
+        assert_eq!(burst, [0.75; 48], "the inclusive limit is still a kerchunk");
+        node.process_audio(false, false, &[], &mut first);
+        assert_eq!(first, [0.75], "unkey preserves speech and resets the timer");
+        let mut busy = [0.0; 144];
         let keyed = node.process_audio_outputs(local, linked, activity, &[], &mut busy, None);
+        assert_eq!(&busy[..48], &[0.75; 48]);
+        let busy = &busy[48..];
         assert!(keyed);
         assert!(busy.iter().any(|sample| *sample != 0.0));
         assert!(busy.iter().all(|sample| sample.abs() <= 0.502));

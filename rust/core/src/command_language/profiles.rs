@@ -598,6 +598,18 @@ impl CommandLanguage {
                 parameter: &digits[m.command.len()..],
             })
     }
+    /// A local pad test changes the meaning of every following key, including the
+    /// terminator. Keep normal longest-match collection for ambiguous bindings.
+    pub(crate) fn starts_pad_test(&self, digits: &str, grant: bool) -> bool {
+        self.match_completed(digits).is_some_and(|m| {
+            m.parameter.is_empty()
+                && matches!(m.mapping.decoder, Decoder::Fixed(Action::PadTest))
+                && (!m.mapping.protected || grant)
+        }) && !self
+            .mappings
+            .values()
+            .any(|m| m.active() && m.command.len() > digits.len() && m.command.starts_with(digits))
+    }
     /// Fixed message compositions admitted directly by mappings in this scope.
     pub fn mapping_messages(&self) -> impl Iterator<Item = &str> {
         self.mappings.values().filter_map(|m| match &m.decoder {

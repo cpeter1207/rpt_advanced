@@ -1801,7 +1801,7 @@ fn pad_test_queues_one_local_stream_after_unkey() {
     )
     .unwrap();
     assert!(matches!(
-        enter_mapping(&mut runtime, PORT, None, "*82#", 1),
+        enter_mapping(&mut runtime, PORT, None, "*82", 1),
         Ok(links::LinkEffect::None)
     ));
     for digit in "*#ABCD".chars() {
@@ -1817,7 +1817,7 @@ fn pad_test_queues_one_local_stream_after_unkey() {
         panic!("pad result")
     };
     runtime.queue_pad_test(PORT, &report).unwrap();
-    assert_eq!(*messages.lock().unwrap(), ["star pound A B C D"]);
+    assert_eq!(*messages.lock().unwrap(), ["star, pound, A, B, C, D"]);
     assert!(
         runtime
             .digit(PORT, DigitEvent::Unkey { now_ms: 3 })
