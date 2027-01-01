@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-advanced-management"
-version = "0.1.0-alpha6"
+version = "0.1.0-alpha7"
 dependencies = [
  "argon2",
  "base64",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "rptadv-store-maintenance"
-version = "0.1.0-alpha6"
+version = "0.1.0-alpha7"
 dependencies = [
  "libloading",
  "serde_json",

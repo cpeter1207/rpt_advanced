@@ -166,6 +166,18 @@ fn handle(
             reply(&system::cached_inventory()?);
             return Ok(());
         }
+        Call::Clock => {
+            reply(&system::clock_status()?);
+            return Ok(());
+        }
+        Call::Services => {
+            reply(&system::services::list()?);
+            return Ok(());
+        }
+        Call::Network { request } => {
+            reply(&system::network::handle(request)?);
+            return Ok(());
+        }
         Call::Logs { path } => {
             reply(&crate::api::logs::read(Path::new("/var/log"), &path)?);
             return Ok(());
@@ -244,6 +256,13 @@ fn execute(id: Uuid, task: &Task) -> Result<Value> {
                 Some((package_id, candidate_version)),
             ),
             Action::UpgradeAllPackages {} => system::execute(id, "upgrade_all_packages", None),
+            Action::ConfigureClock {
+                timezone,
+                pool,
+                ntp,
+                local_time,
+            } => system::configure_clock(timezone, pool, *ntp, local_time.as_deref()),
+            Action::Service { unit, operation } => system::services::apply(unit, operation),
             Action::RestartController {} => system::execute(id, "restart_controller", None),
             Action::RebootHost {} => system::execute(id, "reboot_host", None),
         },

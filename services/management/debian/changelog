@@ -1,3 +1,9 @@
+rpt-advanced-management (0.1.0~alpha7-1) trixie; urgency=medium
+
+  * Manage clock, services and network connections through the authorized worker.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 31 Dec 2026 23:00:00 +0000
+
 rpt-advanced-management (0.1.0~alpha6-1) trixie; urgency=medium
 
   * Cache package inventory, refresh indexes and serialize package actions.

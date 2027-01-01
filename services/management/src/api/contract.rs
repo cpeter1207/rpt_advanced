@@ -6,6 +6,9 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("", "root", ""),
     ("health/", "health", ""),
     ("openapi.json", "describedby", ""),
+    ("clock/", "clock", ""),
+    ("services/", "services", ""),
+    ("network/", "network", "Network"),
     ("logs/", "logs", ""),
     ("packages/", "packages", ""),
     ("packages/{package_id}/", "package", ""),
@@ -67,6 +70,7 @@ pub(super) fn schema() -> Value {
         if fields==["profile"] {props["path"]=json!({"type":"string"});}
         json!({"type":"object","required":([vec!["kind"],fields].concat()),"properties":props,"additionalProperties":false})
     }).collect::<Vec<_>>())});
+    schemas["Network"] = json!({"type":"object","required":["action"],"properties":{"action":{"enum":["configure","connect","join","forget"]}}});
     for (path, rel, edit) in ROUTES {
         let mut methods = json!({});
         for method in ["get", "put", "patch"] {
@@ -77,6 +81,12 @@ pub(super) fn schema() -> Value {
                 json!({"name":key,"in":"path","required":true,"schema":{"type":"string"}})).collect::<Vec<_>>();
             let mut operation = json!({"operationId":format!("{method}-{rel}"),
                 "responses":{"200":{"description":"Current representation"},"default":{"description":"Structured error"}}});
+            if *path == "network/" {
+                if method == "patch" {
+                    continue;
+                }
+                params.push(json!({"name":"scan","in":"query","schema":{"type":"boolean"}}));
+            }
             if *path == "logs/" {
                 params.push(json!({"name":"path","in":"query","schema":{"type":"string"}}));
                 params.push(json!({"name":"at","in":"query","schema":{"type":"string"}}));

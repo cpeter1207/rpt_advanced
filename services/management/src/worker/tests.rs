@@ -362,3 +362,26 @@ fn service_inventory_and_actions_use_the_same_authenticated_worker() {
     assert_eq!(job.body["receipt"]["result"]["unit"], "nginx.service");
     assert_eq!(job.body["receipt"]["result"]["operation"], "restart");
 }
+
+#[test]
+fn host_settings_worker_dispatches_only_to_fixture_tools() {
+    system::clock::tests::fixture();
+    system::network::tests::mock();
+    let mut answer = Value::Null;
+    for query in [
+        Call::Clock,
+        Call::Network {
+            request: Value::Null,
+        },
+    ] {
+        handle(Path::new("/"), query, |row| answer = row.clone(), execute).unwrap();
+    }
+    assert!(answer["devices"].is_array());
+    let edit = Action::ConfigureClock {
+        timezone: "Etc/UTC".to_owned(),
+        pool: "".to_owned(),
+        ntp: true,
+        local_time: None,
+    };
+    execute(Uuid::new_v4(), &Task::Manual(edit)).unwrap();
+}
