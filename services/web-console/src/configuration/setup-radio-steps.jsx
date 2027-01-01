@@ -219,8 +219,9 @@ export function InterfaceStep({ devices, selected, setSelected, manual, setManua
   const usb = usbDescription(device?.usb_identity);
   const controlNote = typeof device?.control_note === 'string' ? device.control_note : undefined;
   const testAvailable = Boolean(preset) || !typedWiring && !controlNote;
-  const voiceOutput = draft.tone_output === 'a' ? 'tx_b_gain' : draft.tone_output === 'b' || capabilities.tx_a_gain
-    ? 'tx_a_gain' : 'tx_b_gain';
+  const voiceOutput = ['a', 'shared_b'].includes(draft.tone_output) ? 'tx_b_gain'
+    : draft.tone_output === 'b' || capabilities.tx_a_gain
+      ? 'tx_a_gain' : 'tx_b_gain';
   const checked = session?.observations;
   const requested = transmitRequested ?? (checked?.ptt_requested === true);
   const liveGain = requested ? adjustTransmitGain : undefined;
@@ -344,7 +345,8 @@ export function InterfaceStep({ devices, selected, setSelected, manual, setManua
           value={draft.tx_preemphasis} change={value => update('tx_preemphasis', value)} />}
         {session.interface?.audio?.playback_channels >= 2 && <Choice name={t('config-radio-setup-transmit-wiring')}
           value={draft.tone_output ?? 'shared'} change={value => update('tone_output', value)} options={[
-            ['shared', t('config-radio-setup-wiring-shared')], ['b', t('config-radio-setup-wiring-tone-b')],
+            ['shared', t('config-radio-setup-wiring-shared')], ['shared_b', t('config-radio-setup-wiring-shared-b')],
+            ['b', t('config-radio-setup-wiring-tone-b')],
             ['a', t('config-radio-setup-wiring-tone-a')],
           ]} />}
         {capabilities.capture_gain && <GainInputs {...{ draft, update, limits, t }} keys={['capture_gain']} disabled={noiseLocked} />}
@@ -529,7 +531,8 @@ export function TransmitToneStep({ draft, capabilities, busy, observations, test
   const requested = observations?.ptt_requested === true;
   const ctcss = setupToneFamily(draft, 'tx') === 'ctcss';
   const levelDraft = ctcss && draft.tx_signaling_level_dbfs == null ? { ...draft, tx_signaling_level_dbfs: -24.5 } : draft;
-  const sharedPreviewCapped = ctcss && requested && draft.tone_output === 'shared' && levelDraft.tx_signaling_level_dbfs > -3.1;
+  const sharedPreviewCapped = ctcss && requested && ['shared', 'shared_b'].includes(draft.tone_output)
+    && levelDraft.tx_signaling_level_dbfs > -3.1;
   return <>
     <p>{t(ctcss ? 'config-radio-setup-instructions-ctcss-transmit' : 'config-radio-setup-instructions-signaling')}</p>
     <SetupObservations fields={transmitReadings} {...{ observations, t }} />

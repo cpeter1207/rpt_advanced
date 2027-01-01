@@ -237,6 +237,8 @@ pub enum ToneOutput {
     /// Send on the voice output.
     #[default]
     Shared,
+    /// Send voice and signaling together on stereo output B only.
+    SharedB,
     /// Send on a separate output A.
     A,
     /// Send on a separate output B.
@@ -273,9 +275,9 @@ pub struct Settings {
     pub ptt_inverted: bool,
     /// Analog capture mixer value.
     pub capture_gain: Option<u16>,
-    /// Analog DAC A mixer value.
+    /// Analog Output A mixer value.
     pub tx_a_gain: Option<u16>,
-    /// Analog DAC B mixer value.
+    /// Analog Output B mixer value.
     pub tx_b_gain: Option<u16>,
     /// Receive voice gain in dB.
     pub rx_gain_db: f64,

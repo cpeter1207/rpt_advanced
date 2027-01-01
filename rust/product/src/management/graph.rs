@@ -765,7 +765,7 @@ mod factory_profile_tests {
             profiles.port(id).unwrap(),
         );
         assert_eq!(initial.settings.mode, Mode::Simplex);
-        assert_eq!(initial.settings.tone_output, ToneOutput::Shared);
+        assert_eq!(initial.settings.tone_output, ToneOutput::SharedB);
         let settings = Settings {
             rx_gain_db: -1.0,
             ..initial.settings.clone()
@@ -829,6 +829,18 @@ mod factory_profile_tests {
         .unwrap();
         tx.insert("output_b_assignment".into(), json!("composite"));
         assert_eq!(graph.section_fields(audio).unwrap(), tx);
+        let shared_manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let shared = graph.assemble(&shared_manifest).unwrap();
+        let profiles = shared.resolve_radio_profiles().unwrap();
+        let reopened = crate::management::commissioning::seed_existing(
+            &mut Settings::default(),
+            profiles.port(id).unwrap(),
+        );
+        assert_eq!(reopened.settings.tone_output, ToneOutput::SharedB);
+        assert_eq!(
+            serde_json::to_value(reopened.settings.tone_output).unwrap(),
+            "shared_b"
+        );
 
         settings.mode = Mode::SimplexRepeater;
         settings.tone_output = ToneOutput::A;

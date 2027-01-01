@@ -3684,6 +3684,7 @@ mod tests {
         use OutputRoute::*;
         for (channels, routes) in [
             (2, [Composite, Disabled]),
+            (2, [Disabled, Composite]),
             (2, [Tone, Voice]),
             (2, [Voice, Tone]),
             (1, [Composite, Composite]),
@@ -3727,6 +3728,7 @@ mod tests {
             .unwrap();
         for (routes, expected) in [
             ([Tone, Voice], [Disabled, Voice]),
+            ([Disabled, Composite], [Disabled, Voice]),
             ([Voice, Tone], [Voice, Disabled]),
         ] {
             let mut profile = baseline.clone();
