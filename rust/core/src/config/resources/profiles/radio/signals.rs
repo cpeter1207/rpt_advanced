@@ -289,7 +289,7 @@ impl RxSignals {
                 tones: Tones::read(v, ctcss && binding.source == SignalSource::Dsp, true, w),
                 binding,
                 gain_db: v.number(&["ctcss", "gain_db"], 0.0),
-                relaxed: v.flag(&["ctcss", "relaxed"], true),
+                relaxed: v.flag(&["ctcss", "relaxed"], false),
                 override_enabled: !network_hub && v.flag(&["ctcss", "override"], false),
             },
             dcs: RxDcs {
