@@ -3,7 +3,7 @@ use super::*;
 use crate::system::tests::root;
 use std::fs;
 
-fn fixture() {
+pub(crate) fn fixture() -> std::path::PathBuf {
     fs::write(
         root().join("usr/bin/systemctl"),
         r#"set -eu
@@ -23,6 +23,7 @@ esac"#,
         root().join("units"),
         "nginx.service loaded active running Web server\nlogger@home.service loaded active running Log daemon\nbad.service loaded failed failed Error\nmissing.service not-found inactive dead n/a\nother.socket loaded active running Socket\n",
     ).unwrap();
+    root()
 }
 
 #[test]

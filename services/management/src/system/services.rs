@@ -121,4 +121,4 @@ pub fn apply(unit: &str, operation: &str) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
