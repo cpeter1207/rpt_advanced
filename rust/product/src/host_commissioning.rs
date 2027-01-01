@@ -2452,10 +2452,9 @@ impl Host {
                 !check.passed && (check.adjusted || check.clipped || now >= check.expires)
             }
             _ => false,
-        }) {
-            if self.restore_commissioning_profile().is_err() {
-                self.commissioning.as_mut().expect("retained owner").closing = true;
-            }
+        }) && self.restore_commissioning_profile().is_err()
+        {
+            self.commissioning.as_mut().expect("retained owner").closing = true;
         }
     }
 
