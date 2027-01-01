@@ -121,11 +121,6 @@ fn storage_and_service_failures_are_reported() {
     );
     assert!(!timesync().with_extension("tmp").exists());
     fs::remove_dir(timesync()).unwrap();
-    fs::write(
-        path("usr/bin/systemctl"),
-        r#"cd "$(dirname "$0")/../.."
-echo "$@" >>changes"#,
-    )
-    .unwrap();
+    fs::write(path("usr/bin/systemctl"), "exit 1").unwrap();
     assert_eq!(configure_clock("Etc/UTC", "", true, None), Err(UNAVAILABLE));
 }
