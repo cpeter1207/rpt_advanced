@@ -829,9 +829,8 @@ mod factory_profile_tests {
         .unwrap();
         tx.insert("output_b_assignment".into(), json!("composite"));
         assert_eq!(graph.section_fields(audio).unwrap(), tx);
-        let shared = graph
-            .assemble(&graph.manifest(fresh().unwrap()).unwrap())
-            .unwrap();
+        let shared_manifest = graph.manifest(fresh().unwrap()).unwrap();
+        let shared = graph.assemble(&shared_manifest).unwrap();
         let profiles = shared.resolve_radio_profiles().unwrap();
         let reopened = crate::management::commissioning::seed_existing(
             &mut Settings::default(),
