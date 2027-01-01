@@ -168,6 +168,25 @@ impl Driver {
             .unwrap();
     }
 
+    // Let the receive probe expire while its wizard session remains active.
+    // Calibration spans multiple lease renewals, even without a keyed signal.
+    fn expire_receive_probe(&self, host: &mut Host) {
+        let owner = host.commissioning.as_ref().unwrap();
+        let mut remaining = owner
+            .measurement
+            .as_ref()
+            .unwrap()
+            .expires
+            .saturating_sub(owner.callbacks.now());
+        while remaining >= LEASE_MS / 2 {
+            self.advance_pcm_clock(host, LEASE_MS / 2);
+            let callbacks = &host.commissioning.as_ref().unwrap().callbacks;
+            callbacks.drive.keepalive(callbacks.now());
+            remaining -= LEASE_MS / 2;
+        }
+        self.advance_pcm_clock(host, remaining + 1);
+    }
+
     fn feed(&self, keyed: bool, mut pcm: [f32; 480]) {
         self.feed_block(keyed, &mut pcm);
     }
@@ -1835,7 +1854,7 @@ fn commissioning_native_retires_expired_receive_checks_when_the_uart_is_lost() {
         let owner = host.commissioning.as_mut().unwrap();
         owner.sa818_monitor = Some(programmed.clone());
         owner.sa818_monitor_suspended = kind == Measurement::Cos;
-        driver.advance_pcm_clock(&mut host, receive_check_window(kind) + 1);
+        driver.expire_receive_probe(&mut host);
         assert!(matches!(
             host.input_commissioning(session, Input::Keepalive, None),
             Err(RuntimeError::MissingNode)
@@ -3068,13 +3087,7 @@ fn commissioning_native_retires_ctcss_after_a_refused_trial_or_restore() {
             if !clip {
                 let owner = host.commissioning.as_ref().unwrap();
                 let original_gain = owner.settings.ctcss_gain_db;
-                let remaining = owner
-                    .measurement
-                    .as_ref()
-                    .unwrap()
-                    .expires
-                    .saturating_sub(owner.callbacks.now());
-                driver.advance_pcm_clock(&mut host, remaining + 1);
+                driver.expire_receive_probe(&mut host);
                 let expired = feedback(&mut host, meters).unwrap();
                 assert_eq!(
                     expired.result.unwrap().state,
@@ -3304,7 +3317,7 @@ fn commissioning_native_uses_verified_cos_after_filtered_noise_and_dsp_expiry() 
     );
 
     send(&mut host, Input::Measure(Measurement::Squelch));
-    driver.advance_pcm_clock(&mut host, receive_check_window(Measurement::Squelch) + 1);
+    driver.expire_receive_probe(&mut host);
     driver.feed(false, [0.0; 480]);
     let fallback = send(&mut host, Input::Keepalive);
     assert_eq!(
@@ -3420,7 +3433,7 @@ fn commissioning_native_keeps_verified_dsp_during_cos_probe_and_rejects_uart_los
     assert!(!manual.observations.hardware_cos_verified);
 
     send(&mut host, Input::Measure(Measurement::Squelch));
-    driver.advance_pcm_clock(&mut host, receive_check_window(Measurement::Squelch) + 1);
+    driver.expire_receive_probe(&mut host);
     let expired = sense(&mut host, meters);
     assert_eq!(
         expired.result.unwrap().state,
