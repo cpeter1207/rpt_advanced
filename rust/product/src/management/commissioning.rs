@@ -196,15 +196,17 @@ fn transmit_routes(
     output: radio::ToneOutput,
     signaling: bool,
 ) -> Result<(&'static str, &'static str), Fault> {
-    use radio::ToneOutput::{A, B, Shared};
+    use radio::ToneOutput::{A, B, Shared, SharedB};
 
     let mono = playback_channels == Some(1);
     Ok(match (mono, output, signaling) {
         // Mono playback averages A and B. Give both lanes the calibrated signal.
         (true, Shared, true) => ("composite", "composite"),
         (true, Shared, false) => ("voice", "voice"),
-        (true, A | B, _) => return Err(Fault::Invalid),
+        (true, A | B | SharedB, _) => return Err(Fault::Invalid),
         (false, Shared, true) => ("composite", "disabled"),
+        (false, SharedB, true) => ("disabled", "composite"),
+        (false, SharedB, false) => ("disabled", "voice"),
         (false, A, true) => ("tone", "voice"),
         (false, B, true) => ("voice", "tone"),
         (false, A, false) => ("disabled", "voice"),
@@ -276,6 +278,10 @@ pub(super) fn seed_existing(
     settings.tone_output = match profile.tx_audio.routes {
         [OutputRoute::Tone, _] => ToneOutput::A,
         [_, OutputRoute::Tone] => ToneOutput::B,
+        [
+            OutputRoute::Disabled,
+            OutputRoute::Voice | OutputRoute::Composite,
+        ] => ToneOutput::SharedB,
         _ => ToneOutput::Shared,
     };
     let family = |ctcss, dcs| {
@@ -554,7 +560,10 @@ pub(super) fn stage_sections(
         tx_audio["output_a_assignment"] = json!(a);
         tx_audio["output_b_assignment"] = json!(b);
     } else if signaling
-        && settings.tone_output == radio::ToneOutput::Shared
+        && matches!(
+            settings.tone_output,
+            radio::ToneOutput::Shared | radio::ToneOutput::SharedB
+        )
         && let Some(saved) =
             saved.filter(|saved| saved.settings.transmit_tone_family() == ToneFamily::None)
     {
@@ -1404,7 +1413,7 @@ pub(super) fn fixture_hardware() -> PortHardware {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use radio::ToneOutput::{A, B, Shared};
+    use radio::ToneOutput::{A, B, Shared, SharedB};
 
     #[test]
     fn commissioning_pending_save_outlives_its_hardware_lease() {
@@ -1517,6 +1526,15 @@ mod tests {
 
     #[test]
     fn commissioning_reference_and_signaling_keep_the_same_voice_lane() {
+        assert_eq!(
+            transmit_routes(Some(2), SharedB, true),
+            Ok(("disabled", "composite"))
+        );
+        assert_eq!(
+            transmit_routes(Some(2), SharedB, false),
+            Ok(("disabled", "voice"))
+        );
+        assert_eq!(transmit_routes(Some(1), SharedB, true), Err(Fault::Invalid));
         assert_eq!(
             transmit_routes(Some(2), Shared, true),
             Ok(("composite", "disabled"))

@@ -237,6 +237,8 @@ pub enum ToneOutput {
     /// Send on the voice output.
     #[default]
     Shared,
+    /// Send voice and signaling together on stereo output B only.
+    SharedB,
     /// Send on a separate output A.
     A,
     /// Send on a separate output B.
