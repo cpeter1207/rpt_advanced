@@ -140,3 +140,28 @@ fn invalid_data_is_handled_without_leaking_output() {
     .unwrap();
     assert_eq!(profiles(), Err(DOWN));
 }
+
+#[test]
+fn discovery_skips_incomplete_rows_and_preserves_each_radio_and_security_mode() {
+    fs::write(
+        super::super::tests::root().join("usr/bin/nmcli"),
+        r#"case "$*" in
+    *"device status") printf 'eth0:ethernet:connected\nwlan0:wifi:disconnected:\n' ;;
+    *"wifi list --rescan yes")
+        printf 'wlan0:partial:WPA2\nwlan0:Camp:WPA2:92\nwlan1:Camp:WPA2:87\nwlan0:Camp:--:66\n' ;;
+esac"#,
+    )
+    .unwrap();
+    assert_eq!(
+        devices().unwrap(),
+        vec![json!({"name":"wlan0","type":"wifi","state":"disconnected","connection":""})]
+    );
+    assert_eq!(
+        scan().unwrap(),
+        vec![
+            json!({"device":"wlan0","ssid":"Camp","security":"WPA2","signal":"92"}),
+            json!({"device":"wlan1","ssid":"Camp","security":"WPA2","signal":"87"}),
+            json!({"device":"wlan0","ssid":"Camp","security":"--","signal":"66"}),
+        ]
+    );
+}
