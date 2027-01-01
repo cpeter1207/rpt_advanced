@@ -1,3 +1,9 @@
+rpt-advanced-console (0.1.0~alpha17) unstable; urgency=medium
+
+  * Guide operators through sustained receive and idle calibration checks.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 01 Jan 2027 16:49:03 +0000
+
 rpt-advanced-console (0.1.0~alpha16) unstable; urgency=medium
 
   * Offer shared voice and signaling on Output B and calibrate the selected output.

@@ -250,7 +250,7 @@ Receive signaling options:
 | `ctcss_source` | `dsp` | CTCSS/DCS indication source: `disabled`, `dsp`, CM119 GPIO, or parallel input; GPIO and parallel sources accept normal or inverted polarity. |
 | `receive_ctcss_tones_hz` | `100.0` | Comma-separated allowed CTCSS tones from the supported decoder table. |
 | `ctcss_decoder_gain_db` | `0` | Gain applied before native CTCSS decoding; −60 to +24 dB. |
-| `ctcss_relaxed` | `yes` | Enable relaxed CTCSS decode tolerance. |
+| `ctcss_relaxed` | `no` | Enable relaxed CTCSS decode tolerance. |
 | `ctcss_override` | `no` | Permit carrier qualification without a decoded CTCSS tone when override behavior is requested. |
 | `dcs_receive_code` | `023N` | Three-digit octal DCS code and polarity (`N` normal or `I` inverted). |
 | `squelch_level` | `500` | Native DSP noise-squelch threshold on the 0–999 scale. |

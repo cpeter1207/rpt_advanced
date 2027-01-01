@@ -1227,13 +1227,19 @@ fn commissioning_native_stages_noise_squelch_and_saves_the_verified_threshold() 
     meters.carrier = true;
     *driver.meters.lock().unwrap() = Some(meters);
     read(&mut host);
-    std::thread::sleep(Duration::from_millis(SQUELCH_STABLE_MS + 2));
+    for _ in 0..DSP_VERIFY_MS / 300 {
+        driver.advance_pcm_clock(&mut host, 300);
+        read(&mut host);
+    }
     assert_eq!(read(&mut host).result.unwrap().prompt, Some(UnkeyRadio));
 
     meters.carrier = false;
     *driver.meters.lock().unwrap() = Some(meters);
     read(&mut host);
-    std::thread::sleep(Duration::from_millis(SQUELCH_STABLE_MS + 2));
+    for _ in 0..DSP_VERIFY_MS / 300 {
+        driver.advance_pcm_clock(&mut host, 300);
+        read(&mut host);
+    }
     let verified = read(&mut host);
     assert_eq!(verified.result.unwrap().state, MeasurementState::Passed);
     assert!(verified.observations.dsp_squelch_verified);
@@ -1460,8 +1466,10 @@ fn commissioning_native_verifies_a_ctcss_gain_trial_before_retaining_it() {
         read(&mut host, meters).result.unwrap().prompt,
         Some(HoldCarrier)
     );
-    std::thread::sleep(Duration::from_millis(CTCSS_SETTLE_MS + 2));
-    read(&mut host, meters);
+    for _ in 0..2 {
+        driver.advance_pcm_clock(&mut host, CTCSS_SETTLE_MS / 2 + 1);
+        read(&mut host, meters);
+    }
     std::thread::sleep(Duration::from_millis(CTCSS_LEVEL_WINDOW_MS + 2));
     assert_eq!(read(&mut host, meters).settings.ctcss_gain_db, 0.0);
     assert!(
@@ -1478,9 +1486,16 @@ fn commissioning_native_verifies_a_ctcss_gain_trial_before_retaining_it() {
 
     meters.ctcss_peak_codes = 2400;
     meters.decoded_ctcss = true;
-    std::thread::sleep(Duration::from_millis(CTCSS_SETTLE_MS + 2));
-    read(&mut host, meters);
+    for _ in 0..2 {
+        driver.advance_pcm_clock(&mut host, CTCSS_SETTLE_MS / 2 + 1);
+        read(&mut host, meters);
+    }
     std::thread::sleep(Duration::from_millis(CTCSS_LEVEL_WINDOW_MS + 2));
+    read(&mut host, meters);
+    for _ in 0..DSP_VERIFY_MS / 300 {
+        driver.advance_pcm_clock(&mut host, 300);
+        read(&mut host, meters);
+    }
     let locked = read(&mut host, meters);
     assert_eq!(locked.observations.ctcss_detected, Some(true));
     assert_eq!(locked.observations.ctcss_decoder_peak_codes, Some(2400.0));
@@ -1490,6 +1505,10 @@ fn commissioning_native_verifies_a_ctcss_gain_trial_before_retaining_it() {
     meters.carrier = false;
     meters.decoded_ctcss = false;
     meters.ctcss_peak_codes = 0;
+    for _ in 0..=DSP_VERIFY_MS / 300 {
+        read(&mut host, meters);
+        driver.advance_pcm_clock(&mut host, 300);
+    }
     let verified = read(&mut host, meters);
     let gain = verified.settings.ctcss_gain_db;
     assert_eq!(verified.result.unwrap().state, MeasurementState::Passed);
@@ -1543,8 +1562,10 @@ fn commissioning_native_clears_lost_ctcss_meter_evidence_before_confirming_lock(
         observe(&mut host, meters).result.unwrap().prompt,
         Some(HoldCarrier)
     );
-    driver.advance_pcm_clock(&mut host, CTCSS_SETTLE_MS + 1);
-    observe(&mut host, meters);
+    for _ in 0..2 {
+        driver.advance_pcm_clock(&mut host, CTCSS_SETTLE_MS / 2 + 1);
+        observe(&mut host, meters);
+    }
     driver.advance_pcm_clock(&mut host, CTCSS_LEVEL_WINDOW_MS + 1);
     let available = observe(&mut host, meters);
     assert_eq!(
@@ -1568,12 +1589,21 @@ fn commissioning_native_clears_lost_ctcss_meter_evidence_before_confirming_lock(
         Some(HoldCarrier)
     );
     driver.advance_pcm_clock(&mut host, CTCSS_LEVEL_WINDOW_MS + 1);
+    observe(&mut host, meters);
+    for _ in 0..DSP_VERIFY_MS / 300 {
+        driver.advance_pcm_clock(&mut host, 300);
+        observe(&mut host, meters);
+    }
     let locked = observe(&mut host, meters);
     assert_eq!(locked.observations.ctcss_decoder_peak_codes, Some(2400.0));
     assert_eq!(locked.result.unwrap().prompt, Some(UnkeyRadio));
     meters.carrier = false;
     meters.decoded_ctcss = false;
     meters.ctcss_peak_codes = 0;
+    for _ in 0..=DSP_VERIFY_MS / 300 {
+        observe(&mut host, meters);
+        driver.advance_pcm_clock(&mut host, 300);
+    }
     let verified = observe(&mut host, meters);
     assert_eq!(verified.result.unwrap().state, MeasurementState::Passed);
     assert_eq!(verified.settings.ctcss_gain_db, 0.0);
@@ -1767,14 +1797,20 @@ fn commissioning_native_retires_expired_receive_checks_when_the_uart_is_lost() {
             driver.feed(false, [0.0; 480]);
             send(&mut host, Input::Keepalive);
             driver.advance_pcm_clock(&mut host, FRESH_MS + 1);
-            for carrier in [false, true, false] {
+            for (carrier, duration) in [
+                (false, SQUELCH_STABLE_MS),
+                (true, DSP_VERIFY_MS),
+                (false, DSP_VERIFY_MS),
+            ] {
                 meters.carrier = carrier;
                 *driver.meters.lock().unwrap() = Some(meters);
                 driver.feed(carrier, [0.0; 480]);
                 send(&mut host, Input::Keepalive);
-                driver.advance_pcm_clock(&mut host, SQUELCH_STABLE_MS + 1);
-                driver.feed(carrier, [0.0; 480]);
-                send(&mut host, Input::Keepalive);
+                for _ in 0..duration.div_ceil(300) {
+                    driver.advance_pcm_clock(&mut host, 300);
+                    driver.feed(carrier, [0.0; 480]);
+                    send(&mut host, Input::Keepalive);
+                }
             }
             assert!(
                 send(&mut host, Input::Keepalive)
@@ -3020,8 +3056,10 @@ fn commissioning_native_retires_ctcss_after_a_refused_trial_or_restore() {
         meters.carrier = true;
         meters.ctcss_peak_codes = 600;
         feedback(&mut host, meters).unwrap();
-        driver.advance_pcm_clock(&mut host, CTCSS_SETTLE_MS + 1);
-        feedback(&mut host, meters).unwrap();
+        for _ in 0..2 {
+            driver.advance_pcm_clock(&mut host, CTCSS_SETTLE_MS / 2 + 1);
+            feedback(&mut host, meters).unwrap();
+        }
         driver.advance_pcm_clock(&mut host, CTCSS_LEVEL_WINDOW_MS + 1);
 
         if !refuse_trial {
@@ -3396,11 +3434,17 @@ fn commissioning_native_keeps_verified_dsp_during_cos_probe_and_rejects_uart_los
     driver.advance_pcm_clock(&mut host, SQUELCH_SAMPLE_MS + 1);
     sense(&mut host, meters);
     driver.advance_pcm_clock(&mut host, FRESH_MS + 1);
-    for carrier in [false, true, false] {
+    for (carrier, duration) in [
+        (false, SQUELCH_STABLE_MS),
+        (true, DSP_VERIFY_MS),
+        (false, DSP_VERIFY_MS),
+    ] {
         meters.carrier = carrier;
         sense(&mut host, meters);
-        driver.advance_pcm_clock(&mut host, SQUELCH_STABLE_MS + 1);
-        sense(&mut host, meters);
+        for _ in 0..duration.div_ceil(300) {
+            driver.advance_pcm_clock(&mut host, 300);
+            sense(&mut host, meters);
+        }
     }
     let verified = sense(&mut host, meters);
     assert_eq!(verified.result.unwrap().state, MeasurementState::Passed);

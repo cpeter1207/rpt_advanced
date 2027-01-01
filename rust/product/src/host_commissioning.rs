@@ -55,6 +55,7 @@ const VOICE_OBSERVATION_FRAMES: u64 =
 const CTCSS_SETTLE_MS: u64 = 500;
 const CTCSS_LEVEL_WINDOW_MS: u64 = 300;
 const CTCSS_LOCK_MS: u64 = 300;
+const DSP_VERIFY_MS: u64 = 30_000;
 const CTCSS_MAX_GAIN_STEPS: u8 = 6;
 const CTCSS_TARGET_CODES: std::ops::RangeInclusive<f64> = 2_300.0..=2_500.0;
 
@@ -626,6 +627,7 @@ struct Check {
     idle_discriminator_noise: Option<i32>,
     tested_squelch_level: Option<u16>,
     squelch_state_since: Option<u64>,
+    last_detector_sample: Option<u64>,
     raw_peak: f32,
     original_clips: Option<u64>,
     clipped: bool,
@@ -670,6 +672,7 @@ impl Check {
             idle_discriminator_noise: None,
             tested_squelch_level: None,
             squelch_state_since: None,
+            last_detector_sample: None,
             raw_peak: 0.0,
             clipped: false,
             adjusted: false,
@@ -709,11 +712,32 @@ impl Check {
         }
     }
 
+    // Count fresh receiver observations, independent of the wizard's polling interval.
+    fn detector_sample(&mut self, at: u64) {
+        if self
+            .last_detector_sample
+            .replace(at)
+            .is_some_and(|previous| at < previous || at - previous > FRESH_MS)
+        {
+            self.squelch_state_since = None;
+            self.ctcss.lock_since = None;
+            self.ctcss.carrier_since = None;
+            self.ctcss.level_window = None;
+            self.ctcss.peak = None;
+        }
+    }
+
     fn observe_dsp_squelch(&mut self, open: Option<bool>, now: u64) -> bool {
+        self.detector_sample(now);
         if self.tested_squelch_level.is_some() && self.transitions < 3 {
             if open == Some(self.transitions == 1) {
                 let since = *self.squelch_state_since.get_or_insert(now);
-                if now.saturating_sub(since) >= SQUELCH_STABLE_MS {
+                let required = if self.transitions == 0 {
+                    SQUELCH_STABLE_MS
+                } else {
+                    DSP_VERIFY_MS
+                };
+                if now.saturating_sub(since) >= required {
                     self.transitions += 1;
                     self.squelch_state_since = None;
                 }
@@ -742,6 +766,21 @@ impl Check {
     ) -> bool {
         if self.clipped || at >= self.expires {
             return false;
+        }
+        if !external {
+            self.detector_sample(at);
+            if self.transitions == 2 {
+                // Check idle at the final trial gain before committing it.
+                if carrier == Some(false) && detected == Some(false) {
+                    let since = *self.ctcss.lock_since.get_or_insert(at);
+                    if at.saturating_sub(since) >= DSP_VERIFY_MS {
+                        self.transitions = 3;
+                    }
+                } else {
+                    self.ctcss.lock_since = None;
+                }
+                return self.transitions == 3;
+            }
         }
         match carrier {
             Some(true) if self.transitions == 1 => {
@@ -772,10 +811,16 @@ impl Check {
                     .ctcss
                     .peak
                     .is_some_and(|peak| CTCSS_TARGET_CODES.contains(&peak));
-                if detected == Some(true) {
+                if detected == Some(true) && (external || in_range) {
                     let lock_since = *self.ctcss.lock_since.get_or_insert(at);
-                    if (external || in_range) && at.saturating_sub(lock_since) >= CTCSS_LOCK_MS {
+                    let required = if external {
+                        CTCSS_LOCK_MS
+                    } else {
+                        DSP_VERIFY_MS
+                    };
+                    if at.saturating_sub(lock_since) >= required {
                         self.transitions = 2;
+                        self.ctcss.lock_since = None;
                     }
                 } else {
                     self.ctcss.lock_since = None;
@@ -803,7 +848,7 @@ impl Check {
             || self.ctcss.carrier_since.is_none()
             || self.clipped
             || self.ctcss.gain_steps >= CTCSS_MAX_GAIN_STEPS
-            || now.saturating_add(CTCSS_SETTLE_MS + CTCSS_LEVEL_WINDOW_MS + CTCSS_LOCK_MS)
+            || now.saturating_add(CTCSS_SETTLE_MS + CTCSS_LEVEL_WINDOW_MS + 2 * DSP_VERIFY_MS)
                 >= self.expires
         {
             return None;
@@ -857,6 +902,9 @@ impl Check {
                 1 => OpenSquelch,
                 _ => CloseSquelch,
             },
+            Measurement::Squelch if self.transitions == 1 && self.squelch_state_since.is_some() => {
+                HoldCarrier
+            }
             Measurement::Squelch | Measurement::Receive => match self.transitions {
                 0 => WaitForIdle,
                 1 => KeyRadio,
@@ -899,6 +947,8 @@ impl Check {
 fn receive_check_window(kind: Measurement) -> u64 {
     match kind {
         Measurement::Noise | Measurement::Voice => 12_000,
+        // Allow a clean retry of each continuous interval inside the same session.
+        Measurement::Squelch | Measurement::Ctcss => 4 * DSP_VERIFY_MS + GUIDED_RECEIVE_MS,
         _ => GUIDED_RECEIVE_MS,
     }
 }
@@ -1156,7 +1206,14 @@ impl ProvisionalRadio {
                     continue;
                 }
                 match observation {
-                    ProbeEvent::Carrier { keyed, at } => check.observe_carrier(keyed, at),
+                    ProbeEvent::Carrier { keyed, at } => {
+                        // A brief edge can fall between physical meter reads.
+                        if check.transitions > 0 && keyed != (check.transitions == 1) {
+                            check.squelch_state_since = None;
+                            check.ctcss.lock_since = None;
+                        }
+                        check.observe_carrier(keyed, at);
+                    }
                     ProbeEvent::Speech { levels, frames }
                         if !check.voice_released && !check.adjusted =>
                     {
@@ -1324,9 +1381,8 @@ impl ProvisionalRadio {
                             && !check.clipped
                     }
                     Measurement::Cos => check.observe_hardware_cos(observations.cos),
-                    Measurement::Squelch => {
-                        check.observe_dsp_squelch(observations.squelch_open, now)
-                    }
+                    Measurement::Squelch => check
+                        .observe_dsp_squelch(observations.squelch_open, last_rx.saturating_sub(1)),
                     Measurement::Ctcss => check.observe_ctcss(
                         carrier,
                         observations.ctcss_detected,
@@ -2615,7 +2671,13 @@ impl Host {
                 owner.next_probe = sequence.checked_add(1).ok_or(RuntimeError::Preparation)?;
                 let token = (sequence << 2) | mode;
                 let started = owner.callbacks.now();
-                let window = receive_check_window(kind);
+                let window = if kind == Measurement::Ctcss
+                    && owner.settings.rx_ctcss_source == setup::CtcssSource::External
+                {
+                    GUIDED_RECEIVE_MS
+                } else {
+                    receive_check_window(kind)
+                };
                 let expires = started.saturating_add(window);
                 let original_clips = owner
                     .radio
@@ -3137,7 +3199,7 @@ mod tests {
     fn dsp_squelch_must_remain_closed_open_and_closed_at_the_measured_threshold() {
         use MeasurementPrompt::*;
 
-        let mut check = Check::new(Measurement::Squelch, 0, 24_000, 4, Some(0));
+        let mut check = Check::new(Measurement::Squelch, 0, 130_000, 4, Some(0));
         assert_eq!(idle_squelch_level(-1), None);
         assert_eq!(idle_squelch_level(32_768), None);
         assert_eq!(idle_squelch_level(10_000), Some(844));
@@ -3152,17 +3214,66 @@ mod tests {
         assert!(!check.observe_dsp_squelch(Some(false), 520));
         assert_eq!(check.prompt(520), KeyRadio);
         assert!(!check.observe_dsp_squelch(Some(true), 600));
-        assert!(!check.observe_dsp_squelch(Some(true), 780));
-        assert_eq!(check.prompt(780), UnkeyRadio);
-        assert!(!check.observe_dsp_squelch(Some(false), 900));
-        assert!(check.observe_dsp_squelch(Some(false), 1080));
+        for at in (1_000..30_600).step_by(400) {
+            assert!(!check.observe_dsp_squelch(Some(true), at));
+        }
+        assert_eq!(check.prompt(30_599), HoldCarrier);
+        assert!(!check.observe_dsp_squelch(Some(true), 30_600));
+        assert_eq!(check.prompt(30_600), UnkeyRadio);
+        for at in (31_000..61_000).step_by(400) {
+            assert!(!check.observe_dsp_squelch(Some(false), at));
+        }
+        assert!(!check.observe_dsp_squelch(Some(true), 60_999));
+        assert!(!check.observe_dsp_squelch(Some(false), 61_000));
+        assert!(!check.observe_dsp_squelch(Some(false), 91_000));
+        for at in (91_400..121_000).step_by(400) {
+            assert!(!check.observe_dsp_squelch(Some(false), at));
+        }
+        assert!(check.observe_dsp_squelch(Some(false), 121_000));
+    }
+
+    #[test]
+    fn stale_carrier_readings_and_missing_levels_restart_the_window() {
+        let mut check = Check::new(Measurement::Squelch, 0, 130_000, 4, Some(0));
+        check.tested_squelch_level = Some(800);
+        check.transitions = 1;
+        for at in (0..DSP_VERIFY_MS).step_by(300) {
+            assert!(!check.observe_dsp_squelch(Some(true), at));
+        }
+        assert!(!check.observe_dsp_squelch(Some(true), DSP_VERIFY_MS + FRESH_MS));
+        assert_eq!(check.transitions, 1);
+        assert!(!check.observe_dsp_squelch(None, DSP_VERIFY_MS + FRESH_MS + 1));
+        assert_eq!(check.squelch_state_since, None);
+    }
+
+    fn verify_dsp_tone(check: &mut Check, start: u64, peak: f64) {
+        for at in (start..start + DSP_VERIFY_MS).step_by(300) {
+            assert!(!check.observe_ctcss(Some(true), Some(true), Some(peak), false, at));
+        }
+        let dropout = start + DSP_VERIFY_MS - 1;
+        assert!(!check.observe_ctcss(Some(true), Some(false), Some(peak), false, dropout));
+        let restart = dropout + 1;
+        let release = restart + DSP_VERIFY_MS;
+        for at in (restart..=release).step_by(300) {
+            assert!(!check.observe_ctcss(Some(true), Some(true), Some(peak), false, at));
+        }
+        assert_eq!(check.prompt(release), MeasurementPrompt::UnkeyRadio);
+        for at in (release + 100..release + 2_000).step_by(300) {
+            assert!(!check.observe_ctcss(Some(false), Some(false), None, false, at));
+        }
+        assert!(!check.observe_ctcss(Some(false), Some(true), None, false, release + 2_000));
+        let idle = release + 2_100;
+        for at in (idle..idle + DSP_VERIFY_MS).step_by(300) {
+            assert!(!check.observe_ctcss(Some(false), Some(false), None, false, at));
+        }
+        assert!(check.observe_ctcss(Some(false), Some(false), None, false, idle + DSP_VERIFY_MS));
     }
 
     #[test]
     fn ctcss_adjusts_before_decode_then_requires_in_range_lock_and_carrier_release() {
         use MeasurementPrompt::*;
 
-        let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 5, Some(0));
+        let mut check = Check::new(Measurement::Ctcss, 0, 130_000, 5, Some(0));
         assert!(!check.observe_ctcss(Some(true), Some(false), Some(33.0), false, 500));
         assert_eq!(check.prompt(500), WaitForIdle);
         assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 600));
@@ -3186,15 +3297,16 @@ mod tests {
         assert_eq!(check.next_ctcss_gain(2_900, 0.0), None);
         assert_eq!(check.prompt(2_900), HoldCarrier);
         assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, 3_200));
-        assert_eq!(check.prompt(3_200), UnkeyRadio);
+        assert_eq!(check.prompt(3_200), HoldCarrier);
         assert!(!check.observe_ctcss(Some(true), Some(false), Some(2_387.0), false, 3_300));
         assert!(!check.observe_ctcss(None, Some(false), None, false, 3_400));
-        assert!(check.observe_ctcss(Some(false), Some(false), None, false, 3_500));
+        assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 3_500));
+        verify_dsp_tone(&mut check, 3_600, 2_387.0);
     }
 
     #[test]
     fn ctcss_uses_window_peak_despite_normal_center_slicer_decay_between_frames() {
-        let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 5, Some(0));
+        let mut check = Check::new(Measurement::Ctcss, 0, 130_000, 5, Some(0));
         assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 500));
         assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_240.0), false, 600));
         // The released decoder reports these extrema on continuous 67 Hz with DSP carrier.
@@ -3208,13 +3320,12 @@ mod tests {
             assert_eq!(check.next_ctcss_gain(at, 30.0), None);
         }
         assert_eq!(check.ctcss.peak, Some(2_445.0));
-        assert_eq!(check.prompt(1_400), MeasurementPrompt::UnkeyRadio);
-        assert!(check.observe_ctcss(Some(false), Some(false), None, false, 1_500));
+        verify_dsp_tone(&mut check, 1_400, 2_445.0);
     }
 
     #[test]
     fn ctcss_fits_weak_100_hz_tone_above_voice_and_dtmf_gain_limits() {
-        let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 5, Some(0));
+        let mut check = Check::new(Measurement::Ctcss, 0, 130_000, 5, Some(0));
         assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 500));
         for at in [600, 1_100, 1_400] {
             assert!(!check.observe_ctcss(Some(true), Some(true), Some(1_657.0), false, at));
@@ -3226,8 +3337,7 @@ mod tests {
         for at in [1_900, 2_200] {
             assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_387.0), false, at));
         }
-        assert_eq!(check.prompt(2_200), MeasurementPrompt::UnkeyRadio);
-        assert!(check.observe_ctcss(Some(false), Some(false), None, false, 2_300));
+        verify_dsp_tone(&mut check, 2_200, 2_387.0);
 
         let settings = Settings::default();
         let edit = |key: &str, value| Map::from_iter([(key.into(), json!(value))]);
@@ -3279,7 +3389,13 @@ mod tests {
 
     #[test]
     fn commissioning_ctcss_bounds_calibration_trials_with_gain_remaining() {
-        let mut check = Check::new(Measurement::Ctcss, 0, 24_000, 4, Some(0));
+        let mut check = Check::new(
+            Measurement::Ctcss,
+            0,
+            receive_check_window(Measurement::Ctcss),
+            4,
+            Some(0),
+        );
         let draft_gain = -24.0;
         let mut keyed_at = 100;
         assert!(!check.observe_ctcss(Some(false), Some(false), None, false, 0));
@@ -3301,7 +3417,7 @@ mod tests {
                 assert_eq!(check.next_ctcss_gain(second, draft_gain), None);
             }
         }
-        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_400.0), false, 24_000));
+        assert!(!check.observe_ctcss(Some(true), Some(true), Some(2_400.0), false, check.expires));
     }
 
     #[test]
