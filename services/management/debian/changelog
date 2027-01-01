@@ -1,3 +1,9 @@
+rpt-advanced-management (0.1.0~alpha8-1) trixie; urgency=medium
+
+  * Restore root ownership of verified legacy Pi image overlay paths on upgrade.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 01 Jan 2027 14:00:00 +0000
+
 rpt-advanced-management (0.1.0~alpha7-1) trixie; urgency=medium
 
   * Manage clock, services and network connections through the authorized worker.

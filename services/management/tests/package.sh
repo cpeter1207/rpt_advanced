@@ -19,9 +19,9 @@ trap 'rm -rf -- "$work"' EXIT
 {
     printf '%s\n' COPYING Cargo.toml Cargo.lock rust-toolchain.toml Makefile \
         containers/quality.Dockerfile debian/changelog debian/control debian/copyright \
-        debian/rules debian/source/format rust/store-maintenance/build.rs \
+        debian/rules debian/rpt-advanced-management.postinst debian/source/format rust/store-maintenance/build.rs \
         rust/store-maintenance/Cargo.toml tests/prepare.sh tests/package.sh \
-        tests/installed.py tests/management_nginx.py tests/https-pki.sh \
+        tests/installed.py tests/overlay-upgrade.sh tests/management_nginx.py tests/https-pki.sh \
         tests/export_rust_coverage.py tests/production_coverage.py tests/test_coverage_export.py
     find src rust/store-maintenance/src rust/store-maintenance/tests tests \
         -type f -name '*.rs'
@@ -95,6 +95,7 @@ while IFS= read -r file; do
 done <"$work/manifest"
 # A management self-upgrade must never restart the worker that admitted it.
 test ! -f "$stage/DEBIAN/preinst"
+if [ "$(id -u)" = 0 ]; then sh tests/overlay-upgrade.sh "$stage/DEBIAN/postinst"; fi
 calls=$(sed -n '/deb-systemd-invoke/{s/>.*//;p;}' "$stage/DEBIAN/postinst" | xargs)
 test "$calls" = "deb-systemd-invoke try-restart $name.service"
 python3 "$work/$tree/tests/installed.py" --stage "$stage"

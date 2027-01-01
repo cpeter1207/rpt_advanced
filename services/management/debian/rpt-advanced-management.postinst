@@ -1,0 +1,77 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -eu
+
+# The Pi build runner copied 1001:1001 onto the overlay, including / itself.
+# Repair only that signature, even if an operator already fixed some parents.
+# Keep the allowlist tied to the old image, independent of future overlays.
+root=${DPKG_ROOT:-}
+if [ "$1" = configure ] && [ -f "$root/usr/local/share/doc/rpt-advanced-image/packages.json" ] &&
+    [ -f "$root/usr/local/libexec/rpt-advanced-image/provision.py" ]; then
+    while read -r digest path; do
+        file=$root${path%/}
+        file=${file:-/}
+        [ -e "$file" ] && [ ! -L "$file" ] || continue
+        [ "$(realpath -e -- "$file")" = "$file" ] || continue
+        [ "$(stat -c %u:%g -- "$file")" = 1001:1001 ] || continue
+        if [ "$digest" = dir ]; then
+            [ -d "$file" ] || continue
+        else
+            [ -f "$file" ] && [ "$(stat -c %h -- "$file")" = 1 ] || continue
+            actual=$(sha256sum -- "$file")
+            [ "${actual%% *}" = "$digest" ] || continue
+        fi
+        if dpkg-statoverride --root="${root:-/}" --list "$path" >/dev/null; then
+            continue
+        else
+            [ "$?" = 1 ] || exit 1
+        fi
+        chown --no-dereference --from=1001:1001 0:0 -- "$file"
+    done <<'OVERLAY'
+dir /
+dir /etc
+dir /etc/apt
+dir /etc/apt/sources.list.d
+dir /etc/ssh
+dir /etc/ssh/sshd_config.d
+dir /etc/sysctl.d
+dir /etc/systemd
+dir /etc/systemd/system
+dir /etc/systemd/system/nginx.service.d
+dir /etc/systemd/system/rpt-advanced-api.service.d
+dir /etc/systemd/system/rpt-advanced.service.d
+dir /etc/systemd/system/ssh.service.d
+dir /usr
+dir /usr/local
+dir /usr/local/libexec
+dir /usr/local/libexec/rpt-advanced-image
+dir /usr/local/share
+dir /usr/local/share/rpt-advanced-image
+dir /usr/share
+dir /usr/share/keyrings
+1306e1a4405e5eeca60417cfbf7a8763b3e9feef21e39350d4721a464111b360 /etc/sysctl.d/76-rpt-advanced-media-ports.conf
+1d22138589e09d4e90502b3216c5caf89bcafb4efef4ef957a8c2a7890773407 /etc/systemd/system/rpt-advanced.service.d/image-order.conf
+2071a77983369c43b0edd2c63294efdaa3f07240af20f09fe93a97f03d8f4f77 /etc/systemd/system/ssh.service.d/image-hostkeys.conf
+23a39963dd0b2010d96b4ac8984c52fbf1790a77f525747159f0c721e409d6ef /etc/systemd/system/rpt-advanced-oauth.service
+2907793770194328bdc233c774010481e3a0636ec1e5eb479c4b2f429dd24009 /etc/systemd/system/rpt-advanced-image-apt.service
+290d9775d9426e8c3b93c5f03f491fdff9a1fdf172e4c65cebdffdc12e90988b /etc/systemd/system/rpt-advanced-image-ssh-hostkeys.service
+38c68542814c7dfc6480c2b9329ce0d4eb4f3930383e9558ad3b54a99a855c39 /usr/local/share/rpt-advanced-image/https.conf
+4b9662461fc7199a900c739fd20777d17a4f5b657316cd48a587539432473a54 /etc/systemd/system/rpt-advanced-image-activate.service
+61ef4d07dfcf0f561e297c409649d6601af0426fb75f0adec55157dcd521ea82 /etc/systemd/system/rpt-advanced-image-provision.service
+6ddc5c9c27124f5bb75bb6dcc522747855090119d7b319282d11d064e5751d6a /usr/local/libexec/rpt-advanced-image/activate
+7e1776a5d5b40f4867020d3a5fb610542d51d9d431483430fc85da02d4f45f25 /etc/systemd/system/rpt-advanced-image-control.service
+88d7646076821878937a4d4faf66c00c83dac38e68e2c898049c870a435cebe5 /usr/local/libexec/rpt-advanced-image/provision.py
+8a7aefdfbc53eced0b5e863ee9a6fbff3fa543e15bf283202f24564e9260a699 /etc/ssh/sshd_config.d/00-rpt-advanced-image.conf
+8af43b8e0df27460f45ff4dec5078115b1b0c9458cd817bc1d220c45fe76a482 /etc/systemd/system/rpt-advanced-image-apt.timer
+8ffaa6bb19d809feac73ada64c83e898b7f3a730d19849fe991bb730d3eccd6d /etc/apt/sources.list.d/usbradioplus.sources
+cf847d33a5663161755bbbff34de74fa389e9a69ae6e3baf00a021ecab15440d /etc/systemd/system/rpt-advanced-api.service.d/image-order.conf
+d237ac68bab4c52a030c03e26c73d5914390f942ab4f62bcb3e9ff39c2bedc26 /usr/local/libexec/rpt-advanced-image/first-boot-apt
+e437d165cf38c89707c29e6d1f32b4b2c7e4b3d7ba2811a20c3b1c14cc0fe64b /etc/systemd/system/nginx.service.d/image-order.conf
+ec40db17f4e38861b3c09e528acb55cc060efe373cabc51d458d3fffefc7f5c2 /etc/systemd/system/rpt-advanced-dex.service
+ef8a4f7115b81109404cefdd061c565835831eedee56163a07b1e40c250ad087 /etc/systemd/system/rpt-advanced.service.d/image-order.conf
+f54934bb8bfadab26fb1588c84582cbd7548fb4069211b8291d3a4c82acb5eeb /etc/nftables.conf
+fff1f25bf2581b260671c38c09907f4a7ad335a7113fc0cadf65ca091d775240 /usr/share/keyrings/usbradioplus-archive-keyring.asc
+OVERLAY
+fi
+
+#DEBHELPER#
