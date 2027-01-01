@@ -18,6 +18,45 @@ async function snapshot(api, url, signal) {
   return { blob, text: await blob.text() };
 }
 
+// In read-only text areas some browser/AT combinations scroll the box but
+// leave the reading cursor behind. Move the caret by logical line in that case.
+const characters = new Intl.Segmenter();
+
+function readLine(event) {
+  const area = event.currentTarget;
+  if (event.ctrlKey && !event.shiftKey && ['Home', 'End'].includes(event.key)) {
+    const position = event.key === 'Home' ? 0 : area.value.length;
+    event.preventDefault();
+    area.setSelectionRange(position, position);
+    area.scrollTop = position ? area.scrollHeight : 0;
+    return;
+  }
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
+      !['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+  const { selectionStart: caret, value } = area;
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    const segment = characters.segment(value);
+    const position = event.key === 'ArrowLeft'
+      ? segment.containing(caret - 1)?.index ?? 0
+      : caret + (segment.containing(caret)?.segment.length ?? 0);
+    event.preventDefault();
+    area.setSelectionRange(position, position);
+    return;
+  }
+  const start = caret === 0 ? 0 : value.lastIndexOf('\n', caret - 1) + 1;
+  const end = value.indexOf('\n', caret);
+  const down = event.key === 'ArrowDown';
+  if (down ? end === -1 : start === 0) return;
+  const next = down ? end + 1 : start === 1 ? 0 : value.lastIndexOf('\n', start - 2) + 1;
+  const limit = down ? value.indexOf('\n', next) : start - 1;
+  const position = Math.min(next + caret - start, limit === -1 ? value.length : limit);
+  event.preventDefault();
+  area.setSelectionRange(position, position);
+  const height = parseFloat(getComputedStyle(area).lineHeight);
+  const y = value.slice(0, next).split('\n').length * height;
+  if (y > area.scrollTop + area.clientHeight) area.scrollTop = y - area.clientHeight + height;
+  if (y - height < area.scrollTop) area.scrollTop = y - height;
+}
 function LogFile({ api, file, t, onDenied, close }) {
   const [view, setView] = useState({});
   const [query, search] = useState('');
@@ -49,7 +88,7 @@ function LogFile({ api, file, t, onDenied, close }) {
         <a href={view.link} download={file.name}><ControlIcon name="download" />{t('management-log-download')}</a>
       </div>
       <p role="status">{matches && t('management-log-matches', { count: matches.length })}</p>
-      <textarea className="log-snapshot" readOnly autoFocus spellCheck={false} aria-label={file.name}
+      <textarea className="log-snapshot" readOnly autoFocus spellCheck={false} wrap="off" onKeyDown={readLine} aria-label={file.name}
         value={matches ? matches.join("\n") : view.text} />
     </> : <p role="status">{t('management-log-loading')}</p>}
   </SettingsModal>;

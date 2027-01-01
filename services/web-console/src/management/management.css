@@ -42,3 +42,29 @@
 .inventory-scroll :is(th,td) { padding: var(--space-2); text-align: start; border-block-end: 1px solid var(--divider); }
 .inventory-scroll thead { background: var(--surface-tint); }
 .management, .management .console-panel { min-inline-size: 0; }
+
+.management .console-panel {
+  border: 1px solid var(--divider);
+  box-shadow: 0 .2rem .65rem rgb(0 0 0 / 8%);
+  padding: clamp(.8rem, 2vw, 1.5rem);
+}
+.management .console-panel > h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block-end: var(--space-3);
+  border-block-end: 1px solid var(--divider);
+}
+.management .console-panel > h2 .control-icon { color: var(--primary); }
+.management .management-row { gap: var(--space-3); }
+.management .console-panel fieldset { margin-block: var(--space-3); }
+.management .console-panel legend { font-weight: 600; }
+.management .console-panel input:not([type="checkbox"],[type="radio"]) { max-inline-size: 100%; }
+.management .console-panel select { max-inline-size: 100%; }
+.management .console-panel form label { margin-block: var(--space-3); }
+.console-library .port-settings-category h2 {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  color: var(--ink);
+}

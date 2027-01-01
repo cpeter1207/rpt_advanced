@@ -24,7 +24,7 @@ const glyphs = {
   cancel: X, remove: Trash2, delete: Trash2, refresh: RefreshCw, up: ArrowUp, down: ArrowDown,
   messages: MessageSquare, 'voice-messaging': MessageSquare, play: Play, pause: Pause, resume: Play,
   send: Send, deposit: FileAudio, record: Mic, mute: MicOff, stop: X, folder: FolderOpen,
-  display: Monitor, help: CircleHelp, management: Cpu,
+  display: Monitor, help: CircleHelp, management: Cpu, network: Network, clock: CalendarClock, services: Activity,
 };
 
 /** Icons supplement the control label and are ignored by assistive technology. */

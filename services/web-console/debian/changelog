@@ -1,3 +1,10 @@
+rpt-advanced-console (0.1.0~alpha15) unstable; urgency=medium
+
+  * Group Security, Date and Time, Services and Network in System Settings.
+  * Keep the log reading cursor on the selected line.
+
+ -- Codex <codex@users.noreply.github.com>  Thu, 31 Dec 2026 23:10:00 +0000
+
 rpt-advanced-console (0.1.0~alpha14) unstable; urgency=medium
 
   * Use Settings package action menus, omit missing timestamps and focus the
