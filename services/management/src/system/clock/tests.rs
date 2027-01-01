@@ -1,12 +1,13 @@
 //! All commands resolve to fixture scripts under the test's private root.
 use super::*;
 
-fn fixture() {
+pub(crate) fn fixture() {
     fs::write(
         path("usr/bin/timedatectl"),
         r#"
+cd "$(dirname "$0")/../.."
 echo "$@" >>changes
-case "$2" in
+case "$3" in
     Timezone) echo Europe/Paris ;;
     NTP) echo yes ;;
 esac
@@ -17,7 +18,12 @@ fi
     )
     .unwrap();
     fs::write(path("usr/bin/date"), "echo 2026-12-31T09:02:01").unwrap();
-    fs::write(path("usr/bin/systemctl"), "echo \"$@\" >>changes").unwrap();
+    fs::write(
+        path("usr/bin/systemctl"),
+        r#"cd "$(dirname "$0")/../.."
+echo "$@" >>changes"#,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -115,6 +121,11 @@ fn storage_and_service_failures_are_reported() {
     );
     assert!(!timesync().with_extension("tmp").exists());
     fs::remove_dir(timesync()).unwrap();
-    fs::write(path("usr/bin/systemctl"), "exit 1").unwrap();
+    fs::write(
+        path("usr/bin/systemctl"),
+        r#"cd "$(dirname "$0")/../.."
+echo "$@" >>changes"#,
+    )
+    .unwrap();
     assert_eq!(configure_clock("Etc/UTC", "", true, None), Err(UNAVAILABLE));
 }

@@ -144,4 +144,4 @@ pub(crate) fn configure_clock(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
