@@ -60,11 +60,15 @@ export async function openNavigationPage(page, ...path) {
   const workspace = main.locator('.port-settings-workspace:visible');
   const navigation = page.getByRole('navigation', { name: 'Menu', exact: true }).and(page.locator('[aria-busy="false"]'));
   const [destination] = path;
+  if (destination === 'System Settings' && path.length > 1) {
+    await openNavigationPage(page, 'System Settings');
+    return selectPortSetting(page, path.at(-1));
+  }
   const portMenu = ['Station', 'Radio', 'Links and Phone Patch'].includes(destination);
   await navigation.or(workspace).first().waitFor();
   if (await workspace.isVisible()) {
     const scoped = new URL(page.url()).searchParams.has('port');
-    if (destination === 'Settings' && !scoped) return selectPortSetting(page, path[1] ?? 'Application Settings');
+    if (destination === 'Controller Settings' && !scoped) return selectPortSetting(page, path[1] ?? 'Application Settings');
     if (portMenu && (scoped || destination === 'Station')) {
       return selectPortSetting(page, path.at(-1) === 'Settings' ? path.at(-2) : path.at(-1));
     }
@@ -84,14 +88,14 @@ export async function openNavigationPage(page, ...path) {
   }
   await navigation.waitFor();
   if (destination === 'Home' && await homeHeading(page).isVisible()) return main.locator('.workspace-page');
-  if (destination === 'Settings' && path.length > 1) {
-    await openNavigationPage(page, 'Settings');
+  if (destination === 'Controller Settings' && path.length > 1) {
+    await openNavigationPage(page, 'Controller Settings');
     return selectPortSetting(page, path.at(-1));
   }
   if (portMenu) {
     const portId = new URL(page.url()).searchParams.get('port');
     await openNavigationPage(page, 'Home');
-    if (path[0] === 'Station' && !portId) return openNavigationPage(page, 'Settings', ...path.slice(1));
+    if (path[0] === 'Station' && !portId) return openNavigationPage(page, 'Controller Settings', ...path.slice(1));
     const name = portId ? await page.locator('[data-port-id="' + portId + '"]').getAttribute('aria-label') : undefined;
     return openPortTask(page, name ?? '2 m repeater', ...path);
   }

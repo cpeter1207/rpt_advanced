@@ -13,7 +13,7 @@ test("the screen reader can find the station heading and identify the Settings b
   await expect.poll(async () => (await screenReader.spokenPhraseLog()).join(" ")).toMatch(/river county radio/i);
 
   await screenReader.clearSpokenPhraseLog();
-  await page.getByRole("banner").getByRole("button", { name: "Settings", exact: true }).focus();
+  await page.getByRole("banner").getByRole("button", { name: "Controller Settings", exact: true }).focus();
   await expect.poll(async () => (await screenReader.spokenPhraseLog()).join(" ")).toMatch(/settings/i);
 });
 

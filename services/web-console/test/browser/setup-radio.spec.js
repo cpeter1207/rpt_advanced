@@ -226,7 +226,7 @@ test('Add Port in the Settings sidebar opens a new port wizard and Back returns 
   const { writes } = await installCommissioning(page, {
     existing: { name: 'North simplex repeater', callsign: 'N0FIX', radio: {} },
   });
-  await openNavigationPage(page, 'Settings');
+  await openNavigationPage(page, 'Controller Settings');
   const origin = page.url();
   const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
   const heading = categories.getByRole('heading', { name: 'Ports', level: 2, exact: true });

@@ -129,13 +129,13 @@ test('Back clears search before leaving a nested port setting', async ({ page })
   await expect(homeHeading(page)).toBeFocused();
 });
 
-test('global Settings opens application, security and site configuration in one workspace', async ({ page }) => {
+test('Controller Settings separates site and application configuration from System Settings security', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await installNavigationFixture(page, true);
   await page.goto('/');
   const main = page.getByRole('main');
   const settings = page.getByRole('navigation', { name: 'Menu', exact: true })
-    .getByRole('button', { name: 'Settings', exact: true });
+    .getByRole('button', { name: 'Controller Settings', exact: true });
   await expect(main.getByRole('button', { name: 'Station', exact: true })).toHaveCount(0);
   await expect(settings).not.toHaveAttribute('aria-haspopup', 'menu');
   await settings.press('Enter');
@@ -168,16 +168,13 @@ test('global Settings opens application, security and site configuration in one 
   await categories.press('Space');
   await expect(categories).toBeFocused();
   await expect(sidebar).toBeVisible();
-  for (const category of ['Application', 'Security']) {
-    await expect(sidebar.getByRole('heading', { name: category, exact: true })).toBeVisible();
-  }
-  for (const name of ['Users and API Keys', 'Roles', 'User Groups', 'General Settings']) {
-    await sidebar.getByRole('button', { name, exact: true }).press('Enter');
-    await expect(main.getByRole('heading', { name, exact: true, level: 1 })).toBeFocused();
-    await expect(sidebar).toHaveCount(0);
-    await categories.press('Enter');
-    await expect(sidebar.getByRole('button', { name, exact: true })).toHaveAttribute('aria-current', 'page');
-  }
+  await expect(sidebar.getByRole('heading', { name: 'Application', exact: true })).toBeVisible();
+  await expect(sidebar.getByRole('heading', { name: 'Security', exact: true })).toHaveCount(0);
+  await sidebar.getByRole('button', { name: 'General Settings', exact: true }).press('Enter');
+  await expect(main.getByRole('heading', { name: 'General Settings', exact: true, level: 1 })).toBeFocused();
+  await expect(sidebar).toHaveCount(0);
+  await categories.press('Enter');
+  await expect(sidebar.getByRole('button', { name: 'General Settings', exact: true })).toHaveAttribute('aria-current', 'page');
   await expect(page).toHaveTitle('General Settings | Hilltop repeater');
   await main.getByRole('searchbox', { name: 'Search settings' }).fill('microphone');
   await main.getByRole('region', { name: 'Search results' }).getByRole('button', { name: /^Microphone/ }).press('Enter');
@@ -245,4 +242,24 @@ test('first settings navigation recovers a busy controller without refreshing th
   await expect(panel.getByText('The controller request failed.', { exact: true })).toHaveCount(0);
   await expect(page.locator('body')).toHaveAttribute('data-fixture-navigation', 'original');
   expect(attempts).toBe(2);
+});
+
+test('System Settings opens Security for controller accounts without appliance management', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await installNavigationFixture(page, true);
+  await page.goto('/');
+  await openNavigationPage(page, 'System Settings');
+  const main = page.getByRole('main');
+  const sidebar = main.getByRole('navigation', { name: 'Settings categories' });
+  await expect(main.getByRole('heading', { name: 'Users and API Keys', level: 1 })).toBeFocused();
+  await expect(sidebar.getByRole('heading', { name: 'Security', exact: true })).toBeVisible();
+  await expect(sidebar.getByRole('heading', { name: 'Application', exact: true })).toHaveCount(0);
+  await expect(sidebar.getByRole('button', { name: 'Users and API Keys', exact: true })).toHaveAttribute('aria-current', 'page');
+  for (const name of ['Roles', 'User Groups']) {
+    await sidebar.getByRole('button', { name, exact: true }).press('Enter');
+    await expect(main.getByRole('heading', { name, exact: true, level: 1 })).toBeFocused();
+    await expect(sidebar).toHaveCount(0);
+    await main.locator('summary').filter({ hasText: /^Settings categories$/ }).press('Enter');
+    await expect(sidebar.getByRole('button', { name, exact: true })).toHaveAttribute('aria-current', 'page');
+  }
 });

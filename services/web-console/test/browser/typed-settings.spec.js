@@ -496,7 +496,7 @@ for (const readbackKind of ['accepted', 'stale', 'manual']) {
       const request = await requested.promise;
       const canceled = page.waitForEvent('requestfailed', candidate => candidate === request);
       await openNavigationPage(page, 'Home');
-      await openNavigationPage(page, 'Settings', 'Application Settings');
+      await openNavigationPage(page, 'Controller Settings', 'Application Settings');
       await canceled;
     } finally {
       release.resolve();

@@ -12,7 +12,7 @@ test('the site header sticks while scrolling Home and hides in Settings', async 
   await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(30);
   await expect.poll(async () => (await banner.boundingBox()).y).toBe(0);
-  await openNavigationPage(page, 'Settings');
+  await openNavigationPage(page, 'Controller Settings');
   const heading = page.getByRole('heading', { name: 'Application Settings', level: 1 });
   await expect(heading).toBeFocused();
   await expect(banner).toHaveCount(0);
@@ -32,7 +32,7 @@ test('Settings hides the docked radio without disconnecting its audio', async ({
   const audio = page.locator('.workspace-radio audio');
   const stream = await audio.evaluateHandle(element => element.srcObject);
   try {
-    await openNavigationPage(page, 'Settings');
+    await openNavigationPage(page, 'Controller Settings');
     await expect(page.getByRole('heading', { name: 'Application Settings', level: 1 })).toBeVisible();
     await expect(page.getByRole('banner')).toHaveCount(0);
     await expect(dock).toHaveCount(0);
@@ -75,7 +75,7 @@ for (const multiport of [false, true]) {
       '/api/v1/configuration/site/': { configuration: { name: 'River County Radio', multiport }, _links: {} },
     } });
     await page.goto('/');
-    await openNavigationPage(page, 'Settings');
+    await openNavigationPage(page, 'Controller Settings');
     const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
     const first = categories.getByRole('heading', { level: 2 }).first();
     await expect(first).toHaveText('Station');
@@ -171,7 +171,7 @@ test('site DTMF Credentials remain available after visiting port settings', asyn
   const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
   const credentialsButton = categories.getByRole('button', { name: 'Credentials', exact: true });
   const checkSiteCredentials = async () => {
-    await openNavigationPage(page, 'Settings', 'DTMF Commands');
+    await openNavigationPage(page, 'Controller Settings', 'DTMF Commands');
     await openNavigationPage(page, 'Station', 'DTMF Commands', 'Credentials');
     await expect(heading).toHaveText(/DTMF Commands.*Credentials/);
     await expect(lock).toHaveValue('omit');

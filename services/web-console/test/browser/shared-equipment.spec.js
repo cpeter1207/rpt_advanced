@@ -168,7 +168,7 @@ test('leaving Device Settings discards an unsaved device draft before returning'
     if (request.method() !== 'GET' && new URL(request.url()).pathname.startsWith(devices)) writes.push(request.method());
   });
   await page.goto('/');
-  const panel = await openNavigationPage(page, 'Settings', 'Device Settings');
+  const panel = await openNavigationPage(page, 'Controller Settings', 'Device Settings');
   const table = panel.getByRole('table', { name: 'Device Settings' });
   const configure = table.getByRole('button', { name: homeActionName('/dev/ttyUSB0', 'Configure') });
   const dialog = page.getByRole('dialog');

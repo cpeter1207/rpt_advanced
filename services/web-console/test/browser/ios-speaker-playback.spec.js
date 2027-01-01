@@ -264,7 +264,7 @@ test("iOS changes speaker routes without replacing the active audio graph", asyn
   const derived = await audio.evaluateHandle(element => element.srcObject.getAudioTracks()[0])
   try {
     expect(await derived.evaluate(track => track.readyState)).toBe("live")
-    await openNavigationPage(page, "Settings", "Application Settings")
+    await openNavigationPage(page, "Controller Settings", "Application Settings")
     const output = page.getByRole("combobox", { name: "Speaker output", exact: true })
     await expect(output.locator("option:checked")).toHaveText("Automatic")
     for (const [label, sink] of [["Receiver", "receiver"], ["Speaker", "speaker"]]) {
@@ -469,7 +469,7 @@ test("iOS retries a denied automatic Speaker route directly from a trusted playb
   expect(await audio.evaluate(player => window.iosPlayback.playingBridge(player) === window.iosPlayback.attempts[0])).toBe(true)
   expect(await page.evaluate(() => window.iosPlayback.attempts.length)).toBe(1)
 
-  await openNavigationPage(page, "Settings", "Application Settings")
+  await openNavigationPage(page, "Controller Settings", "Application Settings")
   const output = page.getByRole("combobox", { name: "Speaker output", exact: true })
   await expect(output.locator("option:checked")).toHaveText("Automatic")
   expect(await page.evaluate(() => localStorage.getItem("rpt-console-speaker"))).toBeNull()

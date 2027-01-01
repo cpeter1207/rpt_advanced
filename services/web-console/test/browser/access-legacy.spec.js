@@ -51,7 +51,7 @@ test('legacy account controls add a user, reset a password, and remove only a ma
   });
 
   await page.goto('/');
-  const settings = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const settings = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   const protectedUser = settings.getByRole('row').filter({ has: page.getByRole('rowheader', { name: 'owner' }) });
   await expect(protectedUser.getByText('Protected account')).toBeVisible();
   await expect(protectedUser.getByRole('button')).toHaveCount(0);
@@ -122,7 +122,7 @@ test('API key issuance shows the credential once and revocation refreshes the ro
   });
 
   await page.goto('/');
-  const settings = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const settings = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   await expect(settings.getByText('No API keys', { exact: true })).toBeVisible();
   await settings.getByRole('button', { name: 'Create API key', exact: true }).press('Enter');
   const form = page.getByRole('dialog', { name: 'Create API key', exact: true });
@@ -168,7 +168,7 @@ test('legacy access lists preserve a read failure and respect account lifecycle 
   await page.route('**' + base + keys, route => route.fulfill({ status: 403, json: { error: 'forbidden' } }));
 
   await page.goto('/');
-  const settings = await openNavigationPage(page, 'Settings', 'Users and API Keys');
+  const settings = await openNavigationPage(page, 'System Settings', 'Users and API Keys');
   await expect(settings.getByRole('rowheader', { name: 'operator' })).toBeVisible();
   await expect(settings.getByRole('button', { name: 'Reset password', exact: true })).toBeVisible();
   await expect(settings.getByRole('button', { name: 'Add user', exact: true })).toHaveCount(0);

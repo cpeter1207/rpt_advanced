@@ -51,7 +51,7 @@ test("mobile pinch zoom magnifies and reduces the console while preserving scope
   await pinch(page, cdp, 0.31, 0.06);
   await expect.poll(scale).toBeLessThan(enlarged - 0.2);
   await expect(page).toHaveURL("/?view=diagnostics&port=" + port);
-  const settings = page.getByRole("banner").getByRole("button", { name: "Settings", exact: true });
+  const settings = page.getByRole("banner").getByRole("button", { name: "Controller Settings", exact: true });
   await settings.focus();
   await expect(settings).toBeFocused();
   await expect(heading).toBeVisible();

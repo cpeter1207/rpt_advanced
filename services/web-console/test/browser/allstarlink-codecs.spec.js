@@ -46,7 +46,7 @@ async function siteCodecSettings(page, { customRates = false, writeAllowed = () 
     } } });
   });
   await page.goto('/');
-  const settings = await openNavigationPage(page, 'Settings', 'AllStarLink Codecs');
+  const settings = await openNavigationPage(page, 'Controller Settings', 'AllStarLink Codecs');
   return { settings, writes };
 }
 
@@ -139,7 +139,7 @@ test('single-port Site Settings shows site codecs and the port accounts in one c
     } },
   } });
   await page.goto('/');
-  await openNavigationPage(page, 'Settings');
+  await openNavigationPage(page, 'Controller Settings');
   const categories = page.getByRole('navigation', { name: 'Settings categories', exact: true });
   await expect(categories.getByRole('heading', { name: 'Links and Phone Patch', exact: true })).toHaveCount(1);
   await expect(categories.getByRole('button', { name: 'AllStarLink Codecs', exact: true })).toBeVisible();

@@ -24,7 +24,7 @@ test('the station bar keeps the site heading and Messages reachable on a narrow 
   await expect(messages).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 
-  await banner.getByRole('button', { name: 'Settings', exact: true }).press('Enter');
+  await banner.getByRole('button', { name: 'Controller Settings', exact: true }).press('Enter');
   await expect(page.getByRole('heading', { name: 'Application Settings', level: 1 })).toBeFocused();
   await expect(banner).toHaveCount(0);
   await page.getByRole('button', { name: 'Back', exact: true }).press('Enter');

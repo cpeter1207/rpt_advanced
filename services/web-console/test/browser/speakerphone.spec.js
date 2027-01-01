@@ -84,7 +84,7 @@ test("Home automatically routes a permission-revealed handset to its speaker and
   await expect(sink(page)).toHaveJSProperty("sinkId", "speaker")
   expect(await routes(page)).toEqual(["speaker"])
 
-  await openNavigationPage(page, "Settings", "Application Settings")
+  await openNavigationPage(page, "Controller Settings", "Application Settings")
   const selection = output(page)
   await expect(selection.locator("option:checked")).toHaveText("Automatic")
   await selection.selectOption({ label: "Receiver" })
@@ -104,7 +104,7 @@ test("an unnamed speaker remains selected when the browser reveals its name", as
   test.skip(!(await page.evaluate(() => typeof RTCPeerConnection === "function")), "Browser WebRTC unavailable")
   await connectHome(page)
   await expect(sink(page)).toHaveJSProperty("sinkId", "speaker")
-  await openNavigationPage(page, "Settings", "Application Settings")
+  await openNavigationPage(page, "Controller Settings", "Application Settings")
   const selection = output(page)
   const selected = selection.locator("option:checked")
   const unnamed = /^Speaker \u2068?3\u2069?$/u
@@ -134,7 +134,7 @@ for (const [label, saved] of [["USB headset", "headset"], ["System default", ""]
       expect(await routes(page)).toEqual([])
 
       await updateDevices(page, "receiver")
-      await openNavigationPage(page, "Settings", "Application Settings")
+      await openNavigationPage(page, "Controller Settings", "Application Settings")
       await expect(output(page).locator("option:checked")).toHaveText(label)
       await expect(sink(page)).toHaveJSProperty("sinkId", saved)
       expect(await routes(page)).toEqual(saved ? [saved] : [])
@@ -161,7 +161,7 @@ for (const missingOnConnect of [true, false]) {
     await updateDevices(page, "receiver")
     const initial = missingOnConnect ? "speaker" : "headset"
     await expect(sink(page)).toHaveJSProperty("sinkId", initial, { timeout: 2500 })
-    await openNavigationPage(page, "Settings", "Application Settings")
+    await openNavigationPage(page, "Controller Settings", "Application Settings")
     const selected = output(page).locator("option:checked")
     await expect(selected).toHaveText(missingOnConnect ? "Automatic" : "USB headset")
     expect(await savedChoice(page)).toBe("headset")
@@ -222,7 +222,7 @@ test("a saved speaker removed while its route is opening falls back and is resto
   await expect(sink(page)).toHaveJSProperty("sinkId", "speaker")
   expect(await routes(page)).toEqual(["headset", "", "speaker"])
   expect(await savedChoice(page)).toBe("headset")
-  await openNavigationPage(page, "Settings", "Application Settings")
+  await openNavigationPage(page, "Controller Settings", "Application Settings")
   const selected = output(page).locator("option:checked")
   await expect(selected).toHaveText("Automatic")
 
@@ -239,7 +239,7 @@ test("speaker output applies one route change at a time", async ({ page }) => {
   await connectHome(page)
   await updateDevices(page, "receiver")
   await expect(sink(page)).toHaveJSProperty("sinkId", "speaker")
-  await openNavigationPage(page, "Settings", "Application Settings")
+  await openNavigationPage(page, "Controller Settings", "Application Settings")
   const selection = output(page)
   await page.evaluate(() => {
     window.speakerFixture.pendingRoute = { id: "headset", ...Promise.withResolvers() }
@@ -286,7 +286,7 @@ for (const rejected of [false, true]) test(`expired sessions ignore late speaker
   await connectHome(page)
   await updateDevices(page, "receiver")
   await expect(sink(page)).toHaveJSProperty("sinkId", "speaker")
-  await openNavigationPage(page, "Settings", "Application Settings")
+  await openNavigationPage(page, "Controller Settings", "Application Settings")
   await page.evaluate(() => {
     window.speakerFixture.pendingRoute = { id: "headset", ...Promise.withResolvers() }
   })

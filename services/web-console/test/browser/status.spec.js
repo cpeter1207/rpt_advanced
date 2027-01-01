@@ -732,7 +732,7 @@ test("leaving Home detaches the retired status socket before returning to a fres
   await page.goto("/");
   await expect(cpuReading(page)).toHaveText(/61.*%/);
   await expect.poll(() => streams.length).toBe(1);
-  await openNavigationPage(page, "Settings", "Application Settings");
+  await openNavigationPage(page, "Controller Settings", "Application Settings");
   await expect.poll(() => page.evaluate(() => {
     const retired = window.statusSockets[0];
     return retired?.readyState >= WebSocket.CLOSING && !retired.onmessage && !retired.onclose;
@@ -1092,7 +1092,7 @@ test("authorization expiry preserves focus on persistent navigation", async ({ p
   const { streams } = await liveStatus(page);
   await page.goto("/");
   await expect.poll(() => streams.length).toBe(1);
-  const settings = page.getByRole("banner").getByRole("button", { name: "Settings", exact: true });
+  const settings = page.getByRole("banner").getByRole("button", { name: "Controller Settings", exact: true });
   await settings.focus();
   await streams[0].close({ code: 1008, reason: "authorization_expired" });
   await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeVisible();
