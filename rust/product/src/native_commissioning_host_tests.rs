@@ -2988,7 +2988,7 @@ fn commissioning_native_times_out_silent_noise_and_rejects_clipped_voice() {
 
 #[test]
 fn commissioning_native_observes_voice_again_after_a_short_burst_and_drains_carrier_backlog() {
-    use setup::MeasurementPrompt::{KeyRadio, SendDigits};
+    use setup::MeasurementPrompt::{KeyRadio, SendDigits, WaitForIdle};
 
     let _serial = fixture::LIFECYCLE
         .lock()
@@ -3038,7 +3038,7 @@ fn commissioning_native_observes_voice_again_after_a_short_burst_and_drains_carr
     assert!(backlog.received.is_empty());
     driver.feed(false, [0.0; 480]);
     let idle = send(&mut host, Input::Keepalive).result.unwrap();
-    assert_eq!(idle.prompt, Some(KeyRadio));
+    assert_eq!(idle.prompt, Some(WaitForIdle));
     driver.feed(true, [0.0; 480]);
     let resumed = send(&mut host, Input::Keepalive).result.unwrap();
     assert_eq!(resumed.prompt, Some(SendDigits));

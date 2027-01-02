@@ -927,7 +927,11 @@ impl Check {
             },
             Measurement::Dtmf | Measurement::DtmfFull => match carrier_after_idle {
                 None => WaitForIdle,
-                Some((false, _)) if !self.dtmf_carrier_ends.is_empty() => WaitForIdle,
+                Some((false, _))
+                    if self.kind == Measurement::Dtmf && !self.dtmf_carrier_ends.is_empty() =>
+                {
+                    WaitForIdle
+                }
                 Some((false, _)) => KeyRadio,
                 Some((true, began))
                     if now.saturating_sub(began) < DTMF_KEYPAD_MS
@@ -3163,6 +3167,13 @@ mod tests {
             assert_eq!(check.prompt(release_at - 1), MeasurementPrompt::SendDigits);
             assert_eq!(check.prompt(release_at), MeasurementPrompt::UnkeyRadio);
             assert!(release_at + DTMF_IDLE_SETTLE_MS < expires);
+            check.observe_carrier(false, release_at);
+            check.dtmf_carrier_ends.push(480);
+            let idle = match measurement {
+                Measurement::Dtmf => MeasurementPrompt::WaitForIdle,
+                _ => MeasurementPrompt::KeyRadio,
+            };
+            assert_eq!(check.prompt(release_at), idle);
         }
     }
 
