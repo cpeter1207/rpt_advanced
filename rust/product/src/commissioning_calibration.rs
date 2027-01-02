@@ -195,6 +195,8 @@ pub(crate) fn fit_dtmf(
         .filter(|gain| *gain <= upper)
         .collect();
     levels.push(base);
+    // A transient can put the safe ceiling between two 6 dB trials.
+    levels.push(upper);
     levels.sort_by(|left, right| (left - base).abs().total_cmp(&(right - base).abs()));
     levels.dedup();
     let mut scratch = [0.0_f32; 960];
@@ -387,6 +389,32 @@ mod tests {
                 level * ((phase * 697.0).sin() + (phase * 1209.0).sin())
             })
             .collect()
+    }
+
+    #[test]
+    fn dtmf_fit_uses_safe_gain_between_steps_after_a_loud_key_up() {
+        let mut samples = vec![0.0; 4_800];
+        samples[0] = 0.5;
+        for (low, high) in [
+            (697.0, 1209.0),
+            (697.0, 1633.0),
+            (941.0, 1633.0),
+            (941.0, 1209.0),
+        ] {
+            samples.extend((0..5_760).map(|frame| {
+                let phase = frame as f32 * std::f32::consts::TAU / 48_000.0;
+                0.004 * ((low * phase).sin() + (high * phase).sin())
+            }));
+            samples.resize(samples.len() + 4_800, 0.0);
+        }
+        let expected = ['1', 'A', 'D', '*'];
+        let mut scratch = [0.0; 960];
+        let mut exact = |gain| decodes_at_gain(&samples, &[], &expected, gain, &mut scratch);
+        assert_eq!(exact(0.0), Some(false));
+        let fitted = fit_dtmf(&samples, &[], &expected, 0.0).unwrap();
+        assert!(fitted > 0.0 && fitted < 6.0);
+        assert!(0.5 * 10.0_f64.powf(fitted / 20.0) <= 0.9 + f64::EPSILON);
+        assert_eq!(exact(fitted), Some(true));
     }
 
     #[test]
