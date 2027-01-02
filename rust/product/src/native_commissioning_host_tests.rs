@@ -1645,7 +1645,7 @@ fn commissioning_native_replays_the_tuning_keypad_and_retains_the_decoder_gain()
     };
     let (mut host, session, _) = begin(&driver);
     let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
-    send(&mut host, Input::Measure(Measurement::Dtmf));
+    let original = send(&mut host, Input::Measure(Measurement::Dtmf));
     driver.feed(false, [0.0; 480]);
     for (low, high) in [
         (697.0, 1209.0),
@@ -1660,14 +1660,12 @@ fn commissioning_native_replays_the_tuning_keypad_and_retains_the_decoder_gain()
     let settling = send(&mut host, Input::Keepalive).result.unwrap();
     assert_eq!(settling.state, MeasurementState::Running);
     assert_eq!(settling.received.concat(), "1AD*");
+    assert_eq!(settling.prompt, Some(MeasurementPrompt::WaitForIdle));
     std::thread::sleep(Duration::from_millis(DTMF_IDLE_SETTLE_MS + 2));
     driver.feed(false, [0.0; 480]);
     let fitted = send(&mut host, Input::Keepalive);
     assert_eq!(fitted.result.unwrap().state, MeasurementState::Passed);
-    assert_eq!(
-        fitted.observations.dtmf_deemphasis,
-        Some(DtmfDeemphasis::AlreadyDeemphasized)
-    );
+    assert_eq!(fitted.settings.deemphasis, original.settings.deemphasis);
     assert_eq!(
         host.commissioning
             .as_ref()
@@ -2219,10 +2217,6 @@ fn commissioning_native_reports_an_overfull_keypad_capture_without_fitting_it() 
             MeasurementState::NeedsVerification
         );
         assert_eq!(result.settings.dtmf_gain_db, 0.0);
-        assert_eq!(
-            result.observations.dtmf_deemphasis,
-            Some(DtmfDeemphasis::Inconclusive)
-        );
         host.close_commissioning().unwrap();
         assert!(host.fixture_stop(20));
     }
@@ -2285,7 +2279,7 @@ fn commissioning_native_discards_completed_pcm_from_a_replaced_probe() {
 }
 
 #[test]
-fn commissioning_native_replays_preemphasized_keypad_pcm_and_enables_deemphasis() {
+fn commissioning_native_fits_detector_gain_without_disabling_receiver_deemphasis() {
     let _serial = fixture::LIFECYCLE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -2297,7 +2291,22 @@ fn commissioning_native_replays_preemphasized_keypad_pcm_and_enables_deemphasis(
         })),
         ..Driver::default()
     };
-    let (mut host, session, _) = begin(&driver);
+    let (mut host, session, mut profile) = begin(&driver);
+    profile.settings.rx_audio.deemphasis.enabled = true;
+    for kind in [Measurement::Dtmf, Measurement::DtmfFull] {
+        let mut trial = profile.clone();
+        tune_receive(&mut trial, kind, false);
+        assert!(trial.settings.rx_audio.deemphasis.enabled);
+    }
+    host.input_commissioning(
+        session,
+        Input::Settings(Settings {
+            deemphasis: true,
+            ..Settings::default()
+        }),
+        Some(profile),
+    )
+    .unwrap();
     let send = |host: &mut Host, input| host.input_commissioning(session, input, None).unwrap();
     send(&mut host, Input::Measure(Measurement::Dtmf));
     driver.feed(false, [0.0; 480]);
@@ -2310,7 +2319,7 @@ fn commissioning_native_replays_preemphasized_keypad_pcm_and_enables_deemphasis(
         for frame in 0..12 {
             let pcm = std::array::from_fn(|index| {
                 let phase = (frame * 480 + index) as f32 * std::f32::consts::TAU / 48_000.0;
-                0.000_001 * (low * (low * phase).sin() + high * (high * phase).sin())
+                0.001 * ((low * phase).sin() + (high * phase).sin())
             });
             driver.feed(true, pcm);
         }
@@ -2325,13 +2334,10 @@ fn commissioning_native_replays_preemphasized_keypad_pcm_and_enables_deemphasis(
     driver.feed(false, [0.0; 480]);
     let verified = send(&mut host, Input::Keepalive);
     assert_eq!(verified.result.unwrap().state, MeasurementState::Passed);
-    assert_eq!(
-        verified.observations.dtmf_deemphasis,
-        Some(DtmfDeemphasis::Enabled)
-    );
-    assert!(verified.observations.dtmf_deemphasis_changed);
     assert!(verified.settings.dtmf_gain_db > 0.0);
     assert!(verified.settings.deemphasis);
+    let owner = host.commissioning.as_ref().unwrap();
+    assert!(owner.profile.rx_audio.deemphasis.enabled);
     let retained = send(&mut host, Input::Keepalive);
     assert_eq!(retained.settings, verified.settings);
     assert_eq!(retained.result.unwrap().state, MeasurementState::Passed);
@@ -2982,7 +2988,7 @@ fn commissioning_native_times_out_silent_noise_and_rejects_clipped_voice() {
 
 #[test]
 fn commissioning_native_observes_voice_again_after_a_short_burst_and_drains_carrier_backlog() {
-    use setup::MeasurementPrompt::{KeyRadio, SendDigits};
+    use setup::MeasurementPrompt::{KeyRadio, SendDigits, WaitForIdle};
 
     let _serial = fixture::LIFECYCLE
         .lock()
@@ -3032,7 +3038,7 @@ fn commissioning_native_observes_voice_again_after_a_short_burst_and_drains_carr
     assert!(backlog.received.is_empty());
     driver.feed(false, [0.0; 480]);
     let idle = send(&mut host, Input::Keepalive).result.unwrap();
-    assert_eq!(idle.prompt, Some(KeyRadio));
+    assert_eq!(idle.prompt, Some(WaitForIdle));
     driver.feed(true, [0.0; 480]);
     let resumed = send(&mut host, Input::Keepalive).result.unwrap();
     assert_eq!(resumed.prompt, Some(SendDigits));
@@ -4044,10 +4050,6 @@ fn commissioning_native_rejects_a_complete_wrong_dtmf_sequence_without_tuning_ga
         MeasurementState::NeedsVerification
     );
     assert_eq!(
-        rejected.observations.dtmf_deemphasis,
-        Some(DtmfDeemphasis::Inconclusive)
-    );
-    assert_eq!(
         rejected.settings.dtmf_gain_db,
         initial.settings.dtmf_gain_db
     );
@@ -4116,6 +4118,7 @@ fn commissioning_native_rejects_clipped_short_and_full_dtmf_checks() {
         assert_eq!(result.settings, initial.settings);
         let status = result.result.unwrap();
         assert_eq!(status.received.concat(), sequence);
+        assert_eq!(result.observations.adc_clipped, Some(true));
         assert_eq!(
             status.state,
             if kind == Measurement::Dtmf {
@@ -4140,16 +4143,12 @@ fn commissioning_native_retires_an_expired_dtmf_probe_after_a_restore_refusal() 
     };
     let (mut host, session, baseline) = begin(&driver);
     let mut profile = baseline.clone();
-    profile.settings.rx_audio.deemphasis.enabled = true;
-    host.input_commissioning(
-        session,
-        Input::Settings(Settings {
-            deemphasis: true,
-            ..Settings::default()
-        }),
-        Some(profile),
-    )
-    .unwrap();
+    let mut settings = Settings::default();
+    settings.set_tone_families(ToneFamily::Ctcss, ToneFamily::None);
+    profile.settings.signals.rx.ctcss.enabled = true;
+    profile.settings.signals.rx.ctcss.binding.source = SignalSource::Dsp;
+    host.input_commissioning(session, Input::Settings(settings), Some(profile))
+        .unwrap();
     let running = host
         .input_commissioning(session, Input::Measure(Measurement::Dtmf), None)
         .unwrap();
@@ -4173,7 +4172,6 @@ fn commissioning_native_retires_an_expired_dtmf_probe_after_a_restore_refusal() 
     assert_eq!(driver.staged.load(Ordering::Acquire), stages + 1);
     let owner = host.commissioning.as_ref().unwrap();
     assert!(owner.closing);
-    assert_eq!(owner.dtmf_deemphasis, Some(DtmfDeemphasis::Inconclusive));
     assert_eq!(render(&host), (0, 0, false));
     host.maintain_commissioning();
     assert!(host.commissioning.is_none());
@@ -4352,11 +4350,6 @@ fn commissioning_native_preserves_receive_filter_when_dtmf_tilt_is_ambiguous() {
     let fitted = send(&mut host, Input::Keepalive);
     assert_eq!(fitted.result.as_ref().unwrap().received.concat(), "1AD*");
     assert_eq!(fitted.result.unwrap().state, MeasurementState::Passed);
-    assert_eq!(
-        fitted.observations.dtmf_deemphasis,
-        Some(DtmfDeemphasis::Inconclusive)
-    );
-    assert!(!fitted.observations.dtmf_deemphasis_changed);
     assert_eq!(fitted.settings.deemphasis, original.settings.deemphasis);
     host.close_commissioning().unwrap();
     assert!(host.fixture_stop(20));

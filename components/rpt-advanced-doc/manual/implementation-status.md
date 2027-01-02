@@ -68,8 +68,9 @@ audio level before changing transmit gain.
 
 A separate short-burst rule uses `kerchunk_max_ms` in receive timing.
 The normal threshold is 500 ms. A brief key-up can finish without hang
-time, courtesy tone or an every-release announcement. A value of zero
-disables this short-burst rule. Test with a longer spoken transmission
+time, courtesy tone or an every-release announcement. It also leaves spoken
+messages in voice. A longer transmission switches them to Morse. A value of
+zero disables this short-burst rule. Test with a longer spoken transmission
 before diagnosing a missing tone.
 
 After a normal transmission, listen through the configured hang time

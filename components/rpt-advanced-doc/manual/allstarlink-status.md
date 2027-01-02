@@ -70,11 +70,13 @@ the sender is keyed and stay off peer links.
 
 ### Check a keypad
 
-Start the local keypad test with `*82`. With the factory terminator, send
-`*82#` and stay keyed. Send the test keys, then release PTT. During capture,
+Hold PTT and send `*82` followed immediately by the keys to test. For example,
+send `*821AD*` and release PTT to hear 1, A, D, and star. A `#` after `*82`
+counts as a test key. During capture,
 all 16 keys count, including `*`, `#` and `A` through `D`. They do not run
-commands. The reply reads back the first 127 symbols and warns about extra
-ones. Use test digits only because the reply goes over the air.
+commands. The spoken reply pauses between keys and reads back the first 127
+symbols. It warns about extra keys. Use test digits only because the
+reply goes over the air.
 
 ## Configure who can connect
 

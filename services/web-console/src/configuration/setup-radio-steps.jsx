@@ -490,8 +490,12 @@ export function CalibrationStep({ step, result, observations, draft, update, lim
   const decoderPeak = observations?.ctcss_decoder_peak_codes;
   const readings = step === 'ctcss' && Number.isFinite(decoderPeak) && decoderPeak >= 0
     ? { ...observations, ctcss_decoder_peak_dbfs: 20 * Math.log10(decoderPeak / 32768) } : observations;
-  const deemphasis = observations?.dtmf_deemphasis;
-  const showDeemphasis = step === 'dtmf' && ['enabled', 'already_deemphasized', 'inconclusive'].includes(deemphasis);
+  let dtmfFeedback;
+  if (step === 'dtmf' && matching?.state === 'needs_verification') {
+    if (observations?.adc_clipped) dtmfFeedback = 'config-radio-setup-clipping';
+    else if (!matching.received?.length) dtmfFeedback = 'config-radio-setup-dtmf-no-keys';
+    else if (kind === 'dtmf') dtmfFeedback = 'config-radio-setup-dtmf-retry';
+  }
   let voiceFeedback;
   if (step === 'voice' && matching?.state === 'needs_verification') {
     if (observations?.adc_clipped) voiceFeedback = localVoice ? 'config-radio-setup-local-clipping' : 'config-radio-setup-clipping';
@@ -509,10 +513,7 @@ export function CalibrationStep({ step, result, observations, draft, update, lim
       label={t('config-radio-setup-local-microphone-input')} disabled={microphoneGainsLocked} />}
     {localVoice && <GainInputs {...{ draft, update, limits, t }} keys={['rx_gain_db']}
       label={t('config-radio-setup-local-microphone-gain')} disabled={microphoneGainsLocked} />}
-    <Result result={matching ?? (verified ? { state: 'passed' } : undefined)} t={t} />
-    {showDeemphasis && <p role="status">{t('config-radio-setup-dtmf-deemphasis-' + deemphasis.replaceAll('_', '-'))}</p>}
-    {showDeemphasis && observations.dtmf_deemphasis_changed && checks.voice === 'needs_verification' &&
-      <p>{t('config-radio-setup-dtmf-deemphasis-recheck-voice')}</p>}
+    <Result result={matching ?? (verified ? { state: 'passed' } : undefined)} status={dtmfFeedback} t={t} />
     <div className="config-account-actions">
       <button type="button" disabled={busy || verified} onClick={() => measure(step)}>
         {t(matching ? 'config-radio-setup-retry-check' : 'config-radio-setup-start-check')}

@@ -117,11 +117,11 @@ attachments and RF receive windows remain under implementation in
 | `ctcss_encode_on_input` | no | Send transmit CTCSS only during local or linked receive activity and command replies, plus `ctcss_hang_ms`. Other IDs and telemetry do not turn it on. |
 | `ctcss_hang_ms` | 0 | Keep transmit CTCSS on this many milliseconds after qualifying activity ends. It cannot exceed `transmit_hang_ms`. |
 | `transmit_timeout_ms` | 180000 | Maximum repeated local or linked activity in milliseconds. On timeout, receive audio is muted, the timeout notice plays, and PTT releases. When all sources unkey, the cleared notice plays before repeating resumes. Zero disables the limit. |
-| `kerchunk_max_ms` | 500 | Maximum local-receiver or individual-link transmission duration treated as a kerchunk. A kerchunk has no hang time, courtesy tone, or every-release announcement. If it is the last input to unkey, any waiting courtesy tone is cancelled. Other active audio, playing telemetry, and due IDs may still keep PTT keyed. Zero disables kerchunk control. |
+| `kerchunk_max_ms` | 500 | Maximum local-receiver or individual-link transmission duration treated as a kerchunk. A kerchunk has no hang time, courtesy tone, or every-release announcement. It does not switch spoken playback to Morse. A transmission that continues beyond the limit switches on the first sample past the limit. If it is the last input to unkey, any waiting courtesy tone is cancelled. Other active audio, playing telemetry, and due IDs may still keep PTT keyed. Zero disables kerchunk control. |
 | `telemetry_duck_db` | -20 | Lower ID, announcement, courtesy, and RF message audio during local or linked receive; -60 to 0 dB. Zero leaves the level unchanged. |
 | `courtesy_level_db` | -24 | Default courtesy tone level in telemetry general settings. Named tones inherit this level unless they specify their own. |
 | `courtesy_tone.sequence` | Yellow Jacket | Default courtesy tone sequence in telemetry general settings. An empty sequence disables the default. |
-| `courtesy_delay_ms` | 640 | Wait this many milliseconds after unkey before a courtesy tone. A source that rekeys during its wait cancels its tone. PTT stays keyed until the tone ends. |
+| `courtesy_delay_ms` | 640 | Wait this many milliseconds after unkey before a courtesy tone or local command response. A source that rekeys during its wait cancels its tone. PTT stays keyed until the tone ends. |
 | `radio_channel` | node section name | USBRadioPlus channel identifier without `RadioPlus/`. |
 | `callsign` | empty | Optional local station callsign, up to 63 bytes. `${callsign}` in a scheduled message renders this exact value; an empty value renders nothing. |
 | `link_allow_nodes` | empty | Incoming node allowlist; comma-separated decimal node numbers. Empty places no allowlist restriction on verified nodes or their IAX DTMF control events. |
@@ -606,7 +606,8 @@ Captured keys cannot run other commands. Only the local receiver's actual
 unkey ends capture.
 
 The reply uses the node's speech settings, with Morse as a fallback. It reads
-each symbol in order, saying "star" for `*` and "pound" for `#`. An empty test
+each symbol in order with a short pause between keys, saying "star" for `*`
+and "pound" for `#`. An empty test
 says "no digits". The test keeps the first 127 symbols. If you send more, the
 reply reports overflow before reading the saved symbols. Reload, loss of the
 receive source, or lost digit events cancels an unfinished test without a reply.
@@ -817,9 +818,10 @@ message plays at a time. Set these options on each event:
 Safety inhibits and half-duplex restrictions still apply. A newer occurrence
 replaces an older one that has not started; missed reports do not pile up.
 Substitutions use values read for the playback attempt, not the old scheduled
-time. New receive during playback selects the complete Morse form, or stops
-the message when none is configured. The traffic time-out timer does not cut
-off scheduled messages or release tails; it still blocks timed-out traffic.
+time. A transmission longer than the kerchunk limit selects the complete
+Morse form, or stops the message when none is configured. The traffic
+time-out timer does not cut off scheduled messages or release tails; it
+still blocks timed-out traffic.
 
 When an event has both a message and a macro, it queues the message first, then
 runs the macro without waiting for playback. Reload may cancel a queued or
@@ -1079,7 +1081,7 @@ use the same content.
 | `message_id` | empty | Message name from the selected Fluent language file. |
 | `arg_name` | absent | Source for the Fluent argument called `name`. |
 | `dtmf_id` | absent | Positive decimal selector, with no leading zero. Named messages, IDs, tails, and events share one selector list per node; duplicates are rejected. |
-| `repeat_during_playback` | `yes` | With `no`, suppress local and linked receive audio during playback. Receivers, input buffers, and DTMF commands keep working. New receive still selects Morse or stops the message. |
+| `repeat_during_playback` | `yes` | With `no`, suppress local and linked receive audio during playback. Receivers, input buffers, and DTMF commands keep working. Receive activity beyond the kerchunk limit still selects Morse or stops the message. |
 | `playback_destination` | `local` | Play on local RF only, or use `local_and_links` to also send to eligible transceive links. Monitor and inactive fallback links do not receive it. |
 | `polite_maximum_wait_ms` | `60000` | For a manual selection, maximum time allowed to start after the request. Zero allows an immediate start only; IDs require a positive value. IDs also use this setting for their configured polite-ID wait. |
 | `polite_expiry` | `skip` | For a manual selection, skip at the start deadline or select complete Morse with `morse`. |
@@ -1102,9 +1104,9 @@ Each message uses the normal `sound_file`, `speech_*`, and `morse_*` settings.
 Within one `{media}` part, an unusable file falls back to speech, then Morse.
 Use separate ordered parts to play several sources in sequence. IDs and named
 messages need complete Morse fallbacks. Tails and scheduled events may omit
-Morse. During local or linked receive, playback changes to the complete Morse
-version; if any spoken or recorded part lacks a substitute, the whole message
-stops. Attention tones may appear before, between, or after words. Separate
+Morse. Once a local or linked transmission exceeds its kerchunk limit,
+playback changes to the complete Morse version. If any spoken or recorded
+part lacks a substitute, the whole message stops. Attention tones may appear before, between, or after words. Separate
 media settings in a referenced message apply to that message's part.
 
 An `arg_*` value may be `callsign`, `node`, `date`, `time`, `day_of_week`,

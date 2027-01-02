@@ -98,8 +98,10 @@ time so wall-clock changes do not alter intervals.
 Playback preference is an explicitly named sound file, then offline speech,
 then Morse. A missing sound file falls back to speech. Missing speech text or
 an unavailable/failed synthesizer falls back to Morse. There is no fallback
-beyond Morse. If receiving in full duplex, select Morse directly. Reception
-interrupts file/speech playback and replaces it with that set's Morse ID.
+beyond Morse. In full duplex, an input that stays keyed longer than its
+configured kerchunk limit replaces file or speech playback with the complete
+Morse ID. Shorter bursts, including the limit itself, preserve speech. Zero
+disables this grace period.
 
 Speech and Morse have configured text and speed; Morse also has a per-set tone
 frequency. Piper is the default offline speech engine behind a replaceable

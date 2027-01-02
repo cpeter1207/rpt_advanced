@@ -1794,6 +1794,47 @@ fn grouped_member_selection_and_last_keyed_status_follow_callback_edges() {
 }
 
 #[test]
+fn link_interrupts_speech_on_its_own_first_non_kerchunk_sample() {
+    use crate::controller::{MorseSettings, PreparedMedia};
+    let (peer, signal, _outbound) = peer_with_kerchunk("200", 64, 1);
+    let (mut links, _) = LinkAudio::new(vec![peer], 64).unwrap();
+    let (mut controller, mut control) = NodeController::new(
+        ControllerSettings {
+            telemetry_duck_db: 0,
+            ..ControllerSettings::default()
+        },
+        vec![],
+        vec![],
+        CourtesySettings::default(),
+    )
+    .unwrap();
+    controller.process_audio(false, false, &[], &mut [0.0; 12_000]);
+    let spoken = PreparedMedia::new(Some(vec![0.5; 128]), "E", MorseSettings::default()).unwrap();
+    assert!(control.queue_prepared_status(spoken));
+    let mut render = |pcm: &mut [f32]| {
+        links
+            .process(&mut controller, false, pcm, SourcePosition::default())
+            .unwrap();
+    };
+    let mut sample = [0.0];
+    render(&mut sample);
+    assert_eq!(sample, [0.5]);
+    signal.set_radio_keyed(true);
+    let mut short = [0.0; 48];
+    render(&mut short);
+    assert_eq!(short, [0.5; 48]);
+    signal.set_radio_keyed(false);
+    render(&mut sample);
+    assert_eq!(sample, [0.5]);
+    signal.set_radio_keyed(true);
+    let mut long = [0.0; 50];
+    render(&mut long);
+    assert_eq!(&long[..48], &[0.5; 48]);
+    assert_eq!(long[48], 0.0);
+    assert!(long[49] > 0.0 && long[49] < 0.5);
+}
+
+#[test]
 fn short_and_long_link_bursts_apply_kerchunk_limit() {
     for (frames, expect_courtesy) in [(1, false), (4_801, true)] {
         let (prepared, signals, mut outbound) = peer_with_kerchunk("200", 4_802, 100);

@@ -1767,9 +1767,7 @@ fn rf_keypad_test_reports_captured_digits_only_after_unkey() {
     let mut owners = lease.lock().unwrap().owners.take().unwrap();
     let at = |now_ms| RuntimeClock { now_ms, ..clock() };
 
-    receive_rf_digits(&mut owners, "*AB#", 1000);
-    host.pump(at(1000)).unwrap();
-    receive_rf_digits(&mut owners, "BA#", 1050);
+    receive_rf_digits(&mut owners, "*ABBA#", 1000);
     host.pump(at(1050)).unwrap();
     assert!(host.take_operations().is_empty());
 

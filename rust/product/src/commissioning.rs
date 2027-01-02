@@ -604,12 +604,6 @@ pub struct Observations {
     /// Estimated receiver noise shape before software de-emphasis.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receiver_noise: Option<ReceiverNoise>,
-    /// Receive de-emphasis selected using both frequencies in each DTMF pair.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub dtmf_deemphasis: Option<DtmfDeemphasis>,
-    /// The selected de-emphasis differs from the preceding voice calibration.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub dtmf_deemphasis_changed: bool,
     /// The selected tone is detected.
     pub ctcss_detected: Option<bool>,
     /// Peak level at the CTCSS detector expressed in PCM codes.
@@ -626,18 +620,6 @@ pub enum ReceiverNoise {
     Broadband,
     /// Upper-band energy is suppressed relative to the lower band.
     Filtered,
-}
-
-/// Outcome of comparing a DTMF sample with software de-emphasis on and off.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DtmfDeemphasis {
-    /// One software de-emphasis stage improves the tone balance.
-    Enabled,
-    /// The tone balance favors using receiver audio as supplied.
-    AlreadyDeemphasized,
-    /// Tone evidence was insufficient to justify an emphasis change.
-    Inconclusive,
 }
 
 /// State of the current receive observation.

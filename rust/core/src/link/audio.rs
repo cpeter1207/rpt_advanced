@@ -1046,6 +1046,7 @@ impl<P: PeerInput> LinkAudio<P> {
             self.selected_groups[index] = group.callback_slot(inputs_idle);
         }
         let selected_groups = &self.selected_groups;
+        let mut interrupt_delay: Option<u64> = None;
         for (index, peer) in self.peers.iter_mut().enumerate() {
             let selected = peer.group_index.is_none_or(|group| {
                 peer.group
@@ -1054,13 +1055,17 @@ impl<P: PeerInput> LinkAudio<P> {
             });
             let active = peer.active && selected;
             if active {
-                if !peer.reported_active
-                    && let Some(direct) = peer.origin.direct()
-                {
-                    controller.link_keyed(direct);
+                if !peer.reported_active {
                     peer.duration = 0;
-                    self.status.last_keyed.store(index + 1, Ordering::Release);
+                    if let Some(direct) = peer.origin.direct() {
+                        controller.link_keyed(direct);
+                        self.status.last_keyed.store(index + 1, Ordering::Release);
+                    }
                 }
+                // Use the duration before this block so crossing the limit mid-block
+                // selects Morse on exactly the same sample as a split callback.
+                let remaining = peer.kerchunk_samples.saturating_sub(peer.duration);
+                interrupt_delay = Some(interrupt_delay.map_or(remaining, |d| d.min(remaining)));
                 peer.duration = peer.duration.saturating_add(count as u64);
             } else if peer.reported_active
                 && let Some(direct) = peer.origin.direct()
@@ -1156,7 +1161,7 @@ impl<P: PeerInput> LinkAudio<P> {
             )
         });
         self.peer_source_active = any_peer_active || text_active;
-        controller.set_nonlocal_source_activity(self.peer_source_active);
+        controller.set_nonlocal_source_activity(self.peer_source_active, interrupt_delay);
         observe_link_mix(&self.mix[..count]);
         let keyed = controller.process_audio_with_parrot(
             receiving,

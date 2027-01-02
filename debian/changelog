@@ -1,3 +1,11 @@
+rpt-advanced (0.1.0~alpha49-1) unstable; urgency=medium
+
+  * Keep receiver de-emphasis during DTMF calibration and report settling and clipping.
+  * Capture keys immediately after the pad test code and pause between spoken keys.
+  * Respect the kerchunk threshold during speech and delay replies by the courtesy interval.
+
+ -- Codex <codex@users.noreply.github.com>  Fri, 01 Jan 2027 23:08:25 +0000
+
 rpt-advanced (0.1.0~alpha48-1) unstable; urgency=medium
 
   * Verify DSP squelch and tone lock through sustained signal and idle intervals.

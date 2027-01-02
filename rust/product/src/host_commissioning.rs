@@ -6,11 +6,11 @@ use super::{
 use crate::{
     abi,
     commissioning::{
-        self as setup, Capabilities, CosSource, DtmfDeemphasis, Input, Interface, Measurement,
-        MeasurementPrompt, MeasurementState, Observations, PortHardware, Reading, ReceiverNoise,
-        ResultStatus, Selection, Settings, TestSignal, ToneFamily,
+        self as setup, Capabilities, CosSource, Input, Interface, Measurement, MeasurementPrompt,
+        MeasurementState, Observations, PortHardware, Reading, ReceiverNoise, ResultStatus,
+        Selection, Settings, TestSignal, ToneFamily,
     },
-    commissioning_calibration::{VoiceCalibration, calibrate_dtmf, ctcss_gain_delta},
+    commissioning_calibration::{VoiceCalibration, ctcss_gain_delta, fit_dtmf},
     commissioning_hardware,
     commissioning_noise::{DEEMPHASIS_CORNER_HZ, NoiseSpectrum},
     commissioning_presets, commissioning_sa818,
@@ -600,8 +600,6 @@ pub(super) struct ProvisionalRadio {
     restoration_failed: bool,
     hardware_cos_inversion: Option<bool>,
     receiver_noise: Option<ReceiverNoise>,
-    dtmf_deemphasis: Option<DtmfDeemphasis>,
-    dtmf_deemphasis_changed: bool,
     sa818_monitor: Option<commissioning_sa818::Channel>,
     sa818_monitor_suspended: bool,
     dsp_squelch_verified: bool,
@@ -929,6 +927,11 @@ impl Check {
             },
             Measurement::Dtmf | Measurement::DtmfFull => match carrier_after_idle {
                 None => WaitForIdle,
+                Some((false, _))
+                    if self.kind == Measurement::Dtmf && !self.dtmf_carrier_ends.is_empty() =>
+                {
+                    WaitForIdle
+                }
                 Some((false, _)) => KeyRadio,
                 Some((true, began))
                     if now.saturating_sub(began) < DTMF_KEYPAD_MS
@@ -1005,10 +1008,6 @@ fn tune_receive(profile: &mut RadioPortProfile, kind: Measurement, cos_inverted:
                 rx.squelch.binding.inverted = false;
                 rx.squelch.binding.pins.clear();
                 p.rx_audio.deemphasis.enabled = true;
-            } else if kind == Measurement::Dtmf {
-                // Replay exactly one known de-emphasis stage against the same PCM.
-                p.rx_audio.deemphasis.enabled = false;
-                p.processing.local = None;
             } else if kind == Measurement::Voice {
                 // The probe uses the ordinary receive gain with optional dynamics bypassed.
                 p.processing.local = None;
@@ -1276,8 +1275,6 @@ impl ProvisionalRadio {
             ptt_requested: Some(self.callbacks.drive.active(now).is_some()),
             physical_ptt: independent.and_then(|value| value.observed),
             receiver_noise: self.receiver_noise,
-            dtmf_deemphasis: self.dtmf_deemphasis,
-            dtmf_deemphasis_changed: self.dtmf_deemphasis_changed,
             ..Observations::default()
         };
         if let Some(physical) = physical {
@@ -1364,7 +1361,10 @@ impl ProvisionalRadio {
                 observations.voice_rms_dbfs = levels.rms_dbfs;
                 observations.voice_lufs = levels.lufs;
             }
-            if check.kind == Measurement::Voice {
+            if matches!(
+                check.kind,
+                Measurement::Voice | Measurement::Dtmf | Measurement::DtmfFull
+            ) {
                 observations.adc_clipped =
                     physical.and(check.original_clips).map(|_| check.clipped);
             }
@@ -1548,29 +1548,15 @@ impl ProvisionalRadio {
         match check.kind {
             Measurement::Dtmf if check.dtmf_complete.is_some() => {
                 check.adjusted = true;
-                self.dtmf_deemphasis = Some(DtmfDeemphasis::Inconclusive);
                 if check.dtmf_complete != Some(true) {
                     return None;
                 }
-                let fitted = calibrate_dtmf(
+                settings.dtmf_gain_db = fit_dtmf(
                     &check.pcm,
                     &check.dtmf_carrier_ends,
                     &['1', 'A', 'D', '*'],
                     settings.dtmf_gain_db,
-                    settings.deemphasis,
-                    profile.settings.rx_audio.deemphasis.corner_hz,
                 )?;
-                if let Some(enabled) = fitted.deemphasis {
-                    self.dtmf_deemphasis = Some(if enabled {
-                        DtmfDeemphasis::Enabled
-                    } else {
-                        DtmfDeemphasis::AlreadyDeemphasized
-                    });
-                    self.dtmf_deemphasis_changed = enabled != settings.deemphasis;
-                    settings.deemphasis = enabled;
-                    profile.settings.rx_audio.deemphasis.enabled = enabled;
-                }
-                settings.dtmf_gain_db = fitted.gain_db;
                 profile.settings.signals.rx.dtmf_gain_db = settings.dtmf_gain_db;
                 return Some((settings, profile));
             }
@@ -2281,8 +2267,6 @@ impl Host {
             restoration_failed: false,
             hardware_cos_inversion: None,
             receiver_noise: None,
-            dtmf_deemphasis: None,
-            dtmf_deemphasis_changed: false,
             sa818_monitor: None,
             sa818_monitor_suspended: false,
             dsp_squelch_verified: false,
@@ -2472,15 +2456,9 @@ impl Host {
                 !check.passed && (check.adjusted || check.clipped || now >= check.expires)
             }
             _ => false,
-        }) {
-            if kind == Measurement::Dtmf {
-                owner
-                    .dtmf_deemphasis
-                    .get_or_insert(DtmfDeemphasis::Inconclusive);
-            }
-            if self.restore_commissioning_profile().is_err() {
-                self.commissioning.as_mut().expect("retained owner").closing = true;
-            }
+        }) && self.restore_commissioning_profile().is_err()
+        {
+            self.commissioning.as_mut().expect("retained owner").closing = true;
         }
     }
 
@@ -2636,9 +2614,6 @@ impl Host {
                 }
                 if kind == Measurement::Noise {
                     owner.receiver_noise = None;
-                } else if kind == Measurement::Dtmf {
-                    owner.dtmf_deemphasis = None;
-                    owner.dtmf_deemphasis_changed = false;
                 }
                 let fallback_cos = kind == Measurement::Cos
                     && owner.settings.cos_source == CosSource::Dsp
@@ -3192,6 +3167,13 @@ mod tests {
             assert_eq!(check.prompt(release_at - 1), MeasurementPrompt::SendDigits);
             assert_eq!(check.prompt(release_at), MeasurementPrompt::UnkeyRadio);
             assert!(release_at + DTMF_IDLE_SETTLE_MS < expires);
+            check.observe_carrier(false, release_at);
+            check.dtmf_carrier_ends.push(480);
+            let idle = match measurement {
+                Measurement::Dtmf => MeasurementPrompt::WaitForIdle,
+                _ => MeasurementPrompt::KeyRadio,
+            };
+            assert_eq!(check.prompt(release_at), idle);
         }
     }
 

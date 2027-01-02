@@ -114,9 +114,9 @@ pub struct ControllerSettings {
     pub ctcss_hang_ms: u64,
     /// Maximum continuous keyed interval without any source unkey; zero disables.
     pub transmit_timeout_ms: u64,
-    /// Suppress hang and release telemetry for local bursts at most this long; zero disables.
+    /// Suppress hang, release telemetry and Morse interruption through this limit; zero disables.
     pub kerchunk_max_ms: u64,
-    /// Per-source courtesy delay after unkey.
+    /// Delay after unkey for courtesy tones and local command replies.
     pub courtesy_delay_ms: u64,
     /// Operator command waiting indication, including whether to hold PTT.
     pub activity_indicator: ActivityIndicatorSettings,
@@ -262,6 +262,7 @@ pub struct NodeController {
     remote_non_fm: bool,
     remote_unqualified_open: bool,
     nonlocal_source_activity: bool,
+    peer_interrupt_at: Option<u64>,
     duplex: DuplexPolicy,
     identifiers: IdentifierPolicy,
     ids: Vec<Identifier>,
@@ -327,9 +328,11 @@ impl NodeController {
     }
 
     /// Publish peer/text activity independently of the local receive indication.
-    /// The link mixer refreshes this on the same TX owner before each render.
-    pub(crate) fn set_nonlocal_source_activity(&mut self, active: bool) {
+    /// The link mixer supplies the shortest remaining peer grace in samples
+    /// on this TX owner before each render. Text alone has no peer timer.
+    pub(crate) fn set_nonlocal_source_activity(&mut self, active: bool, remaining: Option<u64>) {
         self.nonlocal_source_activity = active;
+        self.peer_interrupt_at = remaining.map(|delay| self.now.saturating_add(delay));
     }
 
     fn repeats_local(&self) -> bool {
@@ -429,6 +432,7 @@ impl NodeController {
                 remote_non_fm: false,
                 remote_unqualified_open: false,
                 nonlocal_source_activity: false,
+                peer_interrupt_at: None,
                 duplex: DuplexPolicy::default(),
                 identifiers,
                 ids,
@@ -1276,11 +1280,21 @@ impl NodeController {
         }
         let may_transmit = !inhibited && (self.transmits_during_receive() || !receiving);
         let courtesy_ready = !receive && self.courtesy.ready(self.now);
+        let since_unkey = self.now.saturating_sub(self.receiver_unkey);
+        let command_due = !receiving && since_unkey >= samples(self.settings.courtesy_delay_ms);
+        let status_due = since_unkey >= samples(250);
+        let primary_ready = |queue: &TelemetryPlanner| {
+            if queue.command_response() {
+                command_due
+            } else {
+                status_due
+            }
+        };
         self.telemetry.expire_status(
             self.now,
             may_transmit,
             courtesy_ready,
-            status_idle && self.now.saturating_sub(self.receiver_unkey) >= 12_000,
+            status_idle && primary_ready(&self.telemetry),
             receiving.then_some(self.receiver_key),
             linked
                 || self.private_rf_receiving
@@ -1342,10 +1356,10 @@ impl NodeController {
             .telemetry
             .peer_status()
             .is_some_and(|peer| !peer.active());
-        let status_ready = self.telemetry.status_morse()
-            || (status_idle
-                && (peer_ready
-                    || (self.now.saturating_sub(self.receiver_unkey) >= 12_000 && pending_status)));
+        // Expiry can retire the previous head. Use the current reply's delay even for Morse.
+        let status_ready = (self.telemetry.status_morse()
+            && (!self.telemetry.command_response() || command_due))
+            || (status_idle && (peer_ready || (primary_ready(&self.telemetry) && pending_status)));
         let parrot_ready = !source_activity && self.telemetry.parrot_pending();
         if (may_transmit || peer_ready) && self.telemetry.active.is_none() {
             if courtesy_ready {
@@ -1461,6 +1475,20 @@ impl NodeController {
                 });
             }
         }
+        // Preserve a spoken message across a kerchunk. Receiver and link bursts
+        // qualify independently, so overlapping short keys cannot add together.
+        let limit = samples(self.settings.kerchunk_max_ms);
+        let local_interrupt = receiving && self.now.saturating_sub(self.receiver_key) >= limit;
+        if !self.nonlocal_source_activity {
+            // Standalone renderers supply an aggregate input without a link mixer.
+            if linked || (source_activity && !receiving) {
+                self.peer_interrupt_at
+                    .get_or_insert_with(|| self.now.saturating_add(limit));
+            } else {
+                self.peer_interrupt_at = None;
+            }
+        }
+        let peer_interrupt = self.peer_interrupt_at.is_some_and(|at| self.now >= at);
         let rendered_source = self.telemetry.active;
         let policy = self.media(rendered_source).and_then(|media| media.7);
         let exempt = matches!(rendered_source, Some(Source::Tail(_)))
@@ -1504,7 +1532,7 @@ impl NodeController {
             let playback = &mut media.0;
             let first_output = !playback.has_output();
             let interrupt = force_morse
-                || ((receive || source_activity || (local_media.is_some() && !peer_status))
+                || ((local_interrupt || peer_interrupt || (local_media.is_some() && !peer_status))
                     && matches!(
                         rendered_source,
                         Some(
