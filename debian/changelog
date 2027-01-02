@@ -1,3 +1,9 @@
+rpt-advanced (0.1.0~alpha50-1) unstable; urgency=medium
+
+  * Try the safe DTMF detector gain limit between wizard calibration steps.
+
+ -- Codex <codex@users.noreply.github.com>  Sat, 02 Jan 2027 11:49:42 -0600
+
 rpt-advanced (0.1.0~alpha49-1) unstable; urgency=medium
 
   * Keep receiver de-emphasis during DTMF calibration and report settling and clipping.
